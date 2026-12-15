@@ -559,6 +559,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	var captureFPS atomic.Int32
 	captureFPS.Store(int32(streamFPS))
 	captureUnavailable := false
+	var lastCapture time.Time
 	var encodedEpoch, encodedRecovery uint64
 	captureStage := func(stageCtx context.Context) (capturedFrame, error) {
 		if terminalActive.Load() {
@@ -582,6 +583,10 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			ticker.Reset(time.Second / time.Duration(fps))
 			captureTickFPS = fps
 		}
+		if time.Since(lastCapture) < 100*time.Millisecond && peer.ControlBusy() {
+			return capturedFrame{}, streampipeline.Skip
+		}
+		lastCapture = time.Now()
 		count := capturer.Count()
 		if options.PrimaryDisplayOnly {
 			count = min(count, 1)

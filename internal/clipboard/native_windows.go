@@ -38,11 +38,13 @@ var (
 )
 
 func open(owner uintptr) error {
-	for i := 0; i < 5; i++ {
+	for attempt := 0; attempt < 12; attempt++ {
 		if ok, _, _ := openClipboard.Call(owner); ok != 0 {
 			return nil
 		}
-		time.Sleep(10 * time.Millisecond)
+		if attempt < 11 {
+			time.Sleep(time.Duration(min(10<<attempt, 50)) * time.Millisecond)
+		}
 	}
 	return fmt.Errorf("剪貼簿正被其他程式使用")
 }
@@ -161,6 +163,7 @@ func setGlobal(format uintptr, data []byte) error {
 	return nil
 }
 func writeContent(value content) error {
+	revision := nativeRevision()
 	var data, dib []byte
 	format := uintptr(13)
 	switch value.Kind {
@@ -227,6 +230,9 @@ func writeContent(value content) error {
 		return err
 	}
 	defer closeClipboard.Call()
+	if nativeRevision() != revision {
+		return fmt.Errorf("等待剪貼簿期間內容已變更")
+	}
 	if ok, _, _ := emptyClipboard.Call(); ok == 0 {
 		return fmt.Errorf("無法清空剪貼簿")
 	}

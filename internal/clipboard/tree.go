@@ -48,6 +48,7 @@ func safeTreePath(name string) bool {
 type treeWriter struct {
 	file      *os.File
 	remaining int64
+	progress  func()
 }
 
 func (w *treeWriter) Write(data []byte) (int, error) {
@@ -56,6 +57,9 @@ func (w *treeWriter) Write(data []byte) (int, error) {
 	}
 	n, err := w.file.Write(data)
 	w.remaining -= int64(n)
+	if n > 0 && w.progress != nil {
+		w.progress()
+	}
 	return n, err
 }
 
@@ -72,7 +76,7 @@ func (r treeReader) Read(data []byte) (int, error) {
 }
 
 // 先建立不可變的傳輸快照，不持續開啟所有子檔案，也不將整個目錄載入記憶體。
-func prepareTree(ctx context.Context, paths []string) (archive *os.File, roots []fileEntry, err error) {
+func prepareTree(ctx context.Context, paths []string, progress func()) (archive *os.File, roots []fileEntry, err error) {
 	var sourceInfos []os.FileInfo
 	for _, source := range paths {
 		info, e := os.Lstat(source)
@@ -99,7 +103,7 @@ func prepareTree(ctx context.Context, paths []string) (archive *os.File, roots [
 			_ = os.Remove(archive.Name())
 		}
 	}()
-	writer := tar.NewWriter(&treeWriter{file: archive, remaining: MaxFileBytes})
+	writer := tar.NewWriter(&treeWriter{file: archive, remaining: MaxFileBytes, progress: progress})
 	count := 0
 	names := map[string]bool{}
 	for i, source := range paths {

@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"log/slog"
+	"time"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/eventqueue"
 )
@@ -13,8 +14,10 @@ func (p *Peer) dispatchControl(c Control, handler func(Control)) {
 		return
 	}
 	p.controlDispatchOnce.Do(func() {
-		p.controlInbox = eventqueue.New(128, CanCoalesceMoves)
-		go runControlWorker(p.Done(), p.controlInbox, handler, func() {
+		p.mu.Lock()
+		p.controlInbox = eventqueue.New(512, CanCoalesceMoves)
+		p.mu.Unlock()
+		go p.runControlWorker(p.Done(), p.controlInbox, handler, func() {
 			slog.Error("控制事件處理超過 30 秒，結束停滯連線")
 			authlog.Event("control-worker-stalled", nil)
 			authlog.Stacks()
@@ -27,7 +30,7 @@ func (p *Peer) dispatchControl(c Control, handler func(Control)) {
 		return
 	default:
 	}
-	// 合併尾端移動；預留半數槽位給不可遺失的剪貼簿、按鍵與按鈕。
+	// 合併尾端移動，保留空間給短時間累積的按鍵和按鈕。
 	limit := 0
 	if c.Type == "move" {
 		limit = 64
@@ -40,4 +43,16 @@ func (p *Peer) dispatchControl(c Control, handler func(Control)) {
 			go p.pc.Close()
 		})
 	}
+}
+
+// 只有應用層實際積壓，或控制通道已壅塞，才降低擷取頻率。
+func (p *Peer) ControlBusy() bool {
+	// 連續滑鼠移動會合併為一筆，單看排隊筆數會漏掉原生輸入停滯。
+	if start := p.controlStarted.Load(); start != nil && time.Since(*start) >= 50*time.Millisecond {
+		return true
+	}
+	p.mu.RLock()
+	inbox := p.controlInbox
+	p.mu.RUnlock()
+	return inbox != nil && inbox.Len() >= 8 || p.controlBackpressure()
 }

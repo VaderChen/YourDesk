@@ -1,6 +1,11 @@
 package clipboard
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+const pasteIdleTimeout = 5 * time.Second
 
 type pasteTransferJob struct {
 	done chan struct{}
@@ -31,10 +36,23 @@ func (s *Sync) waitPasteTransfer(ctx context.Context) error {
 		}()
 	}
 	s.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-job.done:
-		return job.err
+	// 只限制無進度的貼上屏障。背景傳輸繼續，遲到的確認不能補送貼上鍵。
+	progress := s.sendProgress.Load()
+	timer := time.NewTimer(pasteIdleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-job.done:
+			return job.err
+		case <-timer.C:
+			next := s.sendProgress.Load()
+			if next == progress {
+				return context.DeadlineExceeded
+			}
+			progress = next
+			timer.Reset(pasteIdleTimeout)
+		}
 	}
 }

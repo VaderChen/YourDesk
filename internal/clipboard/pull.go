@@ -120,7 +120,7 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	p.Unlock()
 	var err error
 	if snap == nil {
-		file, _, err := prepareTree(ctx, paths)
+		file, _, err := prepareTree(ctx, paths, func() { s.sendProgress.Add(1) })
 		if err != nil {
 			return err
 		}
@@ -178,6 +178,7 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 		if err = s.sendPacket(ctx, packet{Type: "offer-entry", ID: snap.id, Entry: &entry}); err != nil {
 			return err
 		}
+		s.sendProgress.Add(1)
 	}
 	if err = s.sendPacket(ctx, packet{Type: "offer-end", ID: snap.id}); err != nil {
 		return err

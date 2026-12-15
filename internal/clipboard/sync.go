@@ -27,6 +27,7 @@ type Sync struct {
 	pull              *pullState
 	remotePull        atomic.Bool
 	pasteTransfer     *pasteTransferJob
+	sendProgress      atomic.Uint64
 	remoteDirectories atomic.Bool
 	mu                sync.Mutex
 	progressMu        sync.Mutex

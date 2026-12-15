@@ -10,6 +10,22 @@ import (
 
 const MaxClipboardMessage = 20 * 1024
 
+// 影像和控制共用 SCTP。保留一個訊息的空間給 ack／pull，
+// 普通資料在持續壅塞時每次僅放行一個片段，避免等待通道完全清空。
+func clipboardWritable(lane, size int, buffered, control, screen uint64, waited time.Duration) bool {
+	total := buffered + uint64(size)
+	if lane == 1 {
+		return total <= 64*1024+MaxClipboardMessage
+	}
+	if control != 0 || screen >= 256*1024 {
+		return waited >= 50*time.Millisecond && total <= MaxClipboardMessage
+	}
+	if screen != 0 {
+		return total <= MaxClipboardMessage
+	}
+	return total <= 64*1024
+}
+
 func (p *Peer) bindClipboard(dc *webrtc.DataChannel) {
 	p.mu.Lock()
 	if p.clipboard != nil {
@@ -62,6 +78,7 @@ func (p *Peer) SendClipboard(ctx context.Context, data []byte) error {
 		return err
 	}
 	defer func() { <-p.clipboardSendGate[lane] }()
+	started := time.Now()
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -79,12 +96,12 @@ func (p *Peer) SendClipboard(ctx context.Context, data []byte) error {
 		if screen != nil {
 			screenBuffered = screen.BufferedAmount()
 		}
-		bufferLimit := uint64(64 * 1024)
-		if screenBuffered > 0 {
-			bufferLimit = MaxClipboardMessage
+		var controlBuffered uint64
+		if control != nil {
+			controlBuffered = control.BufferedAmount()
 		}
-		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen && dc.BufferedAmount()+uint64(len(data)) <= bufferLimit &&
-			(control == nil || control.BufferedAmount() == 0) && screenBuffered < 256*1024 {
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen &&
+			clipboardWritable(lane, len(data), dc.BufferedAmount(), controlBuffered, screenBuffered, time.Since(started)) {
 			// 額度僅限制傳送工作者，接收回呼不等磁碟或系統剪貼簿。
 			if p.reserveClipboardSlot(lane) {
 				err := p.sendData(dc, data)

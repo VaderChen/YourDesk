@@ -95,6 +95,7 @@ type Peer struct {
 	clipboardFlow       clipboardFlowState
 	controlDispatchOnce sync.Once
 	controlInbox        *eventqueue.Queue[Control]
+	controlStarted      atomic.Pointer[time.Time]
 	controlOverflowOnce sync.Once
 	clipboardSendOnce   sync.Once
 	clipboardSendGate   [2]chan struct{}
@@ -124,6 +125,7 @@ type Peer struct {
 	doneOnce            sync.Once
 	controlSender       orderedControlSender
 	controlCongested    atomic.Bool
+	lastBusyMove        atomic.Int64
 }
 
 func config() webrtc.Configuration {
@@ -513,8 +515,8 @@ func (p *Peer) SendControl(c Control) error {
 	if closed || dc == nil {
 		return errors.New("control channel 尚未連線")
 	}
-	// 壅塞時移動事件已過時；按鍵、按鈕與可靠命令仍保留。
-	if p.controlBackpressure() && c.Type == "move" {
+	// 持續操作時緩衝可能始終未低於低水位，仍定期傳遞目前座標。
+	if c.Type == "move" && p.controlBackpressure() && !p.allowBusyMove(dc.BufferedAmount(), time.Now()) {
 		return nil
 	}
 	b, err := encodeControl(c)
@@ -524,6 +526,14 @@ func (p *Peer) SendControl(c Control) error {
 	return p.controlSender.send(func() bool {
 		return dc.ReadyState() == webrtc.DataChannelStateOpen
 	}, func(b []byte) error { return p.sendData(dc, b) }, b)
+}
+
+func (p *Peer) allowBusyMove(buffered uint64, now time.Time) bool {
+	if buffered >= 2*controlHighWater {
+		return false
+	}
+	last := p.lastBusyMove.Load()
+	return now.UnixMilli()-last >= 100 && p.lastBusyMove.CompareAndSwap(last, now.UnixMilli())
 }
 
 func (p *Peer) flushControl() {

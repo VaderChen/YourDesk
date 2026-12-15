@@ -1,15 +1,14 @@
 package p2p
 
 import (
-	"sync/atomic"
 	"time"
 	"yourdesk/internal/eventqueue"
 )
 
 // 只追蹤正在處理的事件；閒置不是停滯。每個工作者只有一個監視器，
 // 不為每次原生呼叫建立 goroutine，也不在逾時後重用仍被持有的資源。
-func runControlWorker(done <-chan struct{}, inbox *eventqueue.Queue[Control], handler func(Control), stalled func()) {
-	var started atomic.Pointer[time.Time]
+func (p *Peer) runControlWorker(done <-chan struct{}, inbox *eventqueue.Queue[Control], handler func(Control), stalled func()) {
+	started := &p.controlStarted
 	finished := make(chan struct{})
 	defer close(finished)
 	go func() {

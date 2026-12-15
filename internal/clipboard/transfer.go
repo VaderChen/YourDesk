@@ -79,6 +79,14 @@ func safeName(name string) bool {
 	return filepath.Base(name) == name
 }
 func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
+	// 手動貼上也可能使用工作階段的 context，剪貼簿斷線時要解除等待。
+	if force && s.clipCtx != nil {
+		linked, cancel := context.WithCancel(parent)
+		defer cancel()
+		stop := context.AfterFunc(s.clipCtx, cancel)
+		defer stop()
+		parent = linked
+	}
 	select {
 	case s.transferGate <- struct{}{}:
 	case <-parent.Done():
@@ -227,6 +235,7 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 			}
 			_, _ = checksum.Write(buffer[17 : 17+n])
 			sent += int64(n)
+			s.sendProgress.Add(1)
 			s.updateProgress(begin.ID, "send", sent, "transferring")
 		}
 		if readErr == io.EOF {
@@ -243,11 +252,7 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	if err = s.sendPacket(ctx, packet{Type: "end", ID: begin.ID, Digest: hex.EncodeToString(checksum.Sum(nil))}); err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err = <-ack:
-	}
+	err = waitClipboardAck(ctx, ack, begin.Kind)
 	if err != nil {
 		return err
 	}
@@ -258,6 +263,24 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	s.sentValid = true
 	s.nativeMu.Unlock()
 	return nil
+}
+
+// 完成確認與資料傳送使用不同期限，避免確認遺失後長時間佔用 transferGate。
+func waitClipboardAck(ctx context.Context, ack <-chan error, kind string) error {
+	timeout := 30 * time.Second
+	if kind == "image" {
+		timeout = 2 * time.Minute // 接收端仍須解碼及轉換圖片。
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-ack:
+		return err
+	case <-timer.C:
+		return errors.New("等待遠端剪貼簿寫入確認逾時")
+	}
 }
 
 type incoming struct {
@@ -478,9 +501,11 @@ func (s *Sync) receive(ctx context.Context) {
 			p.Error = err.Error()
 			slog.Warn("剪貼簿接收未完成", "傳輸", id, "error", err)
 		}
-		sendCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		_ = s.sendPacket(sendCtx, p)
+		if sendErr := s.sendPacket(sendCtx, p); sendErr != nil && ctx.Err() == nil {
+			slog.Warn("剪貼簿確認傳送失敗", "error", sendErr)
+		}
 	}
 	// 完成處理才歸還額度；routePackets 可繼續轉送 pull 回覆及 ack，
 	// 不因原生剪貼簿寫入停住而一起卡在滿載的 packets 佇列。
