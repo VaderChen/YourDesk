@@ -27,6 +27,7 @@ type DeltaEncoder struct {
 	hashes        []uint64
 	changed       []bool
 	width, height int
+	refreshRow    int
 }
 
 type JPEGEncoder interface {
@@ -36,6 +37,12 @@ type JPEGEncoder interface {
 // Encode returns only changed horizontal tile runs. When too much of the
 // desktop changed, a single full-frame JPEG is cheaper and is used instead.
 func (e *DeltaEncoder) Encode(src image.Image, forceKeyframe bool) ([]Patch, error) {
+	return e.EncodeWithRefresh(src, forceKeyframe, false)
+}
+
+// EncodeWithRefresh 在畫面不變且到達更新期限時輪流編碼一排區塊。
+// 先比對整張來源，任何變動都照常傳送，完整關鍵幀仍依原排程重建基底。
+func (e *DeltaEncoder) EncodeWithRefresh(src image.Image, forceKeyframe, refresh bool) ([]Patch, error) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	tile := e.TileSize
@@ -105,7 +112,17 @@ func (e *DeltaEncoder) Encode(src image.Image, forceKeyframe bool) ([]Patch, err
 		}
 	}
 	if count == 0 {
-		return nil, nil
+		if !refresh || rows == 0 || cols == 0 {
+			return nil, nil
+		}
+		row := e.refreshRow % rows
+		region := image.Rect(0, row*tile, w, min((row+1)*tile, h))
+		patch, err := e.encodePatch(src, region, rows == 1)
+		if err != nil {
+			return nil, err
+		}
+		e.refreshRow = (row + 1) % rows
+		return []Patch{patch}, nil
 	}
 	if reset || forceKeyframe || count*100 >= len(changed)*35 {
 		p, err := e.encodePatch(src, image.Rect(0, 0, w, h), true)

@@ -264,6 +264,7 @@ def mac_bundle(folder, version):
     numeric = version.split(' build ')[0]
     info = dict(CFBundleIdentifier='com.yourdesk.desktop', CFBundleName='YourDesk',
                 CFBundleDisplayName='YourDesk', CFBundleExecutable='YourDesk', CFBundlePackageType='APPL',
+                LSUIElement=True,  # 主視窗安裝選單後才登記到 Dock，避免子程序啟動時閃現。
                 CFBundleShortVersionString=numeric, CFBundleVersion=numeric + '.' + version[-4:],
                 CFBundleGetInfoString=version, NSHighResolutionCapable=True, LSMinimumSystemVersion=macos_build.MINIMUM_VERSION,
                 NSScreenCaptureUsageDescription='YourDesk 需要擷取螢幕以提供遠端桌面。',

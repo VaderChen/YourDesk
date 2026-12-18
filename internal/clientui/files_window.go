@@ -40,7 +40,7 @@ func RunFilesWindow(parent context.Context) error {
 	defer transport.CloseIdleConnections()
 	client := &fileDownloadClient{endpoint: u.Scheme + "://" + u.Host + "/api/files", token: params.Get("token"), session: params.Get("session"), instance: params.Get("instance"),
 		client: &http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("不允許下載連線重新導向") }}}
-	window := webview.New(false)
+	window := newAccessoryWebView()
 	defer window.Destroy()
 	if window.Window() == nil {
 		return errors.New("無法建立檔案傳輸視窗")

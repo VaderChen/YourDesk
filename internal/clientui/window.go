@@ -10,8 +10,16 @@ import (
 	"runtime"
 	"sync"
 	"time"
+	"yourdesk/internal/appwindow"
 	"yourdesk/internal/childprocess"
 )
+
+// 僅供獨立子程序使用。開發環境下 WebView 初始化會將程序設為一般 App。
+func newAccessoryWebView() webview.WebView {
+	window := webview.New(false)
+	appwindow.UseAccessoryWindow()
+	return window
+}
 
 func windowAvailable() error { return nil }
 

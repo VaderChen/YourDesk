@@ -163,6 +163,11 @@ void *yd_tray_install(void *nativeWindow, uintptr_t handle) {
         [mainMenu release];
         controller.window.delegate = controller;
         NSApp.delegate = controller;
+        // 同一 bundle 的服務與子視窗預設不進入 Dock，僅主介面取得一般 App 身分。
+        if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            [controller showInterface:nil];
+        }
         return controller;
     }
 }

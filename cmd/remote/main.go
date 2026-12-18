@@ -19,6 +19,7 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"yourdesk/internal/agentremote"
 	"yourdesk/internal/agentvideo"
+	"yourdesk/internal/appwindow"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/branding"
 	"yourdesk/internal/buildinfo"
@@ -520,7 +521,7 @@ func main() {
 	codec := flag.String("codec", "auto", "decoder mode: auto, hardware, software")
 	interactiveAuth := flag.Bool("interactive-auth", false, "透過 Client UI 輸入配對密碼")
 	flag.IntVar(&sourceFPSLimit, "source-fps", 20, "來源串流 FPS 上限（5～60）")
-	flag.Bool("mcp-managed", false, "由 MCP 管理的遠端連線")
+	mcpManaged := flag.Bool("mcp-managed", false, "由 MCP 管理的遠端連線")
 	mcpPaused := flag.Bool("mcp-paused", false, "MCP 連線建立後立即暫停串流")
 	mcpHidden := flag.Bool("mcp-hidden", false, "MCP 背景操作，直到使用者開啟遠端畫面")
 	backgroundDiagnostic := flag.Bool("diagnostic", false, "背景串流診斷，不開啟 遠端顯示")
@@ -528,6 +529,10 @@ func main() {
 	terminalMode := flag.Bool("terminal", false, "互動式遠端終端機")
 	filesMode := flag.Bool("file-transfer", false, "獨立檔案傳輸，不啟動桌面或命令列")
 	flag.Parse()
+	// Ebiten 已在主執行緒完成 AppKit 初始化。獨立啟動的 Viewer 保留自己的圖示。
+	if *interactiveAuth || *mcpManaged {
+		appwindow.UseAccessoryWindow()
+	}
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "source-fps" {
 			sourceFPSOverride = true

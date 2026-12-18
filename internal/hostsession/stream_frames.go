@@ -8,6 +8,7 @@ import (
 
 // 擷取取得獨立影像；縮圖及編碼資源只由編碼階段持有。
 type capturedFrame struct {
+	Refresh bool // 到達最低更新頻率，JPEG 即使像素相同也要傳送更新。
 	ViewID  uint64
 	Image   image.Image
 	Display int

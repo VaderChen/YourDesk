@@ -41,7 +41,7 @@ Local endpoint: `http://127.0.0.1:12345/mcp`. Remote windows are hidden by defau
 
 ## Download and start
 
-When the host is busy, it temporarily captures fewer frames to prioritize mouse and keyboard input. Update both desktop apps and reconnect. See the [1.26.1215 build 1037 release notes](RELEASE-1.26.1215-build-1037.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
+Update the host to keep even a still desktop refreshing at a target minimum of 3 FPS. On macOS, the viewer, file transfer and terminal windows now share one YourDesk Dock icon. See the [1.26.1218 build 2324 release notes](RELEASE-1.26.1218-build-2324.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
 
 Download desktop packages from [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest). For the phone Viewer, use the [Android release](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451).
 

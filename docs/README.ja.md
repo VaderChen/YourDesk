@@ -40,7 +40,7 @@ IP 許可リストは初期状態で有効、許可先は `127.0.0.1` のみで�
 
 ## ダウンロードと使い方
 
-接続先の負荷が高いときは画面の取得頻度を一時的に下げ、マウスとキーボードの入力を優先します。両側のデスクトップ版を更新して再接続してください。 変更内容と検証範囲は [1.26.1215 build 1037 リリースノート](RELEASE-1.26.1215-build-1037.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
+接続先を更新すると、静止画面でも毎秒 3 回以上を目標に画面を更新します。 macOS ではリモート画面、ファイル転送、ターミナルを開いても Dock のアイコンは 1 つだけです。 変更内容と検証範囲は [1.26.1218 build 2324 リリースノート](RELEASE-1.26.1218-build-2324.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) から、macOS Apple Silicon 用 DMG、Windows x64 または Windows ARM64 用 Portable ZIPをダウンロードしてください。macOS 版は署名・Apple 公証済みです。スマートフォン向け Viewer は [Android リリース](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)からダウンロードしてください。
 

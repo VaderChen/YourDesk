@@ -481,7 +481,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	policy := optimization.Snapshot()
 	slog.Info("套用本機影像策略", "version", policy.Version, "compareBytes", policy.CompareBytes, "verifiedEncoders", len(policy.Encoders))
 
-	baseFPS := max(1, options.FPS)
+	baseFPS := max(minimumStreamFPS, options.FPS)
 	streamFPS := baseFPS
 	captureTickFPS := baseFPS
 	interval := time.Second / time.Duration(streamFPS)
@@ -511,8 +511,6 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	var lastStatusCodec video.WireCodec
 	lastStatusMode := ""
 	var enhancementReport p2p.EnhancementReport
-	var jpegRefreshActive atomic.Bool
-	jpegRefreshActive.Store(true)
 	var idleRefresh idleFrameRefresh
 	configuredGOP := func() int {
 		// 只有 遠端顯示 已宣告連續解碼能力時才能使用參考影格。
@@ -525,7 +523,6 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		return 10
 	}
 	reportEncoding := func(codec video.WireCodec, hardware bool) {
-		jpegRefreshActive.Store(codec == video.WireJPEG)
 		if activeConfig.Revision > 0 {
 			result := &streamconfig.Result{SessionID: configSession, Revision: activeConfig.Revision, Accepted: true, Effective: streamconfig.Effective{Width: enhancementReport.StreamWidth, Height: enhancementReport.StreamHeight, FPS: streamFPS, Bitrate: enhancementReport.Bitrate, Quality: encodeQuality, KeyframeInterval: configuredGOP()}}
 			if !hardware || codec == video.WireJPEG {
@@ -641,7 +638,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		if view.Mode == "paused" {
 			return capturedFrame{}, streampipeline.Skip
 		}
-		img, err := idleRefresh.capture(time.Now(), jpegRefreshActive.Load(), fullFrameRequested.Swap(false),
+		img, refresh, err := idleRefresh.capture(fullFrameRequested.Swap(false) || changed || captureTickFPS == minimumStreamFPS,
 			func() (image.Image, error) { return capturer.Capture(current) },
 			func() (image.Image, error) { return (desktop.ScreenshotCapturer{}).Capture(current) })
 		if err != nil {
@@ -666,7 +663,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		if view.Region != agentvideo.Full() {
 			img = view.Region.Crop(img)
 		}
-		return capturedFrame{Image: img, Display: current, Epoch: epoch, ViewID: view.ViewID}, nil
+		return capturedFrame{Image: img, Refresh: refresh, Display: current, Epoch: epoch, ViewID: view.ViewID}, nil
 	}
 	encodeStage := func(stageCtx context.Context, raw capturedFrame) (encodedFrames, error) {
 		if err := stageCtx.Err(); err != nil {
@@ -704,7 +701,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		default:
 		}
 		if profileChanged {
-			streamFPS = activeConfig.FrameRate(baseFPS)
+			streamFPS = max(minimumStreamFPS, activeConfig.FrameRate(baseFPS))
 			captureFPS.Store(int32(streamFPS))
 			if hardwareEncoder != nil {
 				hardwareEncoder.Close()
@@ -790,7 +787,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			lastKeyframe = time.Time{}
 		}
 		forceKeyframe := time.Since(lastKeyframe) >= 5*time.Second
-		patches, err := delta.Encode(img, forceKeyframe)
+		patches, err := delta.EncodeWithRefresh(img, forceKeyframe, raw.Refresh)
 		if err != nil {
 			slog.Warn("delta encode failed", "error", err)
 			lastKeyframe = time.Time{}

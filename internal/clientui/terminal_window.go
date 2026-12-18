@@ -27,7 +27,7 @@ func RunTerminalWindow(ctx context.Context) error {
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Path != "/terminal.html" {
 		return errors.New("終端機視窗位址無效")
 	}
-	window := webview.New(false)
+	window := newAccessoryWebView()
 	defer window.Destroy()
 	if window.Window() == nil {
 		return errors.New("無法建立終端機視窗")
