@@ -19,6 +19,7 @@ import (
 	"yourdesk/internal/clipboard"
 	"yourdesk/internal/desktop"
 	"yourdesk/internal/filetransfer"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/input"
 	"yourdesk/internal/optimization"
 	"yourdesk/internal/p2p"
@@ -55,6 +56,9 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	if options.Headless {
 		return commandSession(ctx, sig, options)
 	}
+	framepool.LimitGarbage()
+	// 最先登記，於編碼器與擷取器都關閉後才執行。
+	defer framepool.Release()
 	var remoteCodecs atomic.Uint32
 	var remoteHardwareCodecs atomic.Uint32
 	var hardwareEncoder video.IntraEncoder
@@ -556,6 +560,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	var captureFPS atomic.Int32
 	captureFPS.Store(int32(streamFPS))
 	captureUnavailable := false
+	var backlog frameBacklog
 	var lastCapture time.Time
 	var encodedEpoch, encodedRecovery uint64
 	captureStage := func(stageCtx context.Context) (capturedFrame, error) {
@@ -566,6 +571,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			case <-stageCtx.Done():
 				return capturedFrame{}, stageCtx.Err()
 			case <-time.After(100 * time.Millisecond):
+				framepool.Drain()
 				return capturedFrame{}, streampipeline.Skip
 			}
 		}
@@ -581,6 +587,9 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			captureTickFPS = fps
 		}
 		if time.Since(lastCapture) < 100*time.Millisecond && peer.ControlBusy() {
+			return capturedFrame{}, streampipeline.Skip
+		}
+		if backlog.lagging(time.Now()) {
 			return capturedFrame{}, streampipeline.Skip
 		}
 		lastCapture = time.Now()
@@ -636,6 +645,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			return capturedFrame{}, streampipeline.Skip
 		}
 		if view.Mode == "paused" {
+			framepool.Drain()
 			return capturedFrame{}, streampipeline.Skip
 		}
 		img, refresh, err := idleRefresh.capture(fullFrameRequested.Swap(false) || changed || captureTickFPS == minimumStreamFPS,
@@ -661,8 +671,11 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		}
 		captureUnavailable = false
 		if view.Region != agentvideo.Full() {
-			img = view.Region.Crop(img)
+			cropped := view.Region.Crop(img)
+			framepool.Put(img)
+			img = cropped
 		}
+		backlog.add(lastCapture)
 		return capturedFrame{Image: img, Refresh: refresh, Display: current, Epoch: epoch, ViewID: view.ViewID}, nil
 	}
 	encodeStage := func(stageCtx context.Context, raw capturedFrame) (encodedFrames, error) {
@@ -678,6 +691,11 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		img, current := raw.Image, raw.Display
 		var err error
 		recoveryGeneration := recovery.Load()
+		if encodedEpoch == raw.Epoch && encodedRecovery != recoveryGeneration && (hardwareEncoder == nil || requestKeyframe(hardwareEncoder)) {
+			// 只是遺失影格：下一張改送關鍵影格，不重建編碼器與差分緩衝。
+			encodedRecovery = recoveryGeneration
+			lastKeyframe = time.Time{}
+		}
 		if encodedEpoch != raw.Epoch || encodedRecovery != recoveryGeneration {
 			encodedEpoch, encodedRecovery = raw.Epoch, recoveryGeneration
 			delta = desktop.DeltaEncoder{TileSize: desktop.DefaultTileSize, Quality: encodeQuality, Encoder: jpegEncoder, CompareBytes: policy.CompareBytes}
@@ -767,6 +785,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 				keyframe, encodeErr = video.IsKeyframe(activeCodec, payload)
 			}
 			if encodeErr == nil {
+				delta.Release()
 				reportEncoding(activeCodec, activeEncoderCodec != video.CodecSoftwareAV1)
 				if reporter, ok := hardwareEncoder.(video.BackendReporter); ok {
 					backend := reporter.Backend()
@@ -809,8 +828,8 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		return batch, nil
 	}
 	sendStage := func(stageCtx context.Context, batch encodedFrames) error {
-		agentView.gate.Lock()
-		defer agentView.gate.Unlock()
+		sendCtx, release := agentView.beginSend(stageCtx)
+		defer release()
 		displayMu.Lock()
 		paused := agentView.view.Mode == "paused"
 		displayMu.Unlock()
@@ -825,8 +844,8 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			if err := stageCtx.Err(); err != nil {
 				return err
 			}
-			if err := peer.SendFrameLimited(stageCtx, frame, batch.BitrateLimit); err != nil {
-				if errors.Is(err, p2p.ErrFrameDropped) {
+			if err := peer.SendFrameLimited(sendCtx, frame, batch.BitrateLimit); err != nil {
+				if errors.Is(err, p2p.ErrFrameDropped) || stageCtx.Err() == nil && sendCtx.Err() != nil {
 					recovery.Add(1)
 					fullFrameRequested.Store(true)
 					return nil
@@ -836,7 +855,22 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		}
 		return nil
 	}
-	err = streampipeline.Run(ctx, streampipeline.Stages[capturedFrame, encodedFrames]{Capture: captureStage, Encode: encodeStage, Send: sendStage})
+	err = streampipeline.Run(ctx, streampipeline.Stages[capturedFrame, encodedFrames]{
+		Capture: captureStage,
+		Encode: func(stageCtx context.Context, raw capturedFrame) (encodedFrames, error) {
+			batch, err := encodeStage(stageCtx, raw)
+			// 編碼器返回前已讀完或複製來源，擷取端可重用這張像素。
+			framepool.Put(raw.Image)
+			if err != nil {
+				backlog.done()
+			}
+			return batch, err
+		},
+		Send: func(stageCtx context.Context, batch encodedFrames) error {
+			defer backlog.done()
+			return sendStage(stageCtx, batch)
+		},
+	})
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

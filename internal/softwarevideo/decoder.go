@@ -91,6 +91,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/ownedworker"
 )
 
@@ -150,7 +151,9 @@ func (d *Decoder) Decode(data []byte) (*image.RGBA, error) {
 			C.av_strerror(status, &msg[0], 256)
 			return decodeResult{err: fmt.Errorf("FFmpeg 軟解失敗：%s", C.GoString(&msg[0]))}
 		}
-		return decodeResult{image: &image.RGBA{Pix: C.GoBytes(unsafe.Pointer(out), w*h*4), Stride: int(w) * 4, Rect: image.Rect(0, 0, int(w), int(h))}}
+		frame := framepool.Get(int(w), int(h))
+		copy(frame.Pix, unsafe.Slice((*byte)(unsafe.Pointer(out)), len(frame.Pix)))
+		return decodeResult{image: frame}
 	})
 	if err != nil {
 		if errors.Is(err, ownedworker.ErrStalled) {

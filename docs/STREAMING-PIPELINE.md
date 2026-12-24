@@ -21,6 +21,8 @@
 
 遠端顯示 已將收封包與解碼分成兩階段：WebRTC 接收回呼負責既有的封包重組，完整 JPEG 區塊或 H.264／HEVC 影格透過共用 `streampipeline.Consumer` 交給單一解碼 worker，再更新顯示畫面。解碼不再直接執行於收件回呼，因此可與下一幀的接收／重組重疊。
 
+> 2026-12-24 起，接收佇列改以等待時間判斷過載，擷取與解碼影格會重用；以下為原始設計，現況見[串流穩定度與記憶體用量](STREAM-STABILITY-MEMORY-2026-12-24.md)。
+
 交接使用兩個槽位，包含正在解碼的項目；收件端正在組裝或等待交付的一幀，以及底層網路緩衝，不計入這兩個槽位。滿載時等待空槽，不覆寫已排隊資料，維持 JPEG 區塊順序及影片 GOP 相依關係。既有序號中斷後等待關鍵幀的處理保留，並未新增丟幀策略。
 
 關閉 遠端顯示 時先取消交接、解除等待，等當前解碼完成後才關閉連線及原生解碼器；尚未處理的佇列不再解碼。解碼統計只計算解碼 worker 的處理時間，不包含等候空槽的時間。此改動適用於 macOS／Windows 遠端顯示，不變更傳輸協定；更新接收端即可使用。接收端本機正確性測試已完成，尚未量測接收端實際效益；下方效能數字皆為先前傳送端測試結果。
@@ -118,7 +120,7 @@ go test -race ./internal/p2p -run 'TestAssemblerDoubleBufferOwnership|TestFrameA
 
 2026-09-10 檢查擷取、縮圖／編碼、傳送三階段，並修正既有 GDI 執行緒風險：`ScreenshotCapturer.Capture` 在 Windows 固定整次呼叫的 OS 執行緒，直到擷取套件的原生資源清理完成才解除。依 [Microsoft ReleaseDC 文件](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-releasedc)，GetDC 與 ReleaseDC 必須在同一執行緒呼叫；原擷取套件未自行固定 Go 執行緒。
 
-擷取輸出使用獨立 RGBA；縮圖緩衝僅由編碼階段使用；Media Foundation 編碼與 D3D11 縮圖各由固定 COM 執行緒持有。編碼結果複製為 Go 位元組後才交给傳送階段，下一輪重用像素緩衝不會覆寫已排隊的壓縮資料。三階段結束後才關閉編碼器與縮圖資源；壅塞恢復保留既有世代檢查及 GOP／JPEG 基底重建流程。
+擷取輸出使用獨立 RGBA，編碼返回後才交還重用；縮圖緩衝僅由編碼階段使用；Media Foundation 編碼與 D3D11 縮圖各由固定 COM 執行緒持有。編碼結果複製為 Go 位元組後才交给傳送階段，下一輪重用像素緩衝不會覆寫已排隊的壓縮資料。三階段結束後才關閉編碼器與縮圖資源；壅塞恢復保留既有世代檢查及 GOP／JPEG 基底重建流程。
 
 修正後 Windows x64、ARM64 Client 均通過 CGO 交叉編譯。Windows 仍使用 GDI 截圖，未改成 macOS 的持續擷取機制；此次未做 Windows 實機測試，未宣稱擷取效能提升。
 

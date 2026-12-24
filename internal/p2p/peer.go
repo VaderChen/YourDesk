@@ -110,6 +110,7 @@ type Peer struct {
 	commands            commandState
 	pc                  *webrtc.PeerConnection
 	screen              *webrtc.DataChannel
+	screenQueue         screenQueue
 	control             *webrtc.DataChannel
 	audio               *webrtc.DataChannel
 	audioInbox          chan []byte
@@ -182,7 +183,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		}
 	})
 	// Host creates channels so their semantics are explicit on both peers.
-	if p.screen, err = pc.CreateDataChannel(ScreenChannel, &webrtc.DataChannelInit{Ordered: boolPtr(false), MaxRetransmits: uint16Ptr(0)}); err != nil {
+	if p.screen, err = pc.CreateDataChannel(ScreenChannel, screenChannelOptions()); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
@@ -419,13 +420,19 @@ func (p *Peer) SendFrame(f Frame) error {
 	return err
 }
 
-// SendFrameChecked 對 JPEG 也回報丟幀，供管線重建差異基底。
+// SendFrameChecked 對 JPEG 也回報丟幀，供管線重建差異基底。壅塞時立即返回。
 func (p *Peer) SendFrameChecked(f Frame) error {
-	return p.sendFrame(f, nil)
+	return p.sendFrame(f, func(dc *webrtc.DataChannel, _ int) error {
+		if p.controlBackpressure() || dc.ReadyState() != webrtc.DataChannelStateOpen || dc.BufferedAmount() > maxScreenBuffer {
+			return ErrFrameDropped
+		}
+		return nil
+	})
 }
 
 // SendFrameLimited 依應用層位元率逐片傳送，包含影格標頭。
-// 每片先等待其傳輸預算，不累積閒置額度；控制與剪貼簿通道不共用此等待。
+// 每片先等待其傳輸預算與傳輸佇列排空，不累積閒置額度；控制與剪貼簿通道不共用此等待。
+// 佇列停滯超過 screenStallLimit 才回報 ErrFrameDropped。
 // 呼叫端須依影格順序由單一傳送工作者呼叫，以保留編碼參考關係。
 func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int) error {
 	if bitsPerSecond <= 0 {
@@ -434,7 +441,7 @@ func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int)
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
-	return p.sendFrame(f, func(size int) error {
+	return p.sendFrame(f, func(dc *webrtc.DataChannel, size int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -447,12 +454,12 @@ func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int)
 		case <-p.Done():
 			return errors.New("連線已結束")
 		case <-timer.C:
-			return ctx.Err()
+			return p.waitScreenWritable(ctx, dc)
 		}
 	})
 }
 
-func (p *Peer) sendFrame(f Frame, beforeSend func(int) error) error {
+func (p *Peer) sendFrame(f Frame, beforeSend func(*webrtc.DataChannel, int) error) error {
 	if p.FilesOnly() {
 		return errors.New("檔案工作階段不傳送桌面影像")
 	}
@@ -466,9 +473,6 @@ func (p *Peer) sendFrame(f Frame, beforeSend func(int) error) error {
 	if len(f.JPEG) == 0 {
 		return errors.New("空白影格")
 	}
-	if p.controlBackpressure() || dc.ReadyState() != webrtc.DataChannelStateOpen || dc.BufferedAmount() > maxScreenBuffer {
-		return ErrFrameDropped
-	}
 	total := (len(f.JPEG) + chunkSize - 1) / chunkSize
 	headerSize := frameHeaderSize
 	if f.ViewID != 0 {
@@ -480,13 +484,8 @@ func (p *Peer) sendFrame(f Frame, beforeSend func(int) error) error {
 		if end > len(f.JPEG) {
 			end = len(f.JPEG)
 		}
-		if beforeSend != nil {
-			if err := beforeSend(headerSize + end - start); err != nil {
-				return err
-			}
-		}
-		if p.controlBackpressure() || dc.ReadyState() != webrtc.DataChannelStateOpen || dc.BufferedAmount() > maxScreenBuffer {
-			return ErrFrameDropped
+		if err := beforeSend(dc, headerSize+end-start); err != nil {
+			return err
 		}
 		if msg == nil {
 			// Pion SCTP 在 Send 返回前複製 payload；同張影格的後續分片
@@ -515,6 +514,7 @@ func (p *Peer) sendFrame(f Frame, beforeSend func(int) error) error {
 		if err := p.sendData(dc, msg); err != nil {
 			return err
 		}
+		p.screenQueue.add(len(msg), dc.BufferedAmount(), time.Now())
 	}
 	return nil
 }

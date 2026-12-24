@@ -79,7 +79,7 @@ static OSStatus yd_intra_rate(VTCompressionSessionRef session,int bitrate,int fp
  if(!s)s=VTSessionSetProperty(session,kVTCompressionPropertyKey_ExpectedFrameRate,frames);
  CFRelease(frames);return s;
 }
-static OSStatus yd_intra_encode(VTCompressionSessionRef session,uintptr_t *cached,const unsigned char *rgba,int w,int h,int stride,int64_t sequence,int quality,int fps,int gop,unsigned char **out,size_t *len) {
+static OSStatus yd_intra_encode(VTCompressionSessionRef session,uintptr_t *cached,const unsigned char *rgba,int w,int h,int stride,int64_t sequence,int quality,int fps,int keyframe,unsigned char **out,size_t *len) {
  *out=NULL;*len=0;
  CVPixelBufferRef pixel=(CVPixelBufferRef)*cached;
  OSStatus s=noErr;
@@ -94,7 +94,7 @@ static OSStatus yd_intra_encode(VTCompressionSessionRef session,uintptr_t *cache
  CFNumberRef qualityNumber=CFNumberCreate(NULL,kCFNumberFloatType,&q);
  // 部分硬體不提供 Quality；此屬性非核心建立條件。
  VTSessionSetProperty(session,kVTCompressionPropertyKey_Quality,qualityNumber);CFRelease(qualityNumber);
- const void *key=kVTEncodeFrameOptionKey_ForceKeyFrame,*value=((sequence-1)%gop==0?kCFBooleanTrue:kCFBooleanFalse);
+ const void *key=kVTEncodeFrameOptionKey_ForceKeyFrame,*value=(keyframe?kCFBooleanTrue:kCFBooleanFalse);
  CFDictionaryRef options=CFDictionaryCreate(NULL,&key,&value,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
  yd_intra_result result={NULL,0,-1};
  s=VTCompressionSessionEncodeFrame(session,pixel,CMTimeMake(sequence,fps),CMTimeMake(1,fps),options,&result,NULL);

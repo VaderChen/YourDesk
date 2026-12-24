@@ -30,6 +30,12 @@ type DeltaEncoder struct {
 	refreshRow    int
 }
 
+// Release 在改用影片編碼時釋放前一畫面；之後第一次編碼會送出完整影格。
+func (e *DeltaEncoder) Release() {
+	e.previousRGBA, e.previous, e.hashes, e.changed = nil, nil, nil, nil
+	e.width, e.height = 0, 0
+}
+
 type JPEGEncoder interface {
 	Encode(image.Image, int) ([]byte, error)
 }

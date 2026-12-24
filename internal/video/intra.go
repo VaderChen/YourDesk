@@ -29,6 +29,10 @@ type IntraEncoder interface {
 // GOPEncoder 設定 IDR 間隔，預設 1 以相容舊 遠端顯示。
 type GOPEncoder interface{ SetKeyframeInterval(int) }
 
+// KeyframeEncoder 讓下一張輸出關鍵影格並沿用原生工作階段。返回 false 表示
+// 後端不支援，呼叫端須重建編碼器。
+type KeyframeEncoder interface{ RequestKeyframe() bool }
+
 // RateEncoder 設定平均位元率及影格時間；零位元率使用編碼器預設值。
 type RateEncoder interface {
 	SetRate(bitsPerSecond, fps int)

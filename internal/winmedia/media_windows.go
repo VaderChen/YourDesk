@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/ownedworker"
 )
 
@@ -126,7 +127,9 @@ func (s *Session) DecodeCodec(data []byte, width, height, codec int) (*image.RGB
 		if w < 1 || h < 1 || w > 8192 || h > 8192 || w*h > 32<<20 || uint64(out.size) != uint64(w*h*4) {
 			return result{err: fmt.Errorf("硬體解碼輸出尺寸無效")}
 		}
-		return result{image: &image.RGBA{Pix: C.GoBytes(unsafe.Pointer(out.data), C.int(out.size)), Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, backend: C.GoString(C.yd_media_backend(native)), software: C.yd_media_decoder_software(native) != 0}
+		frame := framepool.Get(w, h)
+		copy(frame.Pix, unsafe.Slice((*byte)(unsafe.Pointer(out.data)), len(frame.Pix)))
+		return result{image: frame, backend: C.GoString(C.yd_media_backend(native)), software: C.yd_media_decoder_software(native) != 0}
 	})
 	return r.image, r.backend, r.software, r.err
 }

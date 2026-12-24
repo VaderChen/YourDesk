@@ -1,0 +1,116 @@
+package p2p
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+)
+
+// 影像採有序、有限時間重傳：後續影格依賴前一張，遺失單一封包就作廢整張
+// 只會迫使來源重送更大的關鍵影格。超過期限仍由 SCTP 放棄，再走關鍵影格恢復。
+const screenRetransmitLimit = 1000 // 毫秒
+
+const (
+	// 最舊的未確認分片超過此時間就先暫停，不讓延遲累積在 SCTP 佇列。
+	screenQueueDelay = 250 * time.Millisecond
+	// 持續這段時間沒有任何進展才放棄本張並重建參考影格；頻寬不足但仍在排空時繼續等待。
+	screenStallLimit   = 2 * time.Second
+	screenPollInterval = 5 * time.Millisecond
+)
+
+// 影像改為重傳後，SCTP 預設會因零星丟包把速率壓到單一封包重新成長。
+// 最小視窗只保留 64 KiB 在途資料，實際排隊仍由 screenQueueDelay 限制。
+const (
+	sctpMinWindow        = 64 * 1024
+	sctpFastRetransmit   = 16 * 1024
+	sctpWindowGrowthStep = 4 * 1200
+)
+
+func tuneSCTP(settings *webrtc.SettingEngine) {
+	settings.SetSCTPMinCwnd(sctpMinWindow)
+	settings.SetSCTPFastRtxWnd(sctpFastRetransmit)
+	settings.SetSCTPCwndCAStep(sctpWindowGrowthStep)
+}
+
+func screenChannelOptions() *webrtc.DataChannelInit {
+	return &webrtc.DataChannelInit{Ordered: boolPtr(true), MaxPacketLifeTime: uint16Ptr(screenRetransmitLimit)}
+}
+
+type screenMark struct {
+	end uint64 // 送出此分片後的累計位元組。
+	at  time.Time
+}
+
+// screenQueue 以累計送出量與 SCTP 未確認量推算最舊分片的等待時間。
+type screenQueue struct {
+	mu    sync.Mutex
+	sent  uint64
+	marks []screenMark
+}
+
+func (q *screenQueue) add(size int, buffered uint64, now time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.sent += uint64(size)
+	q.marks = append(q.marks, screenMark{q.sent, now})
+	q.prune(buffered)
+}
+
+func (q *screenQueue) delay(buffered uint64, now time.Time) time.Duration {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.prune(buffered)
+	if len(q.marks) == 0 {
+		return 0
+	}
+	return now.Sub(q.marks[0].at)
+}
+
+func (q *screenQueue) prune(buffered uint64) {
+	acknowledged := q.sent - min(q.sent, buffered)
+	n := 0
+	for n < len(q.marks) && q.marks[n].end <= acknowledged {
+		n++
+	}
+	// 往前搬移而非切片前移，讓底層陣列維持有界並可重用。
+	q.marks = q.marks[:copy(q.marks, q.marks[n:])]
+}
+
+func (p *Peer) screenWritable(dc *webrtc.DataChannel) bool {
+	buffered := dc.BufferedAmount()
+	return !p.controlBackpressure() && buffered <= maxScreenBuffer && p.screenQueue.delay(buffered, time.Now()) < screenQueueDelay
+}
+
+// waitScreenWritable 在分片之間等待佇列排空。影格一旦編碼就會成為後續影格的
+// 參考，短暫壅塞時等待比捨棄便宜；上游因此反壓，改為略過尚未編碼的畫面。
+func (p *Peer) waitScreenWritable(ctx context.Context, dc *webrtc.DataChannel) error {
+	var ticker *time.Ticker
+	lowest, progressed := dc.BufferedAmount(), time.Now()
+	for {
+		if dc.ReadyState() != webrtc.DataChannelStateOpen {
+			return ErrFrameDropped
+		}
+		if p.screenWritable(dc) {
+			return nil
+		}
+		if buffered := dc.BufferedAmount(); buffered < lowest {
+			lowest, progressed = buffered, time.Now()
+		} else if time.Since(progressed) >= screenStallLimit {
+			return ErrFrameDropped
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(screenPollInterval)
+			defer ticker.Stop()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.Done():
+			return errors.New("連線已結束")
+		case <-ticker.C:
+		}
+	}
+}

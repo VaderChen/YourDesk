@@ -66,12 +66,14 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 				network = &natKeepaliveNet{Net: network, waiting: waiting, interval: natKeepaliveInterval}
 			}
 			settings := webrtc.SettingEngine{}
+			tuneSCTP(&settings)
 			settings.SetNet(network)
 			pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(connectionConfig(signal))
 		}
 		return pc, nil, err
 	}
 	settings := webrtc.SettingEngine{}
+	tuneSCTP(&settings)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })

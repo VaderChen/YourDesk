@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/lxn/win"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/pixelconv"
 )
 
@@ -187,8 +188,8 @@ func (s *gdiSurface) capture(bounds image.Rectangle) (image.Image, error) {
 		return nil, fmt.Errorf("GdiFlush 失敗")
 	}
 	src := unsafe.Slice((*byte)(s.bits), w*h*4)
-	out := image.NewRGBA(image.Rect(0, 0, w, h))
-	// 每幀輸出獨立記憶體，避免下一次 BitBlt 覆寫編碼中的畫面。
+	out := framepool.Get(w, h)
+	// 每幀輸出不與 DIB 共用記憶體，避免下一次 BitBlt 覆寫編碼中的畫面。
 	if !pixelconv.SwapOpaque(out.Pix, src, w, h, w*4, out.Stride) {
 		return nil, fmt.Errorf("GDI 像素緩衝區無效")
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/clipboard"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/signaling"
@@ -64,6 +65,12 @@ func (c *viewerConnection) CloseAndWait(ctx context.Context) error {
 	}
 }
 
+// 重傳補齊後，影格與 JPEG 區塊會成批抵達；以等待時間而非張數限制延遲。
+const (
+	decodeBurstSlots = 256 // 可容納一張 4K 桌面最分散的 JPEG 區塊。
+	decodeBurstDelay = 250 * time.Millisecond
+)
+
 func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.Client, g *game, codec string, mode peertransport.Mode, silent bool) (*viewerConnection, error) {
 	ctx, cancel := context.WithCancel(parent)
 	connection := &viewerConnection{signal: sig, clipboard: clipboard.New(), cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
@@ -85,7 +92,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 	var jpegFrames jpegContinuity
 	var lastVideoSequence uint64
 	var lastVideoDisplay int
-	decodeFrames := streampipeline.NewConsumer(ctx, func(f receivedFrame) {
+	decodeFrames := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, func(f receivedFrame) {
 		g.mu.RLock()
 		ignore := ctx.Err() != nil || g.agentViewChanging || g.agentPaused || f.ViewID != g.agentViewID
 		g.mu.RUnlock()
@@ -114,8 +121,11 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 			decodeCost = time.Since(started)
 		} else {
 			jpegFrames = jpegContinuity{}
-			if lastVideoSequence != 0 && (f.Sequence != lastVideoSequence+1 || int(f.Display) != lastVideoDisplay) {
+			if lastVideoSequence != 0 && int(f.Display) != lastVideoDisplay {
 				videoDecoder.Close()
+				stats.gaps.Add(1)
+			} else if lastVideoSequence != 0 && f.Sequence != lastVideoSequence+1 {
+				videoDecoder.Interrupt()
 				stats.gaps.Add(1)
 			}
 			lastVideoSequence = f.Sequence
@@ -198,8 +208,9 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		if f.Keyframe {
 			g.displayPending = false
 		}
+		// 繪圖、截圖、補幀與超解析度都在 g.mu 內複製像素，換下的影格可交還重用。
 		var changed bool
-		g.frame, changed = compositeDecodedFrame(g.frame, img, image.Rect(0, 0, int(f.Width), int(f.Height)), int(f.X), int(f.Y), f.Keyframe)
+		g.frame, changed = replaceDecodedFrame(g.frame, img, image.Rect(0, 0, int(f.Width), int(f.Height)), int(f.X), int(f.Y), f.Keyframe)
 		g.dirty = g.dirty || changed || g.frameDisplay != f.Display || g.frameViewID != f.ViewID
 		g.frameViewID = f.ViewID
 		g.frameDisplay = f.Display
@@ -213,7 +224,12 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		}
 		connection.readyOnce.Do(func() { close(connection.ready) })
 	})
-	connection.cleanup = func() { decodeFrames.Close(); videoDecoder.Close(); jpegDecoder.Close() }
+	connection.cleanup = func() {
+		decodeFrames.Close()
+		videoDecoder.Close()
+		jpegDecoder.Close()
+		framepool.Drain()
+	}
 	peer, err := p2p.NewViewerWithTransport(handshakeCtx, sig, mode, func(f p2p.Frame) {
 		stats.received.Add(1)
 		stats.wire.Store(uint32(f.Codec))

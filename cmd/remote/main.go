@@ -24,6 +24,7 @@ import (
 	"yourdesk/internal/branding"
 	"yourdesk/internal/buildinfo"
 	"yourdesk/internal/clipboard"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/idleclose"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/peertransport"
@@ -484,7 +485,8 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	screen.DrawImage(img, op)
 	newPresentation := visualDirty
 	if viewerInterpolation.Load() {
-		newPresentation = renderFrame != g.lastRenderFrame
+		// 真實影格的緩衝會重用，指標相同仍可能是新畫面。
+		newPresentation = visualDirty || renderFrame != g.lastRenderFrame
 	}
 	if newPresentation {
 		g.renderedFrames.Add(1)
@@ -514,6 +516,7 @@ func (g *game) Layout(outW, outH int) (int, int) {
 func main() {
 	authlog.Start(buildinfo.Current(), "viewer")
 	defer nativeCloseTitlebar()
+	framepool.LimitGarbage()
 	signalURL := flag.String("signal", "wss://127.0.0.1:8080/ws", "rendezvous WebSocket URL")
 	name := flag.String("name", "", "遠端顯示 顯示名稱")
 	room := flag.String("room", "", "pairing room")

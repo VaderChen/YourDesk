@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"yourdesk/internal/diagnostics"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/signaling"
@@ -54,21 +56,25 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 	var previous uint64
 	var display int
 	first := make(chan struct{}, 1)
-	worker := streampipeline.NewConsumer(ctx, func(f p2p.Frame) {
+	worker := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, func(f p2p.Frame) {
 		started := time.Now()
 		defer func() { stats.decodeNanos.Add(uint64(time.Since(started))); stats.attempts.Add(1) }()
+		var img image.Image
 		var err error
 		if f.Codec == 0 {
 			decoder.Close()
 			previous = 0
-			_, err = jpeg.Decode(f.JPEG)
+			img, err = jpeg.Decode(f.JPEG)
 		} else {
-			if previous != 0 && (f.Sequence != previous+1 || f.Display != display) {
+			if previous != 0 && f.Display != display {
 				decoder.Close()
+				stats.gaps.Add(1)
+			} else if previous != 0 && f.Sequence != previous+1 {
+				decoder.Interrupt()
 				stats.gaps.Add(1)
 			}
 			previous, display = f.Sequence, f.Display
-			_, err = decoder.Decode(video.WireCodec(f.Codec), f.JPEG)
+			img, err = decoder.Decode(video.WireCodec(f.Codec), f.JPEG)
 			key, _ := video.IsKeyframe(video.WireCodec(f.Codec), f.JPEG)
 			if errors.Is(err, video.ErrNeedKeyframe) || (err != nil && !key) {
 				stats.waiting.Add(1)
@@ -83,6 +89,7 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 			return
 		}
 		stats.decoded.Add(1)
+		framepool.Put(img)
 		select {
 		case first <- struct{}{}:
 		default:

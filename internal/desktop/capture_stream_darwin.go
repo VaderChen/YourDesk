@@ -19,6 +19,8 @@ import (
 	"log/slog"
 	"time"
 	"unsafe"
+
+	"yourdesk/internal/framepool"
 )
 
 type liveCapturer struct {
@@ -68,7 +70,7 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	if status == 1 {
 		// 確認有新影格後才配置；原生 buffer 已 retain，不會被擷取回呼覆寫。
 		defer C.yd_capture_release(pixel)
-		out := image.NewRGBA(image.Rect(0, 0, c.w, c.h))
+		out := framepool.Get(c.w, c.h)
 		status = int(C.yd_capture_copy(pixel, (*C.uchar)(unsafe.Pointer(&out.Pix[0])), C.int(c.w), C.int(c.h), &message[0], 512))
 		if status == 1 {
 			return out, nil

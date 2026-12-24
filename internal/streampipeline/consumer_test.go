@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -133,4 +134,46 @@ func TestConsumerTrySubmitHighPressure(t *testing.T) {
 		t.Fatal("TrySubmit blocked under sustained full-queue pressure")
 	}
 	close(release)
+}
+
+func TestBurstConsumerBoundsWaitingTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var got []int
+		c := NewBurstConsumer(t.Context(), 8, 250*time.Millisecond, func(v int) {
+			time.Sleep(100 * time.Millisecond)
+			got = append(got, v)
+		})
+		defer c.Close()
+		// 同時抵達的一批全部接受，超過容量才拒絕。
+		for i := range 8 {
+			if !c.TrySubmit(i) {
+				t.Fatal("成批抵達被誤判為處理過慢", i)
+			}
+		}
+		if c.TrySubmit(99) {
+			t.Fatal("超過容量仍接受")
+		}
+		time.Sleep(210 * time.Millisecond) // 完成兩張，第三張等待 210 ms。
+		if !c.TrySubmit(8) {
+			t.Fatal("未達等待上限就拒絕")
+		}
+		time.Sleep(50 * time.Millisecond) // 第三張已等待 260 ms。
+		if c.TrySubmit(99) {
+			t.Fatal("處理過慢仍繼續累積延遲")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(got) != 9 {
+			t.Fatal("已接受的項目遺失", got)
+		}
+		for i, v := range got {
+			if v != i {
+				t.Fatal("順序改變", got)
+			}
+		}
+		if !c.TrySubmit(9) {
+			t.Fatal("恢復閒置後仍拒絕")
+		}
+		time.Sleep(time.Second)
+	})
 }

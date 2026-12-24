@@ -32,7 +32,7 @@ type Viewer struct {
 	frameMu    sync.Mutex
 	// JPEG 模式會把一張桌面拆成多個區塊影格；不能只保留最後一筆，
 	// 否則 Android 尚未讀取前面的區塊時，合成基底就會缺塊。
-	frames                  []*p2p.Frame
+	frames                  []*queuedFrame
 	frameHead               int
 	frameCount              int
 	frameGeneration         uint64
@@ -189,7 +189,11 @@ func (v *Viewer) Terminal() *TerminalSession { return &TerminalSession{viewer: v
 const (
 	maxQueuedFrames      = 512
 	maxQueuedVideoFrames = 2
-	maxQueuedFrameBytes  = 32 * 1024 * 1024
+	// 遺失封包重傳補齊後，影片影格會成批抵達；只要最舊一張等待未超過期限，
+	// 就不視為解碼過慢，避免誤丟整條相依鏈。
+	maxVideoBurstFrames = 64
+	maxVideoQueueDelay  = 250 * time.Millisecond
+	maxQueuedFrameBytes = 32 * 1024 * 1024
 )
 
 func (v *Viewer) resetFramesLocked(generation uint64) {
@@ -202,6 +206,11 @@ func (v *Viewer) resetFramesLocked(generation uint64) {
 	v.recoveryPending = false
 }
 
+type queuedFrame struct {
+	p2p.Frame
+	at time.Time
+}
+
 // enqueueFrame 保留接收順序。JPEG 差分影格的 x/y 是貼回完整畫面的座標，
 // 少掉任何一個區塊都可能留下舊畫面。溢位時丟棄整條相依鏈，直到完整
 // keyframe 才恢復；張數與位元組都設上限，不在 DataChannel 回呼等待解碼。
@@ -210,15 +219,18 @@ func (v *Viewer) enqueueFrame(f p2p.Frame) {
 }
 
 func (v *Viewer) enqueueSessionFrame(f p2p.Frame, generation uint64) {
-	copyFrame := f
 	v.frameMu.Lock()
 	if generation != v.frameGeneration {
 		v.frameMu.Unlock()
 		return
 	}
 	limit := maxQueuedFrames // JPEG 仍須保留同一桌面的多個相依區塊。
+	now := time.Now()
 	if f.Codec != 0 {
-		limit = maxQueuedVideoFrames
+		limit = maxVideoBurstFrames
+		if v.frameCount > 0 && now.Sub(v.frames[v.frameHead].at) > maxVideoQueueDelay {
+			limit = maxQueuedVideoFrames
+		}
 	}
 	if len(f.JPEG) == 0 || len(f.JPEG) > maxQueuedFrameBytes || v.frameCount >= limit || v.frameBytes > maxQueuedFrameBytes-len(f.JPEG) {
 		v.frames = nil
@@ -240,13 +252,13 @@ func (v *Viewer) enqueueSessionFrame(f p2p.Frame, generation uint64) {
 	// Grow only when full. A ring keeps dequeue O(1) without retaining consumed
 	// payloads; reconnect and overflow still release the complete queue.
 	if v.frameCount == len(v.frames) {
-		frames := make([]*p2p.Frame, min(maxQueuedFrames, max(1, len(v.frames)*2)))
+		frames := make([]*queuedFrame, min(maxQueuedFrames, max(1, len(v.frames)*2)))
 		n := copy(frames, v.frames[v.frameHead:])
 		copy(frames[n:], v.frames[:v.frameHead])
 		v.frames = frames
 		v.frameHead = 0
 	}
-	v.frames[(v.frameHead+v.frameCount)%len(v.frames)] = &copyFrame
+	v.frames[(v.frameHead+v.frameCount)%len(v.frames)] = &queuedFrame{f, now}
 	v.frameCount++
 	v.frameBytes += len(f.JPEG)
 	v.frameMu.Unlock()
@@ -305,7 +317,7 @@ func (v *Viewer) popFrame() *p2p.Frame {
 	// JSON/Base64 costs scale with payload size. Never hold the receive lock
 	// while serializing or copying the return string across the JNI boundary.
 	v.frameMu.Unlock()
-	return f
+	return &f.Frame
 }
 
 // TrafficJSON 回傳目前 P2P DataChannel 的累計有效資料量。

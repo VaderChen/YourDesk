@@ -18,6 +18,7 @@ import (
 	"image/draw"
 	"sync"
 	"unsafe"
+	"yourdesk/internal/framepool"
 )
 
 const preferredSoftwareJPEGBackend = "TurboJPEG CPU SIMD"
@@ -111,8 +112,8 @@ func (d *turboJPEGDecoder) Decode(data []byte) (image.Image, error) {
 	if C.tjDecompressHeader3(d.handle, p, C.ulong(len(data)), &w, &h, &sampling, &space) != 0 || w < 1 || h < 1 || w > 8192 || h > 8192 || int64(w)*int64(h) > 32<<20 {
 		return nil, errors.New("TurboJPEG 標頭或尺寸無效")
 	}
-	// 每張輸出獨立配置，避免下一次解碼覆寫顯示端仍持有的像素。
-	dst := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
+	// 只重用顯示端已交還的影格，不覆寫仍持有的像素。
+	dst := framepool.Get(int(w), int(h))
 	if C.tjDecompress2(d.handle, p, C.ulong(len(data)), (*C.uchar)(unsafe.Pointer(&dst.Pix[0])), w, C.int(dst.Stride), h, C.TJPF_RGBA, C.TJFLAG_ACCURATEDCT) != 0 {
 		return nil, errors.New("TurboJPEG 解碼失敗")
 	}

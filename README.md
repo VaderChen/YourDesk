@@ -94,7 +94,7 @@ macOS 使用遠端桌面時需允許「螢幕錄製」與「輔助使用」權�
 - [Windows／macOS／Android 串流過載與安全退出](docs/STREAMING-RECOVERY.md)
 - [桌面檔案傳輸](docs/FILE-TRANSFER.md) · [遠端命令列](docs/TERMINAL.md)
 - [建置與打包](docs/BUILD.md) · [架構說明](docs/ARCHITECTURE.md)
-- [Android Viewer 發行、簽章與測試](docs/ANDROID-BUILD.md) · [記憶體最佳化紀錄](docs/MEMORY-OPTIMIZATION-2026-09-19.md)
+- [Android Viewer 發行、簽章與測試](docs/ANDROID-BUILD.md) · [記憶體最佳化紀錄](docs/MEMORY-OPTIMIZATION-2026-09-19.md) · [串流穩定度與記憶體用量](docs/STREAM-STABILITY-MEMORY-2026-12-24.md)
 - [畫面增強模型](docs/QUICKSRNET.md) · [實驗性補幀](docs/FRAME-INTERPOLATION.md)
 
 畫面處理使用 FSR、QuickSRNet／SESR 與 RIFE。感謝原作者提供相關技術；[FSR](docs/FSR-LICENSE.txt)、[超解析度模型](internal/superres/MODEL_LICENSE.txt)及 [RIFE](internal/frameinterp/MODEL_LICENSE.txt) 的完整授權亦隨套件附上。

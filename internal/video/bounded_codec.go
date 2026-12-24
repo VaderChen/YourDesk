@@ -7,7 +7,6 @@ import (
 	"image"
 	"image/draw"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 	"yourdesk/internal/optimization"
@@ -127,7 +126,8 @@ func (d *boundedDecoder) SetDecodePolicy(p optimization.Policy) {
 
 type boundedEncoder struct {
 	*boundedCodec[IntraEncoder]
-	pixels sync.Pool
+	// 工作者與呼叫端常在不同 P；sync.Pool 的私有槽無法跨 P 取回，會反覆配置整張影格。
+	pixels atomic.Pointer[image.RGBA]
 }
 
 func boundEncoder(stalled *atomic.Bool, create func() (IntraEncoder, error)) (IntraEncoder, error) {
@@ -145,13 +145,13 @@ func (e *boundedEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 	if b.Dx() < 1 || b.Dy() < 1 || b.Dx() > 8192 || b.Dy() > 8192 || int64(b.Dx())*int64(b.Dy()) > 32<<20 {
 		return nil, ErrVideoUnavailable
 	}
-	copy, _ := e.pixels.Get().(*image.RGBA)
+	copy := e.pixels.Swap(nil)
 	if copy == nil || copy.Bounds().Size() != b.Size() {
 		copy = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	}
 	draw.Draw(copy, copy.Bounds(), src, b.Min, draw.Src)
 	r := e.call(func(resource IntraEncoder) codecOutput {
-		defer e.pixels.Put(copy)
+		defer e.pixels.Store(copy)
 		data, err := resource.Encode(copy, quality)
 		backend := "unknown"
 		if value, ok := resource.(BackendReporter); ok {
@@ -160,6 +160,16 @@ func (e *boundedEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 		return codecOutput{data: data, backend: backend, err: err}
 	})
 	return r.data, r.err
+}
+func (e *boundedEncoder) RequestKeyframe() bool {
+	r := e.call(func(resource IntraEncoder) codecOutput {
+		value, ok := resource.(KeyframeEncoder)
+		if !ok || !value.RequestKeyframe() {
+			return codecOutput{err: ErrVideoUnavailable}
+		}
+		return codecOutput{}
+	})
+	return r.err == nil
 }
 func (e *boundedEncoder) SetRate(rate, fps int) {
 	e.call(func(resource IntraEncoder) codecOutput {

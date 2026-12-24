@@ -18,6 +18,9 @@ import (
 // view 狀態由 session 的 displayMu 保護，截圖快取由 gate 保護。
 type agentVideo struct {
 	gate    sync.Mutex
+	sendMu  sync.Mutex
+	stop    context.CancelFunc // 傳送中影格的取消函式；切換視野時不必等它送完。
+	pending int                // 等待變更視野的命令數。
 	view    agentvideo.State
 	data    []byte
 	token   string
@@ -26,6 +29,40 @@ type agentVideo struct {
 
 func newAgentVideo() *agentVideo {
 	return &agentVideo{view: agentvideo.State{Mode: "streaming", Region: agentvideo.Full()}}
+}
+
+// beginSend 取得 gate。若有視野變更正在等候，返回的 context 已取消。
+func (v *agentVideo) beginSend(parent context.Context) (context.Context, func()) {
+	v.gate.Lock()
+	ctx, cancel := context.WithCancel(parent)
+	v.sendMu.Lock()
+	v.stop = cancel
+	if v.pending > 0 {
+		cancel()
+	}
+	v.sendMu.Unlock()
+	return ctx, func() {
+		v.sendMu.Lock()
+		v.stop = nil
+		v.sendMu.Unlock()
+		cancel()
+		v.gate.Unlock()
+	}
+}
+
+// lockForChange 先中止傳送中的影格；視野變更後它本來就會作廢，慢速網路上
+// 等它送完可能超過命令期限。
+func (v *agentVideo) lockForChange() {
+	v.sendMu.Lock()
+	v.pending++
+	if v.stop != nil {
+		v.stop()
+	}
+	v.sendMu.Unlock()
+	v.gate.Lock()
+	v.sendMu.Lock()
+	v.pending--
+	v.sendMu.Unlock()
 }
 
 type videoCommandRegistrar interface {
@@ -44,7 +81,7 @@ func (v *agentVideo) register(peer videoCommandRegistrar, configure func(context
 			if err := request.Validate(); err != nil {
 				return nil, err
 			}
-			v.gate.Lock()
+			v.lockForChange()
 			defer v.gate.Unlock()
 			if err := ctx.Err(); err != nil {
 				return nil, err

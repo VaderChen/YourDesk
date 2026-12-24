@@ -51,3 +51,22 @@ func TestDeltaEncoderUsesInjectedJPEGEncoder(t *testing.T) {
 		t.Fatalf("patches = %+v", patches)
 	}
 }
+
+func TestDeltaReleaseDropsBaselineAndResendsFullFrame(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 512, 256))
+	e := DeltaEncoder{TileSize: 128, Quality: 80, CompareBytes: 1 << 20}
+	if _, err := e.Encode(src, true); err != nil {
+		t.Fatal(err)
+	}
+	if patches, err := e.Encode(src, false); err != nil || len(patches) != 0 || e.previousRGBA == nil {
+		t.Fatal("測試前提不成立", len(patches), err)
+	}
+	e.Release()
+	if e.previousRGBA != nil || e.previous != nil {
+		t.Fatal("改用影片編碼後仍保留整張比較基準")
+	}
+	patches, err := e.Encode(src, false)
+	if err != nil || len(patches) != 1 || !patches[0].Keyframe || patches[0].Width != 512 || patches[0].Height != 256 {
+		t.Fatal("退回 JPEG 後未重送完整影格", len(patches), err)
+	}
+}

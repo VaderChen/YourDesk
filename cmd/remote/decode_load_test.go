@@ -82,7 +82,7 @@ func TestContinuousSlowDecodeFallsBackWithoutGrowingQueue(t *testing.T) {
 		defer cancel()
 		var s decodeLoad
 		var jpegFrames atomic.Int32
-		consumer := streampipeline.NewConsumer(ctx, func(codec byte) {
+		consumer := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, func(codec byte) {
 			if s.blocked(codec) {
 				return
 			}

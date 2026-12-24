@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/optimization"
 	_ "yourdesk/internal/pixelconv" // 將共用原生標頭納入 Go 建置相依性。
 )
@@ -30,6 +31,7 @@ type nativeIntraEncoder struct {
 	pixels                     *image.RGBA
 	pixelBuffer                C.uintptr_t
 	sequence                   int64
+	sinceKeyframe              int // 已輸出的 GOP 影格數；0 表示下一張必須是關鍵影格。
 	closed                     bool
 	bitrate, fps               int
 	gop                        int
@@ -68,6 +70,12 @@ func (e *nativeIntraEncoder) SetKeyframeInterval(n int) {
 			e.session = 0
 		}
 	}
+}
+func (e *nativeIntraEncoder) RequestKeyframe() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sinceKeyframe = 0
+	return true
 }
 func (e *nativeIntraEncoder) SetRate(bitsPerSecond, fps int) {
 	e.mu.Lock()
@@ -115,7 +123,7 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 		if status != 0 {
 			return nil, fmt.Errorf("VideoToolbox 建立硬體編碼器失敗：%d", status)
 		}
-		e.sequence = 0
+		e.sequence, e.sinceKeyframe = 0, 0
 		e.width, e.height = pw, ph
 		e.appliedBitrate, e.appliedFPS = 0, 0
 	}
@@ -151,8 +159,13 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	var size C.size_t
 	e.sequence++
 	pixelBuffer := e.pixelBuffer
-	status := C.yd_intra_encode(e.session, &pixelBuffer, (*C.uchar)(unsafe.Pointer(&rgba.Pix[0])), C.int(pw), C.int(ph), C.int(rgba.Stride), C.int64_t(e.sequence), C.int(quality), C.int(fps), C.int(e.gop), &output, &size)
+	keyframe := C.int(0)
+	if e.sinceKeyframe%e.gop == 0 {
+		keyframe, e.sinceKeyframe = 1, 0
+	}
+	status := C.yd_intra_encode(e.session, &pixelBuffer, (*C.uchar)(unsafe.Pointer(&rgba.Pix[0])), C.int(pw), C.int(ph), C.int(rgba.Stride), C.int64_t(e.sequence), C.int(quality), C.int(fps), keyframe, &output, &size)
 	e.pixelBuffer = pixelBuffer
+	e.sinceKeyframe++
 	if output != nil {
 		defer C.free(unsafe.Pointer(output))
 	}
@@ -267,7 +280,7 @@ func (d *platformDecoder) decode(payload []byte) (image.Image, string, error) {
 	} else if hardware == 0 {
 		mode = "software"
 	}
-	frame := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
+	frame := framepool.Get(int(w), int(h))
 	if status = C.yd_decoded_copy(C.uintptr_t(output), (*C.uchar)(unsafe.Pointer(&frame.Pix[0])), C.size_t(len(frame.Pix))); status != 0 {
 		return nil, "unknown", fmt.Errorf("VideoToolbox 像素轉換失敗：%d", status)
 	}

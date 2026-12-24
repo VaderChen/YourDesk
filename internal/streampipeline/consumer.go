@@ -1,23 +1,45 @@
 package streampipeline
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+	"time"
+)
 
-// Consumer 將回呼來源與單一處理 worker 分離，以兩個槽位交接所有權。
+// Consumer 將回呼來源與單一處理 worker 分離，預設以兩個槽位交接所有權。
 // 槽位包含正在處理的項目；來源自行組裝中的資料不計入交接槽位。
 // 不覆寫或丟棄已排隊的相依資料，滿載時由 Submit 反壓來源。
 type Consumer[T any] struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	free   chan *T
-	ready  chan *T
+	free   chan *slot[T]
+	ready  chan *slot[T]
 	done   chan struct{}
+	// 0 表示閒置；否則為處理中項目的交接時間，也就是佇列中最舊的項目。
+	oldest   atomic.Int64
+	started  time.Time
+	maxDelay time.Duration
 }
 
+type slot[T any] struct {
+	value T
+	at    time.Duration
+}
+
+const baseSlots = 2
+
 func NewConsumer[T any](parent context.Context, consume func(T)) *Consumer[T] {
+	return NewBurstConsumer(parent, baseSlots, 0, consume)
+}
+
+// NewBurstConsumer 容許來源成批抵達，最多 capacity 個槽位。最舊項目等待超過
+// maxDelay 時 TrySubmit 只保留原本兩個槽位，處理過慢不會累積成長延遲。
+func NewBurstConsumer[T any](parent context.Context, capacity int, maxDelay time.Duration, consume func(T)) *Consumer[T] {
+	capacity = max(baseSlots, capacity)
 	ctx, cancel := context.WithCancel(parent)
-	c := &Consumer[T]{ctx: ctx, cancel: cancel, free: make(chan *T, 2), ready: make(chan *T, 2), done: make(chan struct{})}
-	for i := 0; i < 2; i++ {
-		c.free <- new(T)
+	c := &Consumer[T]{ctx: ctx, cancel: cancel, free: make(chan *slot[T], capacity), ready: make(chan *slot[T], capacity), done: make(chan struct{}), started: time.Now(), maxDelay: maxDelay}
+	for i := 0; i < capacity; i++ {
+		c.free <- new(slot[T])
 	}
 	go func() {
 		defer close(c.done)
@@ -25,13 +47,14 @@ func NewConsumer[T any](parent context.Context, consume func(T)) *Consumer[T] {
 			select {
 			case <-ctx.Done():
 				return
-			case slot := <-c.ready:
+			case item := <-c.ready:
 				if ctx.Err() == nil {
-					consume(*slot)
+					c.oldest.Store(int64(item.at) + 1)
+					consume(item.value)
+					c.oldest.Store(0)
 				}
-				var zero T
-				*slot = zero
-				c.free <- slot
+				*item = slot[T]{}
+				c.free <- item
 			}
 		}
 	}()
@@ -44,50 +67,43 @@ func (c *Consumer[T]) Submit(value T) bool {
 	if c.ctx.Err() != nil {
 		return false
 	}
-	var slot *T
 	select {
 	case <-c.ctx.Done():
 		return false
-	case slot = <-c.free:
-	}
-	*slot = value
-	select {
-	case <-c.ctx.Done():
-		var zero T
-		*slot = zero
-		c.free <- slot
-		return false
-	case c.ready <- slot:
-		return true
+	case item := <-c.free:
+		return c.hand(item, value)
 	}
 }
 
 // TrySubmit 以非阻塞方式交接工作。來源位於網路／事件回呼時，佇列滿載
 // 應丟棄目前項目而返回，避免把處理階段的延遲反壓到來源讀取迴圈。
 func (c *Consumer[T]) TrySubmit(value T) bool {
-	if c.ctx.Err() != nil {
+	if c.ctx.Err() != nil || c.lagging() {
 		return false
 	}
-	var slot *T
 	select {
-	case slot = <-c.free:
+	case item := <-c.free:
+		return c.hand(item, value)
 	default:
 		return false
 	}
-	*slot = value
+}
+
+func (c *Consumer[T]) lagging() bool {
+	at := c.oldest.Load()
+	return at != 0 && cap(c.free)-len(c.free) >= baseSlots && time.Since(c.started)-time.Duration(at) > c.maxDelay
+}
+
+// ready 與 free 容量相同，取得槽位後交接不會阻塞。
+func (c *Consumer[T]) hand(item *slot[T], value T) bool {
+	*item = slot[T]{value, time.Since(c.started)}
 	select {
 	case <-c.ctx.Done():
-		var zero T
-		*slot = zero
-		c.free <- slot
+		*item = slot[T]{}
+		c.free <- item
 		return false
-	case c.ready <- slot:
+	case c.ready <- item:
 		return true
-	default:
-		var zero T
-		*slot = zero
-		c.free <- slot
-		return false
 	}
 }
 

@@ -18,6 +18,7 @@ type DecodeSession struct {
 	mu      sync.Mutex
 	decoder IntraDecoder
 	codec   WireCodec
+	broken  bool // 參考影格不連續，下一張關鍵影格前不可解碼。
 }
 
 func (s *DecodeSession) Decode(codec WireCodec, payload []byte) (image.Image, error) {
@@ -27,9 +28,10 @@ func (s *DecodeSession) Decode(codec WireCodec, payload []byte) (image.Image, er
 	if err != nil {
 		return nil, err
 	}
-	if (s.decoder == nil || s.codec != codec) && !key {
+	if (s.decoder == nil || s.codec != codec || s.broken) && !key {
 		return nil, ErrNeedKeyframe
 	}
+	s.broken = false
 	if s.decoder == nil || s.codec != codec {
 		if s.decoder != nil {
 			s.decoder.Close()
@@ -104,6 +106,14 @@ func (s *DecodeSession) Backend() string {
 		return value.Backend()
 	}
 	return "VideoToolbox 自動選擇解碼"
+}
+
+// Interrupt 標記參考影格已中斷。沿用原生工作階段等待關鍵影格，避免網路遺失
+// 一張影格就重建整組硬體解碼資源。
+func (s *DecodeSession) Interrupt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.broken = true
 }
 func (s *DecodeSession) Close() {
 	s.mu.Lock()

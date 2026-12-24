@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 	"yourdeskandroid/core/internal/p2p"
 )
 
@@ -55,13 +56,25 @@ func TestAndroidInputRemainsResponsiveDuringBlockedSend(t *testing.T) {
 	})
 }
 
-func TestAndroidVideoQueueHasTwoSlotsAndRecoversFromIDR(t *testing.T) {
+func TestAndroidVideoQueueAcceptsBurstButNotSlowDecoding(t *testing.T) {
 	v := NewViewer()
 	for seq := uint64(1); seq <= 3; seq++ {
 		v.enqueueFrame(p2p.Frame{Sequence: seq, Codec: 2, Keyframe: seq == 1, JPEG: []byte{1}})
 	}
+	if v.frameCount != 3 || v.ConsumeFrameRecoveryRequest() {
+		t.Fatal("成批抵達的相依幀被誤判為解碼過慢")
+	}
+	v.frames[v.frameHead].at = time.Now().Add(-maxVideoQueueDelay - time.Second)
+	v.enqueueFrame(p2p.Frame{Sequence: 4, Codec: 2, JPEG: []byte{1}})
 	if v.frameCount != 0 || !v.ConsumeFrameRecoveryRequest() {
-		t.Fatal("影片滿載仍累積相依幀")
+		t.Fatal("解碼過慢仍累積相依幀")
+	}
+	// 即使時間未到，影片張數仍有上限。
+	for seq := uint64(1); seq <= maxVideoBurstFrames+1; seq++ {
+		v.enqueueFrame(p2p.Frame{Sequence: seq, Codec: 2, Keyframe: seq == 1, JPEG: []byte{1}})
+	}
+	if v.frameCount != 0 || !v.ConsumeFrameRecoveryRequest() {
+		t.Fatal("影片佇列沒有張數上限")
 	}
 	v.enqueueFrame(p2p.Frame{Sequence: 4, Codec: 2, JPEG: []byte{1}})
 	if v.frameCount != 0 {
