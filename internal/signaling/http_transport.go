@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -113,35 +114,81 @@ func (h *httpConnection) Read(ctx context.Context) (websocket.MessageType, []byt
 	defer func() { stop(); cancel() }()
 	h.readMu.Lock()
 	defer h.readMu.Unlock()
+	var failing time.Time
 	for {
-		r, err := h.request(ctx, "GET", "/signal/messages?ack="+strconv.FormatUint(h.ack, 10), nil, 0)
-		if err != nil {
-			return 0, nil, err
-		}
-		if r.StatusCode == 204 {
-			r.Body.Close()
+		message, err := h.poll(ctx)
+		if err == nil && message == nil {
+			failing = time.Time{}
 			continue
 		}
-		if r.StatusCode != 200 {
-			err = httpSignalError(r)
-			r.Body.Close()
+		if err == nil {
+			return websocket.MessageText, message, nil
+		}
+		var temporary temporaryPollError
+		if ctx.Err() != nil || !errors.As(err, &temporary) {
 			return 0, nil, err
 		}
-		var item struct {
-			Sequence uint64          `json:"sequence"`
-			Message  json.RawMessage `json:"message"`
-		}
-		err = json.NewDecoder(io.LimitReader(r.Body, 300*1024)).Decode(&item)
-		r.Body.Close()
-		if err != nil {
+		// 訊息在確認前保留於 Server，以相同 ack 重新輪詢不會遺失或重複。
+		if failing.IsZero() {
+			failing = time.Now()
+		} else if time.Since(failing) >= pollRecovery {
 			return 0, nil, err
 		}
-		if item.Sequence != h.ack+1 {
-			return 0, nil, fmt.Errorf("HTTPS 訊號序號不連續")
+		timer := time.NewTimer(pollRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, nil, ctx.Err()
+		case <-timer.C:
 		}
-		h.ack = item.Sequence
-		return websocket.MessageText, item.Message, nil
 	}
+}
+
+const (
+	pollRecovery      = 15 * time.Second
+	pollRetryInterval = time.Second
+)
+
+// 只包含網路中斷與閘道暫時失效；工作階段失效、序號或格式錯誤立即回報。
+type temporaryPollError struct{ error }
+
+func (e temporaryPollError) Unwrap() error { return e.error }
+
+// poll 執行一次長輪詢；沒有新訊息時回傳 nil。
+func (h *httpConnection) poll(ctx context.Context) ([]byte, error) {
+	r, err := h.request(ctx, "GET", "/signal/messages?ack="+strconv.FormatUint(h.ack, 10), nil, 0)
+	if err != nil {
+		return nil, temporaryPollError{err}
+	}
+	defer r.Body.Close()
+	switch r.StatusCode {
+	case http.StatusOK:
+	case http.StatusNoContent:
+		return nil, nil
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return nil, temporaryPollError{httpSignalError(r)}
+	default:
+		return nil, httpSignalError(r)
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 300*1024))
+	if err != nil {
+		return nil, temporaryPollError{err}
+	}
+	var item struct {
+		Sequence uint64          `json:"sequence"`
+		Message  json.RawMessage `json:"message"`
+	}
+	if err := json.Unmarshal(body, &item); err != nil {
+		return nil, err
+	}
+	if item.Sequence != h.ack+1 {
+		return nil, fmt.Errorf("HTTPS 訊號序號不連續")
+	}
+	if len(item.Message) == 0 {
+		return nil, fmt.Errorf("HTTPS 訊號缺少訊息內容")
+	}
+	h.ack = item.Sequence
+	return item.Message, nil
 }
 func (h *httpConnection) Write(ctx context.Context, _ websocket.MessageType, b []byte) error {
 	ctx, cancel := context.WithCancel(ctx)

@@ -14,7 +14,7 @@ HTTPS 傳輸使用建立工作階段的 POST、POST 傳訊、GET 長輪詢與心
 
 一般 Client Host、Remote 顯示區域、未登入 Host 與 WinPE 共用 `signaling.Dial`，均適用此備援；Tailcat 與原生 P2P 的協商也沿用相同訊號通道。WSS 建立失敗才改用 HTTPS；既有連線中斷後由呼叫端重連，並非將進行中的握手無縫搬移。
 
-HTTPS 工作階段建立上限 10 秒，長輪詢上限由 Server 設為 20 秒，Client 每 15 秒送出心跳。關閉會取消待處理的輪詢、傳訊及心跳，另以最多 3 秒的 DELETE 回收工作階段；重複關閉不重複送出。POST 使用相同序號重試，GET 使用接收確認，保留原封包與簽章。診斷事件記錄所選通道，不記錄工作階段 Token。
+HTTPS 工作階段建立上限 10 秒，長輪詢上限由 Server 設為 20 秒，Client 每 15 秒送出心跳。關閉會取消待處理的輪詢、傳訊及心跳，另以最多 3 秒的 DELETE 回收工作階段；重複關閉不重複送出。POST 使用相同序號重試，GET 使用接收確認，遇到連線中斷或 502／503／504 以相同 ack 重試最多約 15 秒，保留原封包與簽章。診斷事件記錄所選通道，不記錄工作階段 Token。
 
 本次依本機 Server 的 `internal/signaling/http_transport.go` 核對協定並進行編譯確認；尚未進行實際網路阻擋、跨通道配對或 WinPE 實機驗證。
 

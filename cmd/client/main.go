@@ -277,6 +277,7 @@ func main() {
 		}()
 	}
 	// 中央服務失聯時持續重試；不影響獨立的 IP 直連入口。
+	var history registrationHistory
 	for ctx.Err() == nil {
 		if !*parentStdin {
 			fmt.Fprintln(os.Stderr, cliText("Connecting to the signaling server..."))
@@ -286,11 +287,15 @@ func main() {
 			if !*parentStdin {
 				fmt.Fprintln(os.Stderr, cliText("Signaling channel established. Waiting for a remote connection."))
 			}
+			started := time.Now()
 			err = hostsession.Stream(ctx, sig, options)
+			if !errors.Is(err, signaling.ErrHostOccupied) {
+				history.ended(started, time.Now())
+			}
 			sig.Close()
 		}
 		if err != nil {
-			if errors.Is(err, signaling.ErrHostOccupied) {
+			if errors.Is(err, signaling.ErrHostOccupied) && !history.ownStale(time.Now()) {
 				fmt.Println(`YOURDESK_UI_EVENT {"event":"host-conflict"}`)
 			}
 			authlog.Event("host-session-ended", map[string]any{"class": authlog.ErrorClass(err)})

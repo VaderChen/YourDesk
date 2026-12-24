@@ -57,6 +57,13 @@ func (h *heartbeatWebSocket) Read(ctx context.Context) (websocket.MessageType, [
 func (h *heartbeatWebSocket) Write(ctx context.Context, kind websocket.MessageType, b []byte) error {
 	return h.conn.Write(ctx, kind, b)
 }
+
+// 背景讀取持續進行，任何時候都能收到 Pong。
+func (h *heartbeatWebSocket) Ping(ctx context.Context) error { return h.conn.Ping(ctx) }
+func (h *heartbeatWebSocket) CloseNow() error {
+	defer h.cancel()
+	return h.conn.CloseNow()
+}
 func (h *heartbeatWebSocket) Close(code websocket.StatusCode, reason string) error {
 	defer h.cancel()
 	return h.conn.Close(code, reason)

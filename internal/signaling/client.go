@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -19,6 +20,7 @@ var ErrHostOccupied = errors.New("此裝置已有另一個 Host 連線")
 
 type Client struct {
 	heartbeat heartbeatSettings
+	probe     probeSettings
 	binding   string
 	conn      clientConnection
 	room      string
@@ -76,7 +78,7 @@ func Dial(ctx context.Context, url, room string, role Role, secret []byte) (*Cli
 		wire = newHeartbeatWebSocket(conn)
 	}
 	authlog.Event("signaling-connected", map[string]any{"role": role, "transport": "wss", "heartbeatProtocol": settings.Protocol})
-	c := &Client{conn: wire, room: room, role: role, secret: secret, heartbeat: settings}
+	c := &Client{conn: wire, room: room, role: role, secret: secret, heartbeat: settings, probe: defaultProbe}
 	join, err := NewEnvelope(room, role, KindJoin, joinPayload(ctx, role), secret)
 	if err != nil {
 		_ = wire.Close(websocket.StatusInternalError, "join failed")
@@ -192,10 +194,14 @@ func (c *Client) OfferAndReceive(ctx context.Context, payload any) (Envelope, er
 		return c.Receive(ctx)
 	}
 	waiting, cancel := context.WithCancel(ctx)
-	stopped := make(chan struct{})
-	writeErrors := make(chan error, 1)
-	go func() {
-		defer close(stopped)
+	defer cancel()
+	var workers sync.WaitGroup
+	failures := make(chan error, 2)
+	fail := func(err error) {
+		failures <- err
+		cancel()
+	}
+	workers.Go(func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
@@ -207,20 +213,29 @@ func (c *Client) OfferAndReceive(ctx context.Context, payload any) (Envelope, er
 				err := c.Send(writeCtx, KindOffer, payload)
 				end()
 				if err != nil {
-					writeErrors <- err
-					cancel()
+					fail(err)
 					return
 				}
 			}
 		}
-	}()
+	})
+	// 下方 Receive 持續讀取，Ping 因此能收到 Pong；離開待機後即停止確認。
+	if conn, ok := c.conn.(pinger); ok && c.probe.Interval > 0 {
+		workers.Go(func() {
+			if err := probeSignal(waiting, conn, c.probe); errors.Is(err, ErrUnresponsive) {
+				// 對端已無回應，不等待關閉交握，讓上層立即重新註冊。
+				_ = conn.CloseNow()
+				fail(err)
+			}
+		})
+	}
 	e, err := c.Receive(waiting)
 	cancel()
-	<-stopped
+	workers.Wait()
 	if err != nil {
 		select {
-		case writeErr := <-writeErrors:
-			return Envelope{}, writeErr
+		case failure := <-failures:
+			return Envelope{}, failure
 		default:
 		}
 	}

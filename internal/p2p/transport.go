@@ -49,7 +49,8 @@ type transportOffer struct {
 	Secret  string             `json:"secret,omitempty"`
 }
 
-func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
+// waiting 非 nil 時，在其結束前維持 STUN 查得的公開位址；僅供 Host 待機使用。
+func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
 	link, err := peertransport.Open(ctx, mode, host, offer)
 	if err != nil {
 		return nil, nil, err
@@ -60,6 +61,9 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 			network, e := newDiagnosticNet()
 			if e != nil {
 				return nil, nil, e
+			}
+			if waiting != nil {
+				network = &natKeepaliveNet{Net: network, waiting: waiting, interval: natKeepaliveInterval}
 			}
 			settings := webrtc.SettingEngine{}
 			settings.SetNet(network)

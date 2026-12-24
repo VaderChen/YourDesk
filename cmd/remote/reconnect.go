@@ -41,13 +41,12 @@ func newViewerReconnect(parent context.Context, g *game, url, room string, secre
 					return attempt.Err()
 				case <-old.done:
 				}
-				var sig *signaling.Client
-				var err error
-				if address, direct := signaling.DirectAddress(room); direct {
-					sig, err = signaling.DialDirect(attempt, address, secret)
-				} else {
-					sig, err = signaling.Dial(attempt, url, room, signaling.RoleViewer, secret)
-				}
+				sig, err := retry.Dial(attempt, func(ctx context.Context) (*signaling.Client, error) {
+					if address, direct := signaling.DirectAddress(room); direct {
+						return signaling.DialDirect(ctx, address, secret)
+					}
+					return signaling.Dial(ctx, url, room, signaling.RoleViewer, secret)
+				})
 				if err != nil {
 					return err
 				}

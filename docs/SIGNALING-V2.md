@@ -8,6 +8,8 @@ Client 預設在 WSS Upgrade 與 HTTPS POST `/signal/session` 請求 `YourDesk-H
 
 WebSocket v2 使用有界背景讀取，持續處理 Ping/Pong，避免密碼輸入期間或握手完成後無 Receive 導致誤判。最多暫存 16 份訊息，滿載時關閉訊號連線，避免無界記憶體；JSON、room、binding、時間與 HMAC 驗證仍由原本 Receive 路徑處理。直連 TLS 不採用中央 Server 的心跳協商。
 
+上述心跳由 Server 發起。待機 Host 另以 WebSocket Ping 主動確認往返，v1 與 v2 均適用，不改變協商內容；判定規則見[遠端重連](REMOTE-RECONNECT.md)。
+
 Join／Offer／Answer、HTTPS token／sequence／ack 的線上格式與密碼驗證不變；v2 不要求 join capabilities 宣告。`signaling-connected` 診斷事件包含實際採用的 heartbeatProtocol，HTTPS 另有 heartbeatIntervalSeconds。
 
 ## 驗證

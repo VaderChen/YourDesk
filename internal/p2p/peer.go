@@ -140,7 +140,11 @@ func NewHost(ctx context.Context, signal *signaling.Client, onControl func(Contr
 }
 func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, onControl func(Control), options ...HostOptions) (*Peer, error) {
 	filesSupported := len(options) > 0 && options[0].FilesOnly
-	pc, link, err := newTransportPC(ctx, signal, mode, true, "")
+	// 待機範圍於收到 answer 或返回時結束；先記錄位址，再收集 ICE 候選。
+	waiting, stopWaiting := context.WithCancelCause(ctx)
+	defer stopWaiting(nil)
+	offered, addressErr := readLocalAddresses()
+	pc, link, err := newTransportPC(ctx, waiting, signal, mode, true, "")
 	if err != nil {
 		return nil, err
 	}
@@ -237,9 +241,17 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		}
 		description.Transport = &transportOffer{Version: 1, Mode: mode, Secret: sealed}
 	}
-	e, err := signal.OfferAndReceive(ctx, description)
+	// 直連已有 Viewer 等候；虛擬傳輸自行處理網路切換。
+	if link == nil && !signal.IsDirect() && addressErr == nil {
+		go watchNetwork(waiting, offered, readLocalAddresses, networkWatchInterval, func() { stopWaiting(ErrNetworkChanged) })
+	}
+	e, err := signal.OfferAndReceive(waiting, description)
+	stopWaiting(nil)
 	if err != nil {
 		_ = pc.Close()
+		if errors.Is(context.Cause(waiting), ErrNetworkChanged) {
+			return nil, ErrNetworkChanged
+		}
 		return nil, err
 	}
 	if selected, ok := requestedTransport(e, description); ok {
@@ -309,7 +321,7 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			return nil, err
 		}
 	}
-	pc, link, err := newTransportPC(ctx, signal, mode, false, transportAddress)
+	pc, link, err := newTransportPC(ctx, nil, signal, mode, false, transportAddress)
 	if err != nil {
 		return nil, err
 	}
