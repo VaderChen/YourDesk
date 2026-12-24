@@ -1,6 +1,6 @@
 # 串流穩定度與記憶體用量
 
-日期：2026-12-24。適用桌面 Host、桌面 Viewer 與 Android Viewer 的接收佇列。影格格式與串流協商不變；影像通道的可靠性由 Host 建立通道時決定，因此更新 Host 後，舊版 Viewer 也會使用新的傳送方式。
+日期：2026-12-24，隨 [1.26.1224 build 2345](RELEASE-1.26.1224-build-2345.md) 發行。適用桌面 Host、桌面 Viewer 與 Android Viewer 的接收佇列。影格格式與串流協商不變；影像通道的可靠性由 Host 建立通道時決定，因此更新 Host 後，舊版 Viewer 也會使用新的傳送方式。
 
 ## 查到的原因
 
@@ -56,5 +56,7 @@ Apple M4、macOS，HEVC、GOP 10、來源上限 20 FPS、影像上限 12 Mbps。
 - 新增測試涵蓋：約 2.5% 丟包下影格完整且依序送達、完全停滯時停止排隊並放棄、等待時可取消、原生編碼器中途要求關鍵影格並由同一解碼器接續、影格重用的所有權與數量上限、成批抵達與持續過慢的區分、視野命令不等待傳送。丟包與停滯測試在還原舊設定時會失敗。
 - macOS 全套 Go 測試通過，僅未納入版本控制的本機資料夾 `reports/hollow-frame` 無法建置；相關套件另以 `-race` 通過。Android core 測試以 `-race` 通過。
 - Windows x64 的 Client、Viewer 與相關測試程式完成交叉編譯，未執行。
+
+- 在同一台 Mac 以實際 Client 與 Viewer 執行檔經 loopback 直連（背景診斷模式，每組一次、24～35 秒）：新舊版本四種組合都維持約 20 FPS，沒有解碼錯誤。被控端尖峰記憶體為舊版 131～133 MB、新版 74～84 MB；Viewer 為舊版 48～49 MB、新版 39～43 MB。
 
 尚未驗證：Windows 與 Android 實機、實際 Wi-Fi／行動網路、Tailcat 傳輸、多小時連線。Android 需重新產生 AAR 與 APK 才會包含佇列調整。

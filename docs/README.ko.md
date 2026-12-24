@@ -40,7 +40,7 @@ IP 허용 목록은 기본으로 켜져 있고 `127.0.0.1`만 허용합니다. �
 
 ## 다운로드와 시작
 
-호스트를 업데이트하면 정지 화면도 초당 최소 3회 갱신을 목표로 계속 전송합니다. macOS에서 원격 화면, 파일 전송 및 터미널 창을 열어도 Dock에는 YourDesk 아이콘 하나만 표시됩니다. 변경 사항과 검증 범위는 [1.26.1218 build 2324 릴리스 노트](RELEASE-1.26.1218-build-2324.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
+패킷 손실이나 대역폭 부족이 있어도 원격 화면이 계속 갱신되며, 스트리밍 중 메모리 사용량도 줄었습니다. 대기 중인 호스트는 네트워크 변경을 감지해 자동으로 다시 온라인 상태가 됩니다. 변경 사항과 검증 범위는 [1.26.1224 build 2345 릴리스 노트](RELEASE-1.26.1224-build-2345.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest)에서 macOS Apple Silicon용 DMG, Windows x64 또는 Windows ARM64 Portable ZIP을 받으세요. macOS 패키지는 서명 및 Apple 공증을 완료했습니다. 휴대폰용 Viewer는 [Android 릴리스](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)에서 다운로드하세요.
 
