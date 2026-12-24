@@ -56,4 +56,4 @@ Apple M4 Pro、1920×1080，同一台 Mac 以實際 Client 與 Viewer 執行檔�
 - 同一被控端連續服務六次連線，共約五分鐘：每次結束後 IOSurface 由約 19 MB 回到 0.2 MB 以下，沒有逐次累積；沒有解碼錯誤或缺幀。新版被控端配舊版 Viewer 也正常。
 - macOS 全套 Go 測試通過，僅未納入版本控制的本機資料夾 `reports/hollow-frame` 無法建置；相關套件另以 `-race` 通過。Windows x64／ARM64 Client 完成交叉編譯，未執行。
 
-尚未驗證：Windows 實機、macOS 13、多螢幕與 Retina 混用、登入前畫面、數小時連線，以及 Viewer 視窗模式的顯示。
+尚未驗證：Windows 實機、macOS 13、多螢幕與 Retina 混用、登入前畫面、超過兩小時的連線，以及 Viewer 視窗模式的顯示。

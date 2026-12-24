@@ -43,7 +43,7 @@ IP 白名單預設開啟且只允許 `127.0.0.1`；名單內免 Token、名單�
 
 ## 下載與開始使用
 
-網路丟包或頻寬不足時，遠端畫面能持續更新，減少長時間停住；串流的記憶體用量也降低。待機的被控端會偵測網路變更並自動重新上線。本次更新與驗證範圍見 [1.26.1224 build 2345 發行說明](docs/RELEASE-1.26.1224-build-2345.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
+檔案傳輸視窗的上傳與下載明顯加快，關閉連線後可以馬上重新連線；macOS 被控端串流時使用更少 CPU 與記憶體。本次更新與驗證範圍見 [1.26.1225 build 0710 發行說明](docs/RELEASE-1.26.1225-build-0710.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
 
 桌面版從 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) 下載；手機版請使用 [Android 1.26.1110 build 1451 發行頁](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)。
 
