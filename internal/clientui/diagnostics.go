@@ -31,7 +31,7 @@ func (s *server) connectionDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "DELETE" {
 		started, _ := strconv.ParseInt(r.URL.Query().Get("startedAt"), 10, 64)
 		if p != nil && p.diagnosticConnection && p.diagnostic != nil && p.diagnostic.StartedAt == started {
-			_ = p.cmd.Process.Kill()
+			p.stop()
 		}
 		respond(w, 200, map[string]bool{"ok": true})
 		return

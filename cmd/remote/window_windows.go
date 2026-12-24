@@ -97,6 +97,9 @@ func nativePrepareViewerWindow() {
 	windowsDecorationHidden = true
 }
 
+// 目前只有 macOS 依可見狀態略過繪製。
+func nativeWindowVisible() bool { return true }
+
 func nativeConfigureTitlebar() {
 	if hidden := !winChrome.initialized.Load() || winChrome.ready.Load(); hidden != windowsDecorationHidden {
 		ebiten.SetWindowDecorated(!hidden)

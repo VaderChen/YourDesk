@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"yourdesk/internal/authlog"
@@ -154,7 +155,7 @@ func main() {
 	if *room == "" {
 		identity, err := deviceid.Current()
 		if err != nil {
-			fatal(err)
+			fatal(fmt.Errorf("%s: %w", cliText("This device has no usable hardware ID; set a unique device ID with -room"), err))
 		}
 		*room = identity.UID
 		fmt.Printf("DEVICE UID: %s (%s)\n", identity.UID, identity.Source)
@@ -261,11 +262,21 @@ func main() {
 	}
 	defer releaseHost()
 	fmt.Println(`YOURDESK_UI_EVENT {"event":"host-ready"}`)
+	defer filetransfer.DiscardUploads()
 	filesAvailable := filetransfer.Available()
 	ctx = signaling.WithHostCapabilities(ctx, signaling.HostCapabilities{Schema: 1, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: clientui.ApplicationVersion(), Desktop: !headless, Terminal: terminal.Available(), Files: &filesAvailable, Clipboard: !headless})
 	options := hostsession.Options{Headless: headless, Version: clientui.ApplicationVersion(), Transport: peertransport.Mode(*transport), Display: *display, FPS: *fps, Quality: *quality, Codec: *codec, CodecGoal: optimization.Goal(*codecGoal)}
 	if *directListen != "" {
+		directDone := make(chan struct{})
+		// 對方須收到斷線通知；沒有通知時畫面會凍結約 30 秒。
+		defer func() {
+			select {
+			case <-directDone:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}()
 		go func() {
+			defer close(directDone)
 			err := signaling.ListenDirect(ctx, *directListen, secret, func(session context.Context, sig *signaling.Client) {
 				if err := hostsession.Stream(session, sig, options); err != nil {
 					slog.Warn(cliText("Direct IP connection ended"), "error", err)
@@ -278,6 +289,13 @@ func main() {
 	}
 	// 中央服務失聯時持續重試；不影響獨立的 IP 直連入口。
 	var history registrationHistory
+	var served atomic.Bool
+	registered := options // 直連入口同時使用 options，不可更動。
+	registered.OnState = func(state string) {
+		if state == "connected" {
+			served.Store(true)
+		}
+	}
 	for ctx.Err() == nil {
 		if !*parentStdin {
 			fmt.Fprintln(os.Stderr, cliText("Connecting to the signaling server..."))
@@ -288,7 +306,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, cliText("Signaling channel established. Waiting for a remote connection."))
 			}
 			started := time.Now()
-			err = hostsession.Stream(ctx, sig, options)
+			err = hostsession.Stream(ctx, sig, registered)
 			if !errors.Is(err, signaling.ErrHostOccupied) {
 				history.ended(started, time.Now())
 			}
@@ -300,6 +318,11 @@ func main() {
 			}
 			authlog.Event("host-session-ended", map[string]any{"class": authlog.ErrorClass(err)})
 			slog.Warn(cliText("Signaling connection ended; retrying shortly"), "error", err)
+		}
+		// 剛服務完一次連線就立即重新註冊，對方關閉視窗後馬上再連不必等待；
+		// 其他情況維持間隔，避免伺服器異常時持續重試。
+		if served.Swap(false) {
+			continue
 		}
 		select {
 		case <-ctx.Done():

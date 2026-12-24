@@ -25,6 +25,9 @@ func (s *server) packetTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	if in.Action == "start" {
+		s.waitStopping(r.Context(), key)
+	}
 	p := s.children[key]
 	if in.Action == "start" {
 		if p != nil {
@@ -90,7 +93,7 @@ func (s *server) packetTest(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.children[key] == p {
-				_ = p.cmd.Process.Kill()
+				p.stop()
 			}
 		}()
 		respond(w, 200, map[string]any{"token": token})
@@ -102,7 +105,7 @@ func (s *server) packetTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Action == "stop" {
-		_ = p.cmd.Process.Kill()
+		p.stop()
 		s.mu.Unlock()
 		respond(w, 200, map[string]bool{"ok": true})
 		return

@@ -88,6 +88,65 @@ test('uploads in 4 KiB chunks with client-generated begin token and percentage',
   assert.equal(item.transfer.id,item.transfer.token.slice(0,32));assert.equal(item.transfer.complete,true);
   assert.equal(h.uploads.get(item.transfer.id).bytes.length,10000);assert.equal(files.percent(10000,10000),100);
 });
+// 模擬新版被控端：公告額度，提前抵達的區塊等待前一塊寫入。
+function windowedHost(latency=()=>2){
+  const h=host(),state={active:0,peak:0,writes:[],fail:null},turns=new Map();
+  const call=async(action,params)=>{
+    if(action!=='write'){const out=await h.call(action,params);if(out.state==='uploading')out.window=16;return out;}
+    state.writes.push(params);state.peak=Math.max(state.peak,++state.active);
+    try{
+      await new Promise(resolve=>setTimeout(resolve,latency(params.offset)));
+      assert.equal(params.wait,true);const {wait,...plain}=params,item=h.uploads.get(params.id);
+      while(item.bytes.length<params.offset){
+        if(state.broken)throw Error('interrupted');
+        await new Promise(resolve=>{const list=turns.get(params.id)||[];list.push(resolve);turns.set(params.id,list);});
+      }
+      if(state.fail?.(params)){state.broken=true;throw Error('interrupted');}
+      return await h.call('write',plain);
+    }finally{state.active--;for(const resolve of turns.get(params.id)||[])resolve();turns.delete(params.id);}
+  };
+  return{...h,call,state};
+}
+const pattern=size=>new Uint8Array(size).map((_,i)=>(i*7+(i>>12))%256);
+test('windowed host receives concurrent blocks and an identical file',async()=>{
+  const data=pattern(40*4096+99),h=windowedHost(offset=>offset/4096%3===0?6:1),item=task('large',data),progress=[];
+  await files.upload(item,h.call,n=>progress.push(n),{});
+  assert.ok(h.state.peak>=3&&h.state.peak<=5,`peak ${h.state.peak}`);assert.equal(h.state.active,0);
+  assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
+  assert.deepEqual(progress,[...progress].sort((a,b)=>a-b));assert.equal(item.transfer.complete,true);
+});
+test('upload window recovers after the path becomes permanently slower',async()=>{
+  // 一開始很快，之後固定變慢；基準若不上調，每塊都會被當成排隊而停在一塊。
+  const total=60,h=windowedHost(offset=>offset/4096<6?2:90),item=task('slower',pattern(total*4096));
+  let active=0,widest=0;
+  await files.upload(item,async(action,params)=>{
+    if(action!=='write')return h.call(action,params);
+    active++;if(params.offset/4096>=total/2)widest=Math.max(widest,active);
+    try{return await h.call(action,params);}finally{active--;}
+  },()=>{},{});
+  assert.ok(widest>=4,`後半段最多同時 ${widest} 塊`);
+});
+test('host without a window still receives one block at a time without new fields',async()=>{
+  const h=host(),item=task('large',pattern(20000));let active=0,peak=0;
+  await files.upload(item,async(action,params)=>{peak=Math.max(peak,++active);await new Promise(resolve=>setTimeout(resolve,1));try{return await h.call(action,params);}finally{active--;}},()=>{},{});
+  assert.equal(peak,1);assert.ok(h.calls.filter(call=>call.action==='write').every(call=>!('wait' in call.params)));
+});
+test('pausing a windowed upload settles blocks in flight and resumes contiguously',async()=>{
+  const data=pattern(30*4096),h=windowedHost(),item=task('large',data),control={};
+  await assert.rejects(files.upload(item,h.call,n=>{if(n>=8*4096)control.paused=true;},control),isCode('paused'));
+  const sent=h.state.writes.length;assert.equal(h.state.active,0);
+  assert.equal(item.transfer.offset,h.uploads.get(item.transfer.id).bytes.length);assert.equal(item.transfer.offset,sent*4096);
+  await new Promise(resolve=>setTimeout(resolve,20));assert.equal(h.state.writes.length,sent);
+  control.paused=false;await files.upload(item,h.call,()=>{},control);
+  assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
+});
+test('a failed block rejects only after every other block has settled',async()=>{
+  const data=pattern(30*4096),h=windowedHost(),item=task('large',data);h.state.fail=params=>params.offset===10*4096;
+  await assert.rejects(files.upload(item,h.call,()=>{},{}));
+  assert.equal(h.state.active,0);assert.equal(item.transfer.offset,10*4096);assert.equal(h.uploads.get(item.transfer.id).bytes.length,10*4096);
+  h.state.fail=null;h.state.broken=false;await files.upload(item,h.call,()=>{},{});
+  assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
+});
 test('manual pause keeps token/File and resumes only from confirmed offset',async()=>{
   const h=host(),item=task('large',new Uint8Array(9000)),control={};
   await assert.rejects(files.upload(item,h.call,n=>{if(n>=4096)control.paused=true;},control),isCode('paused'));

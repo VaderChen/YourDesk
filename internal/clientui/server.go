@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/childprocess"
@@ -91,6 +92,7 @@ type process struct {
 	authRequired                 bool
 	cmd                          *exec.Cmd
 	done                         chan struct{}
+	stopping                     atomic.Bool // 已要求結束，尚在收尾。
 	kind, siteID                 string
 }
 type Preferences struct {
@@ -322,7 +324,11 @@ func Run(ctx context.Context, options Options) error {
 	var children []*process
 	for _, p := range s.children {
 		children = append(children, p)
-		_ = p.cmd.Process.Kill()
+		if p.kind == "terminal-window" || p.kind == "files-window" {
+			_ = p.cmd.Process.Kill()
+		} else {
+			p.stop()
+		}
 	}
 	s.mu.Unlock()
 	for _, p := range children {
@@ -509,7 +515,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		s.info["secret"] = request.Secret
 		s.info["passwordNeedsChange"] = "false"
 		if host := s.children["host"]; host != nil {
-			_ = host.cmd.Process.Kill()
+			host.stop()
 		}
 		respond(w, 200, map[string]bool{"ok": true})
 	case r.URL.Path == "/api/preferences" && r.Method == "PUT":
@@ -604,6 +610,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
+		s.waitStopping(r.Context(), "quick")
 		room := strings.TrimSpace(request.Room)
 		if room == "" || len(room) > 200 || strings.ContainsAny(room, "\r\n\t") {
 			fail(w, errors.New("請貼上有效的裝置 ID"))
@@ -707,6 +714,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
+		s.waitStopping(r.Context(), "viewer:"+request.ID)
 		if request.Files && (request.Terminal || request.Diagnostics) {
 			fail(w, errors.New("檔案傳輸不能與其他連線模式同時啟用"))
 			return
@@ -788,11 +796,11 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if p := s.children[request.Key]; p != nil {
-			// 遠端顯示 的既有 UI 迴圈不因 SIGTERM 結束；結束整個子程序才能釋放連線。
-			if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				fail(w, err)
-				return
-			}
+			p.stop()
+			// 真正結束才回覆，呼叫端可以立即重新啟動同一站台；逾時由 stop 強制終止。
+			s.mu.Unlock()
+			<-p.done
+			s.mu.Lock()
 		}
 		respond(w, 200, map[string]bool{"ok": true})
 	default:
@@ -1046,7 +1054,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 				s.notice = "檔案傳輸視窗意外結束，請查看啟動終端的錯誤訊息。"
 			}
 			if remote := s.children["viewer:"+p.fileOwner.siteID]; remote == p.fileOwner && remote.fileConnection {
-				_ = remote.cmd.Process.Kill()
+				remote.stop()
 			}
 		}
 		if p.terminalConnection && s.preferences.CloseWindowOnDisconnect {
@@ -1058,7 +1066,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 		}
 		if p.kind == "terminal-window" && p.terminalOwner != nil {
 			if remote := s.children["viewer:"+p.terminalOwner.siteID]; remote != nil && remote.terminalConnection && remote == p.terminalOwner {
-				_ = remote.cmd.Process.Kill()
+				remote.stop()
 			}
 		}
 		// 遠端結束時保留視窗供閱讀最後輸出，視窗的輪詢會顯示斷線狀態。

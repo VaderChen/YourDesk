@@ -6,6 +6,8 @@ import (
 	"image"
 	"image/draw"
 	"math"
+
+	"yourdesk/internal/nativeframe"
 )
 
 type Region struct {
@@ -38,6 +40,7 @@ func (r Region) Bounds(b image.Rectangle) image.Rectangle {
 	return image.Rect(x, y, min(b.Max.X, max(x+1, b.Min.X+int(math.Ceil((r.X+r.Width)*float64(b.Dx()))))), min(b.Max.Y, max(y+1, b.Min.Y+int(math.Ceil((r.Y+r.Height)*float64(b.Dy()))))))
 }
 func (r Region) Crop(src image.Image) *image.RGBA {
+	src = nativeframe.Pixels(src)
 	b := r.Bounds(src.Bounds())
 	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(out, out.Bounds(), src, b.Min, draw.Src)

@@ -82,24 +82,27 @@ func TestFilesWindowRebindsOnlyAuthenticatedSameTarget(t *testing.T) {
 func TestFilesWindowDoesNotRebindAcrossIdentityOrLiveOwner(t *testing.T) {
 	old := &process{siteID: "one", credentialKey: "target", done: finishedFilesProcess()}
 	window := &process{kind: "files-window", fileOwner: old, stdin: &filesWindowPipe{}, done: make(chan struct{})}
-	valid := process{siteID: "one", credentialKey: "target", fileConnection: true, stage: "connected", done: make(chan struct{})}
-	if !canRebindFilesWindow(window, &valid) {
+	remote := func() *process {
+		return &process{siteID: "one", credentialKey: "target", fileConnection: true, stage: "connected", done: make(chan struct{})}
+	}
+	valid := remote()
+	if !canRebindFilesWindow(window, valid) {
 		t.Fatal("valid rebind rejected")
 	}
 	for _, change := range []func(*process){func(p *process) { p.siteID = "two" }, func(p *process) { p.credentialKey = "other" }, func(p *process) { p.credentialKey = "" }, func(p *process) { p.mcpOwned = true }, func(p *process) { p.fileConnection = false }, func(p *process) { p.stage = "authenticating" }} {
-		other := valid
-		change(&other)
-		if canRebindFilesWindow(window, &other) {
+		other := remote()
+		change(other)
+		if canRebindFilesWindow(window, other) {
 			t.Fatal("foreign or unauthenticated rebind allowed")
 		}
 	}
 	old.done = make(chan struct{})
-	if canRebindFilesWindow(window, &valid) {
+	if canRebindFilesWindow(window, valid) {
 		t.Fatal("stole live peer window")
 	}
 	old.done = finishedFilesProcess()
 	window.done = finishedFilesProcess()
-	if canRebindFilesWindow(window, &valid) {
+	if canRebindFilesWindow(window, valid) {
 		t.Fatal("reused closed window")
 	}
 }

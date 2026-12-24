@@ -15,6 +15,8 @@ void yd_cancel_system_shortcut(void);
 void yd_set_crop(int state, const char *message);
 int yd_titlebar_overlay(void);
 int yd_titlebar_visible(void);
+void yd_prepare_window(void);
+int yd_window_visible(void);
 void yd_configure_titlebar(const char *html);
 void yd_set_displays(int index, int count, int pending);
 #include <stdlib.h>
@@ -104,7 +106,8 @@ func nativeShowCloseConfirmation() { C.yd_show_close_confirmation() }
 func nativeVirtualKeyboardPointerOver() bool { return C.yd_virtual_keyboard_hit() != 0 }
 func nativeTitlebarPopupOpen() bool          { return false }
 
-func nativePrepareViewerWindow() {}
+func nativePrepareViewerWindow() { C.yd_prepare_window() }
+func nativeWindowVisible() bool  { return C.yd_window_visible() != 0 }
 
 func nativeSetEnhancementStatus(status enhancementDisplayStatus) {
 	data, err := json.Marshal(status)

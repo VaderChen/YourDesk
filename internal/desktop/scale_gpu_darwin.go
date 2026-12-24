@@ -4,9 +4,10 @@ package desktop
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Foundation -framework CoreImage -framework Metal -framework CoreGraphics
+#cgo LDFLAGS: -framework Foundation -framework CoreImage -framework Metal -framework CoreGraphics -framework CoreVideo
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
 
 static void *yd_scale_create(void) {
  @autoreleasepool {
@@ -40,12 +41,35 @@ static int yd_scale_render(void *handle,const unsigned char *src,int sw,int sh,i
   } @catch(NSException *exception) { return 0; }
  }
 }
+// 來源與目的都是 IOSurface，像素全程留在 GPU；等待完成後才返回，編碼器不會讀到未完成的畫面。
+static int yd_scale_render_frame(void *handle,uintptr_t source,uintptr_t target,int sw,int sh,int dw,int dh) {
+ @autoreleasepool {
+  @try {
+   CIImage *input=[CIImage imageWithCVPixelBuffer:(CVPixelBufferRef)source options:@{kCIImageColorSpace:[NSNull null]}];
+   CIFilter *filter=[CIFilter filterWithName:@"CILanczosScaleTransform"];
+   [filter setValue:input forKey:kCIInputImageKey];
+   [filter setValue:@((double)dh/sh) forKey:kCIInputScaleKey];
+   [filter setValue:@(((double)dw/sw)/((double)dh/sh)) forKey:kCIInputAspectRatioKey];
+   CIImage *output=filter.outputImage;
+   if (!input || !output) return 0;
+   CIRenderDestination *destination=[[[CIRenderDestination alloc] initWithPixelBuffer:(CVPixelBufferRef)target] autorelease];
+   destination.colorSpace=NULL;
+   NSError *error=nil;
+   CIRenderTask *task=[(CIContext *)handle startTaskToRender:output fromRect:CGRectMake(0,0,dw,dh) toDestination:destination atPoint:CGPointZero error:&error];
+   if (!task || ![task waitUntilCompletedAndReturnError:&error]) return 0;
+   return 1;
+  } @catch(NSException *exception) { return 0; }
+ }
+}
 */
 import "C"
 import (
 	"fmt"
 	"image"
+	"runtime"
 	"unsafe"
+
+	"yourdesk/internal/nativeframe"
 )
 
 type metalScaler struct{ context unsafe.Pointer }
@@ -62,5 +86,31 @@ func (s *metalScaler) Scale(src, dst *image.RGBA) error {
 		return fmt.Errorf("Metal 縮圖失敗")
 	}
 	return nil
+}
+
+func (s *metalScaler) ScaleFrame(src, reuse image.Image, width, height int) (image.Image, bool, error) {
+	source, ok := src.(*nativeframe.Frame)
+	if !ok {
+		return nil, false, nil
+	}
+	target, ok := reuse.(*nativeframe.Frame)
+	if !ok || target.Bounds().Size() != image.Pt(width, height) {
+		var err error
+		if target, err = nativeframe.New(width, height); err != nil {
+			return nil, true, err
+		}
+	}
+	target.Invalidate()
+	b := source.Bounds()
+	rendered := C.yd_scale_render_frame(s.context, C.uintptr_t(source.Handle()), C.uintptr_t(target.Handle()), C.int(b.Dx()), C.int(b.Dy()), C.int(width), C.int(height))
+	runtime.KeepAlive(source)
+	runtime.KeepAlive(target)
+	if rendered == 0 {
+		if target != reuse {
+			target.Release()
+		}
+		return nil, true, fmt.Errorf("Metal 影格縮圖失敗")
+	}
+	return target, true, nil
 }
 func (s *metalScaler) Close() { C.yd_scale_close(s.context); s.context = nil }

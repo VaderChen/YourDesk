@@ -2,7 +2,6 @@ package video
 
 import (
 	"image"
-	"image/draw"
 	"sync"
 	"yourdesk/internal/softwarevideo"
 )
@@ -11,6 +10,7 @@ type softwareAV1Encoder struct {
 	mu             sync.Mutex
 	encoder        *softwarevideo.Encoder
 	sequence       []byte
+	pixels         *image.RGBA // 奇數尺寸補邊用。
 	rate, fps, gop int
 	closed         bool
 }
@@ -38,6 +38,7 @@ func (e *softwareAV1Encoder) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closed = true
+	e.pixels = nil
 	return e.encoder.Close()
 }
 func (e *softwareAV1Encoder) Encode(src image.Image, quality int) ([]byte, error) {
@@ -51,17 +52,7 @@ func (e *softwareAV1Encoder) Encode(src image.Image, quality int) ([]byte, error
 	if b.Dx() <= 0 || b.Dy() <= 0 || w > 8192 || h > 8192 || w*h > 32<<20 {
 		return nil, ErrVideoUnavailable
 	}
-	pixels := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(pixels, image.Rect(0, 0, b.Dx(), b.Dy()), src, b.Min, draw.Src)
-	if w > b.Dx() {
-		for y := 0; y < b.Dy(); y++ {
-			copy(pixels.Pix[y*pixels.Stride+(w-1)*4:], pixels.Pix[y*pixels.Stride+(w-2)*4:y*pixels.Stride+(w-1)*4])
-		}
-	}
-	if h > b.Dy() {
-		copy(pixels.Pix[(h-1)*pixels.Stride:], pixels.Pix[(h-2)*pixels.Stride:(h-1)*pixels.Stride])
-	}
-	data, err := e.encoder.Encode(pixels, e.rate, e.fps, e.gop, quality)
+	data, err := e.encoder.Encode(evenPixels(src, &e.pixels), e.rate, e.fps, e.gop, quality)
 	if err != nil {
 		return nil, err
 	}

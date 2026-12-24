@@ -28,6 +28,13 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	passwords := newPasswordInput()
+	go func() {
+		select {
+		case <-passwords.quit:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	secret, err := passwords.read(ctx, false)
 	if err != nil {
 		return err

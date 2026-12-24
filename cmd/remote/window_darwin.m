@@ -376,6 +376,22 @@ static void ydUpdateTitlebar(void) {
 
 static void ydUpdateTitlebarVisibility(void);
 
+// 視窗內容是否真的顯示在螢幕上：尚未顯示完成、縮到 Dock、被完全遮住或螢幕休眠時為否。
+static atomic_bool windowVisible = false;
+static void ydRefreshWindowVisible(NSWindow *window) {
+    atomic_store(&windowVisible, window.visible && (window.occlusionState & NSWindowOcclusionStateVisible) != 0);
+}
+int yd_window_visible(void) { return atomic_load(&windowVisible); }
+
+// 必須在引擎建立視窗前呼叫，才不會錯過第一次通知。
+void yd_prepare_window(void) {
+    @autoreleasepool {
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            if (ydSupportsTitlebarControls(note.object)) ydRefreshWindowVisible(note.object);
+        }];
+    }
+}
+
 void yd_configure_titlebar(const char *html) {
     if (atomic_load(&titlebarConfigured) || atomic_exchange(&titlebarConfigurePending, true)) return;
     NSString *page = [[NSString alloc] initWithUTF8String:html];
@@ -527,6 +543,7 @@ int yd_fullscreen_transitioning(void) { return atomic_load(&fullscreenTransition
 static void ydUpdateTitlebarVisibility(void) {
     NSWindow *window = titlebarWeb.window;
     if (!window) return;
+    ydRefreshWindowVisible(window); // 每 50 ms 校正一次，不只依賴通知。
     BOOL fullscreen = atomic_load(&fullscreenActive);
     // 僅在本視窗取得焦點時覆蓋系統列，切到其他 App 即還原。
     BOOL presentation = fullscreen && window.keyWindow && NSApp.active;

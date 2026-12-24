@@ -8,7 +8,9 @@ import (
 	"time"
 )
 
-const processInputCapacity = 16
+// 檔案區塊會同時送出；佇列須容納全部額度，另留給焦點、策略與結束等控制訊息，
+// 否則管道短暫停頓就會拒絕區塊，使傳輸中斷。
+const processInputCapacity = filePendingLimit + 16
 const processInputTimeout = 10 * time.Second
 
 var errProcessInputBusy = errors.New("子程序控制佇列已滿，請稍後重試")

@@ -1,6 +1,6 @@
 # 三階段雙緩衝串流與本機 Smoke
 
-擷取、縮圖／編碼、傳輸改為三個獨立 worker，由 `internal/streampipeline` 共用模組串接。各交接點最多兩個工作槽位：擷取可與上一張編碼重疊，編碼可與上一張傳送重疊。這是工作所有權的雙緩衝；擷取 API 仍配置獨立像素記憶體，尚非零拷貝或固定像素記憶體池。
+擷取、縮圖／編碼、傳輸改為三個獨立 worker，由 `internal/streampipeline` 共用模組串接。各交接點最多兩個工作槽位：擷取可與上一張編碼重疊，編碼可與上一張傳送重疊。這是工作所有權的雙緩衝。macOS 硬體編碼自 2026-12-25 起直接使用擷取緩衝區，見[零複製擷取與編碼路徑](ZERO-COPY-CAPTURE-2026-12-25.md)；其他平台仍配置獨立像素記憶體。
 
 ## 正式系統啟用方式
 
@@ -58,9 +58,9 @@ go test -race ./internal/streampipeline
 
 ## 持續擷取改善
 
-檢查原擷取套件後發現，macOS 每次 Capture 都重新呼叫 SCShareableContent 查詢，再用 SCScreenshotManager 進行一次截圖。新版 macOS 改為持續 SCStream，螢幕與尺寸未改變時重用工作階段，原生回呼只保留最新完整畫面。固定最高 60 FPS，符合目前來源設定範圍；消費端仍依使用者 FPS 上限取樣。ScreenCaptureKit 內部 queueDepth 使用官方最低值 3，這與 Go 階段間的雙緩衝槽位不同。
+檢查原擷取套件後發現，macOS 每次 Capture 都重新呼叫 SCShareableContent 查詢，再用 SCScreenshotManager 進行一次截圖。新版 macOS 改為持續 SCStream，螢幕與尺寸未改變時重用工作階段，原生回呼只保留最新完整畫面。固定最高 60 FPS，符合目前來源設定範圍；消費端仍依使用者 FPS 上限取樣。ScreenCaptureKit 內部 queueDepth 為 5：下游兩個槽位可能各持有一張擷取緩衝區，低於此值會使擷取停住。
 
-回呼交接保留 CVPixelBuffer，複製時再額外保留，完成後釋放；輸出轉為既有 RGBA 以相容編碼器。仍有 CPU 記憶體複製，不宣稱零拷貝或純硬體擷取。原生擷取沒有新完整幀時，未到更新期限就略過，到期則重新向系統擷取。啟動或執行失敗暫用原截圖路徑，30 秒後才重試；螢幕／尺寸變更重建 session，關閉時移除回呼並停止擷取。Windows 仍使用原擷取路徑，尚未有 Windows 實機效能結論。
+回呼交接的 CVPixelBuffer 參考直接移交下游，硬體編碼與 GPU 縮圖不經 CPU 複製；JPEG、AV1 軟體編碼與裁切才轉為 RGBA。使用者須以 `framepool.Put` 歸還影格。原生擷取沒有新完整幀時，未到更新期限就略過，到期則重新向系統擷取。啟動或執行失敗暫用原截圖路徑，30 秒後才重試；螢幕／尺寸變更重建 session，關閉時移除回呼並停止擷取。Windows 仍使用原擷取路徑，尚未有 Windows 實機效能結論。
 
 同機、1920×1080、每輪暖機兩幀與測量 40 幀、交錯兩輪。下表均為雙緩衝：
 

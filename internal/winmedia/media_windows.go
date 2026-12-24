@@ -32,6 +32,7 @@ type result struct {
 }
 type Session struct {
 	worker *ownedworker.Worker[*C.yd_media, result]
+	inputs pixelInputs
 }
 
 // 驅動卡住後不在同一程序反覆建立工作者；既有串流退回軟體處理。
@@ -93,9 +94,9 @@ func (s *Session) EncodeCodec(src *image.RGBA, bitrate, fps, quality, gop, codec
 	if !validRGBA(src) {
 		return nil, nil, "", fmt.Errorf("無效的 RGBA 影格")
 	}
-	src = ownedRGBA(src)
+	src = s.inputs.own(src)
 	r := s.call(func(native *C.yd_media) result {
-		defer releaseOwnedRGBA(src)
+		defer s.inputs.release(src)
 		var out C.yd_media_output
 		defer C.yd_media_free(&out)
 		hr := C.yd_media_encode_format(native, C.int(codec), (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(src.Bounds().Dx()), C.int(src.Bounds().Dy()), C.int(src.Stride), C.int(bitrate), C.int(fps), C.int(quality), C.int(gop), &out)
@@ -137,10 +138,10 @@ func (s *Session) Scale(src, dst *image.RGBA) (string, error) {
 	if !validRGBA(src) || !validRGBA(dst) {
 		return "", fmt.Errorf("無效的縮圖緩衝")
 	}
-	src = ownedRGBA(src)
-	output := image.NewRGBA(image.Rect(0, 0, dst.Bounds().Dx(), dst.Bounds().Dy()))
+	src = s.inputs.own(src)
+	output := framepool.Get(dst.Bounds().Dx(), dst.Bounds().Dy())
 	r := s.call(func(native *C.yd_media) result {
-		defer releaseOwnedRGBA(src)
+		defer s.inputs.release(src)
 		hr := C.yd_media_scale(native, (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(src.Bounds().Dx()), C.int(src.Bounds().Dy()), C.int(src.Stride), (*C.uchar)(unsafe.Pointer(&output.Pix[0])), C.int(output.Bounds().Dx()), C.int(output.Bounds().Dy()), C.int(output.Stride))
 		if hr < 0 {
 			return result{err: failure("D3D11 縮圖", hr)}
@@ -152,6 +153,7 @@ func (s *Session) Scale(src, dst *image.RGBA) (string, error) {
 		for y := 0; y < output.Bounds().Dy(); y++ {
 			copy(dst.Pix[y*dst.Stride:y*dst.Stride+output.Stride], output.Pix[y*output.Stride:(y+1)*output.Stride])
 		}
+		framepool.Put(output) // 失敗或逾時的輸出可能仍在原生呼叫中，交給 GC。
 	}
 	return r.backend, r.err
 }

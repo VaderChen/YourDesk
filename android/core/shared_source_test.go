@@ -1,0 +1,43 @@
+package core
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// Android core 是獨立 module，協定與安全相關檔案由桌面版手動同步。
+// 這些檔案必須逐字相同，否則兩端可能對簽章、配對或串流設定有不同解讀。
+func TestSharedSourcesMatchDesktop(t *testing.T) {
+	desktop := filepath.Join("..", "..", "internal")
+	if _, err := os.Stat(desktop); err != nil {
+		t.Skip("單獨取用 Android core 時沒有桌面原始碼")
+	}
+	for _, name := range []string{
+		"p2p/command_deadline.go",
+		"security/local_secret.go",
+		"security/pairing.go",
+		"security/signal_http.go",
+		"security/tls_client.go",
+		"signaling/protocol.go",
+		"signaling/transport_secret.go",
+		"streamconfig/config.go",
+	} {
+		want, err := os.ReadFile(filepath.Join(desktop, name))
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		got, err := os.ReadFile(filepath.Join("internal", name))
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		// 只有 module 路徑可以不同。
+		got = bytes.ReplaceAll(got, []byte("yourdeskandroid/core/internal"), []byte("yourdesk/internal"))
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s 與桌面版不同步", name)
+		}
+	}
+}

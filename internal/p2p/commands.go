@@ -5,12 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
 )
 
 const CommandVersion = 1
+
+const (
+	maxActiveCommands = 4  // 未另行公告額度的指令共用；舊版對端對所有指令都是此值。
+	maxCommandWindow  = 16 // 單一指令可公告的同時處理數量上限。
+)
 
 var ErrCommandUnsupported = errors.New("對端未提供此 P2P 指令")
 
@@ -19,6 +25,8 @@ type CommandCapabilities struct {
 	ClipboardWindow uint32   `json:"clipboardWindow,omitempty"`
 	Version         int      `json:"version"`
 	Methods         []string `json:"methods"`
+	// Windows 是各指令可同時處理的數量，不佔用其他指令的共用額度。
+	Windows map[string]int `json:"windows,omitempty"`
 }
 type CommandRequest struct {
 	TimeoutMS *int64          `json:"timeoutMs,omitempty"`
@@ -44,6 +52,9 @@ type commandState struct {
 	received       map[uint64]*CommandResponse
 	sequence, high uint64
 	active         int
+	windows        map[string]int // 本機公告的額度。
+	running        map[string]int // 使用自有額度且正在處理的數量。
+	announceMu     sync.Mutex
 }
 
 func (p *Peer) commandsInit() {
@@ -51,6 +62,8 @@ func (p *Peer) commandsInit() {
 		p.commands.handlers = map[string]func(context.Context, json.RawMessage) (any, error){}
 		p.commands.pending = map[uint64]chan CommandResponse{}
 		p.commands.received = map[uint64]*CommandResponse{}
+		p.commands.windows = map[string]int{}
+		p.commands.running = map[string]int{}
 	})
 }
 func (p *Peer) localCommands() CommandCapabilities {
@@ -62,9 +75,12 @@ func (p *Peer) localCommands() CommandCapabilities {
 		methods = append(methods, name)
 	}
 	sort.Strings(methods)
-	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true, ClipboardWindow: clipboardReceiveWindow}
+	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true, ClipboardWindow: clipboardReceiveWindow, Windows: maps.Clone(p.commands.windows)}
 }
 func (p *Peer) announceCommands() {
+	// 取得清單與送出須為同一步；通道開啟與註冊同時發生時，較舊的清單不可最後送達。
+	p.commands.announceMu.Lock()
+	defer p.commands.announceMu.Unlock()
 	_ = p.SendControl(Control{Type: "command-capabilities", CommandCapabilities: ptrCapabilities(p.localCommands())})
 }
 func ptrCapabilities(c CommandCapabilities) *CommandCapabilities { return &c }
@@ -96,12 +112,34 @@ func (p *Peer) RegisterCommandParams(name string, handler func(context.Context, 
 	p.announceCommands()
 	return nil
 }
+
+// RegisterCommandWindow 註冊可同時處理多個請求的指令。處理函式須自行確保並行安全，
+// 執行順序不保證與請求順序相同。
+func (p *Peer) RegisterCommandWindow(name string, window int, handler func(context.Context, json.RawMessage) (any, error)) error {
+	if window < 1 || window > maxCommandWindow {
+		return errors.New("無效的 P2P 指令額度")
+	}
+	p.commandsInit()
+	p.commands.mu.Lock()
+	p.commands.windows[name] = window
+	p.commands.mu.Unlock()
+	return p.RegisterCommandParams(name, handler)
+}
+
+// CommandWindow 回傳對端公告的同時處理數量；未公告時為 0，須沿用共用額度。
+func (p *Peer) CommandWindow(method string) int {
+	p.commandsInit()
+	p.commands.mu.Lock()
+	defer p.commands.mu.Unlock()
+	return max(0, min(maxCommandWindow, p.commands.remote.Windows[method]))
+}
 func (p *Peer) RemoteCommands() CommandCapabilities {
 	p.commandsInit()
 	p.commands.mu.Lock()
 	defer p.commands.mu.Unlock()
 	c := p.commands.remote
 	c.Methods = append([]string(nil), c.Methods...)
+	c.Windows = maps.Clone(c.Windows)
 	return c
 }
 func (p *Peer) SupportsCommand(method string) bool {
@@ -175,14 +213,14 @@ func (p *Peer) handleCommand(c Control) bool {
 		p.acceptClipboardCredit(1, c.ClipboardPriorityConsumed)
 		return true
 	case "command-capabilities":
-		if v := c.CommandCapabilities; v != nil && v.Version == CommandVersion && len(v.Methods) <= 64 {
+		if v := c.CommandCapabilities; v != nil && v.Version == CommandVersion && len(v.Methods) <= 64 && len(v.Windows) <= 64 {
 			for _, m := range v.Methods {
 				if len(m) > 64 {
 					return true
 				}
 			}
 			p.commands.mu.Lock()
-			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout, ClipboardWindow: v.ClipboardWindow}
+			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout, ClipboardWindow: v.ClipboardWindow, Windows: maps.Clone(v.Windows)}
 			p.commands.mu.Unlock()
 			p.setClipboardWindow(v.ClipboardWindow)
 		}
@@ -237,7 +275,12 @@ func (p *Peer) handleCommand(c Control) bool {
 			reject("stale_request", "過期的指令序號")
 			return true
 		}
-		if p.commands.active >= 4 {
+		window := p.commands.windows[r.Method]
+		full := p.commands.active >= maxActiveCommands
+		if window > 0 {
+			full = p.commands.running[r.Method] >= window
+		}
+		if full {
 			p.commands.mu.Unlock()
 			reject("busy", "對端忙碌")
 			return true
@@ -251,7 +294,11 @@ func (p *Peer) handleCommand(c Control) bool {
 			}
 		}
 		p.commands.received[r.ID] = nil
-		p.commands.active++
+		if window > 0 {
+			p.commands.running[r.Method]++
+		} else {
+			p.commands.active++
+		}
 		handler := p.commands.handlers[r.Method]
 		p.commands.mu.Unlock()
 		request := *r
@@ -314,7 +361,11 @@ func (p *Peer) handleCommand(c Control) bool {
 			}
 			p.commands.mu.Lock()
 			p.commands.received[request.ID] = &response
-			p.commands.active--
+			if window > 0 {
+				p.commands.running[request.Method]--
+			} else {
+				p.commands.active--
+			}
 			p.commands.mu.Unlock()
 			_ = p.SendControl(Control{Type: "command-response", CommandResponse: &response})
 			if request.Method == "session.disconnect" && response.Code == "" {

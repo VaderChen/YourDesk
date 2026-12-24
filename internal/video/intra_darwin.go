@@ -11,11 +11,12 @@ import "C"
 import (
 	"fmt"
 	"image"
-	"image/draw"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 	"yourdesk/internal/framepool"
+	"yourdesk/internal/nativeframe"
 	"yourdesk/internal/optimization"
 	_ "yourdesk/internal/pixelconv" // 將共用原生標頭納入 Go 建置相依性。
 )
@@ -29,13 +30,14 @@ type nativeIntraEncoder struct {
 	codec                      C.CMVideoCodecType
 	width, height              int
 	pixels                     *image.RGBA
-	pixelBuffer                C.uintptr_t
+	converted                  *nativeframe.Frame // 僅在來源不是原生影格時使用。
 	sequence                   int64
 	sinceKeyframe              int // 已輸出的 GOP 影格數；0 表示下一張必須是關鍵影格。
 	closed                     bool
 	bitrate, fps               int
 	gop                        int
 	appliedBitrate, appliedFPS int
+	appliedQuality             int
 }
 
 func (e *nativeIntraEncoder) Backend() string { return "VideoToolbox 硬體編碼" }
@@ -87,10 +89,7 @@ func (e *nativeIntraEncoder) Close() error {
 	defer e.mu.Unlock()
 	e.closed = true
 	e.pixels = nil
-	if e.pixelBuffer != 0 {
-		C.yd_pixel_close(e.pixelBuffer)
-		e.pixelBuffer = 0
-	}
+	e.releaseConverted()
 	if e.session != 0 {
 		C.yd_intra_close(e.session)
 		e.session = 0
@@ -111,10 +110,7 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	// 4:2:0 硬體編碼採偶數尺寸，畫面顯示時依原始尺寸裁切。
 	pw, ph := (w+1)&^1, (h+1)&^1
 	if e.session == 0 || e.width != pw || e.height != ph {
-		if e.pixelBuffer != 0 {
-			C.yd_pixel_close(e.pixelBuffer)
-			e.pixelBuffer = 0
-		}
+		e.releaseConverted()
 		if e.session != 0 {
 			C.yd_intra_close(e.session)
 			e.session = 0
@@ -125,7 +121,7 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 		}
 		e.sequence, e.sinceKeyframe = 0, 0
 		e.width, e.height = pw, ph
-		e.appliedBitrate, e.appliedFPS = 0, 0
+		e.appliedBitrate, e.appliedFPS, e.appliedQuality = 0, 0, 0
 	}
 	if e.bitrate > 0 && (e.bitrate != e.appliedBitrate || e.fps != e.appliedFPS) {
 		if status := C.yd_intra_rate(e.session, C.int(e.bitrate), C.int(e.fps)); status != 0 {
@@ -137,34 +133,24 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	if fps < 1 {
 		fps = 30
 	}
-	// 偶數 RGBA 直接讀來源；僅補邊／非 RGBA 需要重用中間緩衝。
-	rgba, direct := src.(*image.RGBA)
-	if !direct || pw != w || ph != h {
-		if e.pixels == nil || e.pixels.Bounds().Size() != image.Pt(pw, ph) {
-			e.pixels = image.NewRGBA(image.Rect(0, 0, pw, ph))
-		}
-		rgba = e.pixels
-		draw.Draw(rgba, image.Rect(0, 0, w, h), src, b.Min, draw.Src)
-		if pw > w {
-			for y := 0; y < h; y++ {
-				i := y * rgba.Stride
-				copy(rgba.Pix[i+w*4:i+pw*4], rgba.Pix[i+(w-1)*4:i+w*4])
-			}
-		}
-		if ph > h {
-			copy(rgba.Pix[h*rgba.Stride:h*rgba.Stride+pw*4], rgba.Pix[(h-1)*rgba.Stride:(h-1)*rgba.Stride+pw*4])
-		}
+	quality = max(1, min(100, quality))
+	if quality != e.appliedQuality {
+		C.yd_intra_quality(e.session, C.int(quality))
+		e.appliedQuality = quality
+	}
+	frame, err := e.input(src, pw, ph)
+	if err != nil {
+		return nil, err
 	}
 	var output *C.uchar
 	var size C.size_t
 	e.sequence++
-	pixelBuffer := e.pixelBuffer
 	keyframe := C.int(0)
 	if e.sinceKeyframe%e.gop == 0 {
 		keyframe, e.sinceKeyframe = 1, 0
 	}
-	status := C.yd_intra_encode(e.session, &pixelBuffer, (*C.uchar)(unsafe.Pointer(&rgba.Pix[0])), C.int(pw), C.int(ph), C.int(rgba.Stride), C.int64_t(e.sequence), C.int(quality), C.int(fps), keyframe, &output, &size)
-	e.pixelBuffer = pixelBuffer
+	status := C.yd_intra_encode(e.session, C.uintptr_t(frame.Handle()), C.int64_t(e.sequence), C.int(fps), keyframe, &output, &size)
+	runtime.KeepAlive(frame)
 	e.sinceKeyframe++
 	if output != nil {
 		defer C.free(unsafe.Pointer(output))
@@ -178,6 +164,33 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	}
 	return data, nil
 }
+
+// input 返回硬體可直接讀取的緩衝區。擷取影格原樣使用；其他來源補成偶數尺寸後轉換一次。
+func (e *nativeIntraEncoder) input(src image.Image, pw, ph int) (*nativeframe.Frame, error) {
+	if frame, ok := src.(*nativeframe.Frame); ok && frame.Bounds().Size() == image.Pt(pw, ph) {
+		// 持續收到原生影格時不保留轉換用緩衝區。
+		e.releaseConverted()
+		return frame, nil
+	}
+	if e.converted == nil {
+		var err error
+		if e.converted, err = nativeframe.New(pw, ph); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.converted.Write(evenPixels(src, &e.pixels)); err != nil {
+		return nil, err
+	}
+	return e.converted, nil
+}
+
+func (e *nativeIntraEncoder) releaseConverted() {
+	if e.converted != nil {
+		e.converted.Release()
+		e.converted = nil
+	}
+}
+
 func DecodeIntra(codec WireCodec, payload []byte) (image.Image, error) {
 	d, err := newIntraDecoder(codec)
 	if err != nil {

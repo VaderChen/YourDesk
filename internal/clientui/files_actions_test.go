@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -101,8 +102,8 @@ func TestFilesFailureClassificationSurvivesPrivateBridge(t *testing.T) {
 			s := &server{children: map[string]*process{"viewer:one": remote}, token: "http-test-token", origin: "http://127.0.0.1:1234"}
 			if tc.name == "local-pending-full" {
 				remote.agentPending = make(map[string]chan agentremote.Response)
-				for _, id := range []string{"1", "2", "3", "4", "5", "6", "7", "8"} {
-					remote.agentPending[id] = make(chan agentremote.Response, 1)
+				for id := range filePendingLimit {
+					remote.agentPending[strconv.Itoa(id)] = make(chan agentremote.Response, 1)
 				}
 			}
 			if tc.name == "local-pipe-closed" {

@@ -38,6 +38,7 @@ func nativeVirtualKeyboardPointerOver() bool { return false }
 func nativeTitlebarPopupOpen() bool          { return false }
 
 func nativePrepareViewerWindow() {}
+func nativeWindowVisible() bool  { return true }
 
 func nativeSetEnhancementStatus(enhancementDisplayStatus) {}
 

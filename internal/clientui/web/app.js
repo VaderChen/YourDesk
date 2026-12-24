@@ -111,6 +111,11 @@ let pendingDiagnosticSite = null;
 let lastStatePoll = 0;
 let statePolling = false;
 let lastNotice = '';
+// 定期輪詢會重複呈現相同內容；內容不變時不改寫，避免清掉使用者選取的文字。
+const setText = (element, value) => {
+  const next = String(value ?? '');
+  if (element.textContent !== next) element.textContent = next;
+};
 const text = (tag, value, className) => {
   const element = document.createElement(tag);
   element.textContent = value;
@@ -252,7 +257,7 @@ function renderHostStatus() {
  else if(presence?.online===true){label='一切就緒';status='online';}
  else if(presence?.online===false){label='配對服務未連線';status='offline';}
  else if(presence){label='無法確認連線狀態';}
- $('#host-status').textContent=i18n.t(label);
+ setText($('#host-status'), i18n.t(label));
  const badge=$('.local-badge');badge.dataset.state=status;
  const details=[`${state.info.hostname} · ${state.info.platform} / ${state.info.architecture}`];
  if(managed)details.push(i18n.t(service.enabled?'登入前啟動已開啟':'系統操作服務模式'));
@@ -266,8 +271,8 @@ function renderDevice() {
  $('#stop-incoming').hidden=!state.incomingConnected;
   const { info } = state;
   const managed=serviceManaged(state.prelogin);
-  $('#device-room').textContent = managed && state.prelogin.room ? state.prelogin.room : info.room;
-  $('#footer-version').textContent = info.version;
+  setText($('#device-room'), managed && state.prelogin.room ? state.prelogin.room : info.room);
+  setText($('#footer-version'), info.version);
   $('#local-secret').value = managed ? '' : info.secret;
  $('#local-secret').placeholder=managed?i18n.t('服務模式使用啟用時的密碼'):'';
  $('#toggle-secret').disabled=managed;
@@ -460,7 +465,7 @@ function renderConnectionWait() {
  if(session?.error){failConnection(session.error);return;}
  if(!Object.hasOwn(state.running,key)){failConnection(state.notice||'遠端連線已結束，請確認網路與遠端裝置後重試。');return;}
  const labels={waiting:'等待遠端回應…',authenticating:'正在驗證密碼…',connecting:pendingFilesSite?'正在準備檔案傳輸…':pendingTerminalSite?'正在準備命令列…':'正在啟動 遠端顯示，等待遠端畫面…'};
- $('#connection-progress-status').textContent=i18n.t(labels[session?.stage]||'正在建立安全連線…');
+ setText($('#connection-progress-status'), i18n.t(labels[session?.stage]||'正在建立安全連線…'));
 }
 function cancelConnectionWait(){
  pendingFilesSite=null;
@@ -787,14 +792,14 @@ function renderQuick() {
   $('#quick-status').hidden = !quick;
   if (quick) {
     const labels = { waiting: i18n.t('等待遠端回應'), password: i18n.t('等待輸入連線密碼'), authenticating: i18n.t('正在驗證密碼'), connected: i18n.t('已收到遠端畫面') };
-    $('#quick-status').textContent = `${quick.room} · ${labels[quick.stage] || i18n.t('連線中')}`;
+    setText($('#quick-status'), `${quick.room} · ${labels[quick.stage] || i18n.t('連線中')}`);
     $('#quick-stop').dataset.tooltip = quick.stage === 'connected' ? i18n.t('關閉快速連線') : i18n.t('取消快速連線');
   }
   const prompt = state.passwordPrompt;
   const dialog = $('#quick-password-dialog');
   if (!prompt) { if (dialog.open) dialog.close(); return; }
-  $('#quick-password-room').textContent = prompt.room;
-  $('#quick-password-message').textContent = i18n.t(prompt.message);
+  setText($('#quick-password-room'), prompt.room);
+  setText($('#quick-password-message'), i18n.t(prompt.message));
   if (!dialog.open && !document.querySelector('dialog[open]')) {
     $('#quick-password-form').reset();
     $('#quick-password-form').elements.remember.checked = !!prompt.remember;
@@ -922,9 +927,9 @@ function renderAudioSettings(selected=$('#ui-audio-codec').value||state?.prefere
  const enabled=$('#ui-remote-audio').checked;
  for(const id of ['#audio-quality-note','#audio-capabilities'])$(id).hidden=!enabled;
  const codec=$('#ui-audio-codec').value.replace('-software','');
- if(codec==='auto'&&Array.isArray(state?.audioCapabilities)){$('#audio-capabilities').textContent=['AAC 硬體','Opus 軟體','AAC 軟體','PCM 未壓縮'].map(label=>i18n.t(label)).join(' → ');return;}
+ if(codec==='auto'&&Array.isArray(state?.audioCapabilities)){setText($('#audio-capabilities'), ['AAC 硬體','Opus 軟體','AAC 軟體','PCM 未壓縮'].map(label=>i18n.t(label)).join(' → '));return;}
  const caps=state?.audioCapabilities?.find(c=>c.codec===codec);
- $('#audio-capabilities').textContent=!caps?i18n.t('聲音能力偵測中…'):i18n.t(caps.hardwareDecode?'本機 {codec}：硬體解碼可用':caps.decode?'本機 {codec}：軟體解碼可用':'本機 {codec}：不可用').replace('{codec}',codec==='opus'?'Opus':codec.toUpperCase());
+ setText($('#audio-capabilities'), !caps?i18n.t('聲音能力偵測中…'):i18n.t(caps.hardwareDecode?'本機 {codec}：硬體解碼可用':caps.decode?'本機 {codec}：軟體解碼可用':'本機 {codec}：不可用').replace('{codec}',codec==='opus'?'Opus':codec.toUpperCase()));
 }
 function refreshCodecGoalState() {
  const codecs=$('#stream-codec');
@@ -1299,21 +1304,21 @@ function renderLocalUpdate(value) {
  $('#install-prerelease').disabled=!!(otaBusy || localBusy || value?.notesTest);
  if(!local)return localBusy;
  if(!$('#local-update-dialog').open&&!document.querySelector('dialog[open]'))openDialog('#local-update-dialog');
- $('#local-update-name').textContent=local.name;
- $('#local-update-version').textContent=local.version?`${state?.info?.version || ''} → ${local.version} · ${local.architecture || state?.info?.architecture || ''}`:'';
+ setText($('#local-update-name'), local.name);
+ setText($('#local-update-version'), local.version?`${state?.info?.version || ''} → ${local.version} · ${local.architecture || state?.info?.architecture || ''}`:'');
  const labels={selected:'正在準備套件…',uploading:'正在準備套件…',validating:'正在驗證更新…',ready:'套件驗證完成，請確認後開始更新。',installing:'正在準備自動安裝…',failed:'本地更新未完成。'};
- $('#local-update-status').textContent=i18n.t(localUpdateCancelling?'正在取消…':labels[local.phase] || '正在準備套件…');
+ setText($('#local-update-status'), i18n.t(localUpdateCancelling?'正在取消…':labels[local.phase] || '正在準備套件…'));
  const progress=$('#local-update-progress');
  progress.hidden=!['selected','uploading','validating','installing'].includes(local.phase);
  if(['validating','installing'].includes(local.phase))progress.removeAttribute('value');
  else progress.value=local.size?Math.min(100,Math.floor(Number(local.bytes || 0)/local.size*100)):0;
  $('#local-update-authorization').hidden=!local.requiresAuthorization;
  $('#local-update-error').hidden=!local.error;
- $('#local-update-error').textContent=i18n.t(local.error || '');
+ setText($('#local-update-error'), i18n.t(local.error || ''));
  $('#local-update-install').disabled=local.phase!=='ready' || localUpdateCancelling;
  $('#local-update-cancel').disabled=local.phase==='installing' || localUpdateCancelling;
  $('#local-update-close').disabled=local.phase==='installing' || localUpdateCancelling;
- $('#local-update-cancel').textContent=i18n.t(local.phase==='failed'?'關閉':'取消');
+ setText($('#local-update-cancel'), i18n.t(local.phase==='failed'?'關閉':'取消'));
  return localBusy;
 }
 
@@ -1403,16 +1408,17 @@ function renderRelease(value, manual=false) {
   releaseShown=value.version;openDialog('#release-dialog');
   if (!value.showNotes) api('updates/ack','POST',{version:value.version}).catch(()=>{releaseShown='';});
  }
- $('#release-version').textContent=(value.showNotes ? value.notesVersion || value.version : value.version) || '';
+ setText($('#release-version'), (value.showNotes ? value.notesVersion || value.version : value.version) || '');
  const noteLanguage = i18n.preference === 'auto' ? ({'zh-Hant':'zh-Hant',en:'en',ja:'ja',ko:'ko'}[document.documentElement.lang] || 'en') : i18n.preference;
  const notes = value.showNotes ? (value.notes?.[noteLanguage] || value.notes?.en || value.notes?.['zh-Hant'] || []) : [];
  const notesElement = $('#release-notes');
- notesElement.replaceChildren(...notes.slice(0,3).map(note => text('li', note)));
+ const shownNotes = notes.slice(0,3);
+ if (JSON.stringify([...notesElement.children].map(item => item.textContent)) !== JSON.stringify(shownNotes)) notesElement.replaceChildren(...shownNotes.map(note => text('li', note)));
  notesElement.hidden = notes.length === 0;
  const busy=value.downloading || value.opening;
  const countdown=Number(value.installAt)>0;
  if(countdown && !dialog.open) openDialog('#release-dialog');
- $('#release-later').textContent=i18n.t(countdown?'取消':'稍後');
+ setText($('#release-later'), i18n.t(countdown?'取消':'稍後'));
  $('#release-later').hidden=showingNotes;
  $('#release-later').disabled=!!value.opening;
  $('#release-close').disabled=!!value.opening;
@@ -1424,24 +1430,24 @@ function renderRelease(value, manual=false) {
  $('#release-progress').value=percent;
  const formatSize=bytes=>bytes>=1024*1024?(bytes/(1024*1024)).toFixed(1)+' MB':(bytes/1024).toFixed(1)+' KB';
  const progressText=`${percent}% · ${formatSize(downloaded)} / ${formatSize(total)}`;
- $('#release-progress-label').textContent=progressText;
+ setText($('#release-progress-label'), progressText);
  $('#release-progress').setAttribute('aria-valuetext',progressText);
  const automatic=value.automaticInstall===true;
  const openingLabel=automatic?'正在準備自動安裝…':'正在開啟下載檔案…';
  const label=value.downloading?downloadLabel:value.opening?openingLabel:countdown?'立即更新':value.downloadPath?(automatic?'開始更新':'開啟下載檔案'):(automatic?'下載並自動更新':'下載並開啟');
- $('#release-title').textContent=i18n.t(value.showNotes?'更新重點':value.downloadPath?'下載完成':value.available?'發現新版本':'');
+ setText($('#release-title'), i18n.t(value.showNotes?'更新重點':value.downloadPath?'下載完成':value.available?'發現新版本':''));
  const updateHint=(value.prerelease?i18n.t('測試版本可能尚未穩定，請確認後安裝。')+' ':'')+i18n.t(automatic?'下載完成後將自動關閉程式、安裝新版並重新啟動。遠端連線會中斷。':'下載完成後將開啟解壓縮目錄，請手動更新。程式與遠端連線不會自動關閉。');
  const message=value.downloading?downloadLabel:value.opening?openingLabel:value.downloadError || value.openError || (value.available && value.asset?.browser_download_url?updateHint:value.message);
  $('#release-status').classList.toggle('update-countdown',countdown);
  $('#release-status').hidden=showingNotes;
- $('#release-status').textContent=countdown?i18n.t('即將自動更新，可按取消。')+' '+Math.max(0,Math.ceil((Number(value.installAt)-Date.now())/1000))+' s':i18n.t(message || '');
- $('#release-path').textContent=value.downloadPath ? i18n.t('下載目錄：')+'\n'+value.downloadPath : '';
+ setText($('#release-status'), countdown?i18n.t('即將自動更新，可按取消。')+' '+Math.max(0,Math.ceil((Number(value.installAt)-Date.now())/1000))+' s':i18n.t(message || ''));
+ setText($('#release-path'), value.downloadPath ? i18n.t('下載目錄：')+'\n'+value.downloadPath : '');
  $('#release-download').disabled=!showingNotes && (busy || !value.available || !value.asset?.browser_download_url);
- $('#release-download').textContent=i18n.t(showingNotes?'確定':label);
+ setText($('#release-download'), i18n.t(showingNotes?'確定':label));
  $('#release-download').classList.toggle('danger',!!value.downloadPath && automatic);
  $('#release-download').classList.toggle('primary',!value.downloadPath || !automatic);
  $('#download-update').disabled=busy || localBusy;
- $('#download-update').textContent=i18n.t(label);
+ setText($('#download-update'), i18n.t(label));
 }
 async function downloadUpdate() {
  const result=await api(state?.updates?.installAt?'updates/install-now':'updates/download','POST');
@@ -1689,8 +1695,8 @@ function renderPrelogin() {
  const row=toggle.closest('.preference-row');
  row.classList.toggle('experimental-unavailable',toggle.disabled);
  row.dataset.tooltip=i18n.t(service?.message||'這台電腦目前不支援登入前連線。');
- $('#prelogin-access-reason').textContent=row.dataset.tooltip;
- $('#prelogin-progress').textContent=service?.busy ? i18n.t(service.message) : '';
+ setText($('#prelogin-access-reason'), row.dataset.tooltip);
+ setText($('#prelogin-progress'), service?.busy ? i18n.t(service.message) : '');
  if (!service?.busy && preloginWasBusy && service?.error) toast(i18n.t(service.error),false,{warning:true,duration:15000});
  preloginWasBusy=!!service?.busy;
  const ready=serviceManaged(service)&&!!service?.sasAllowed&&!service?.sasDisabled;

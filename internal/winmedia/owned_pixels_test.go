@@ -17,7 +17,8 @@ func TestOwnedPixelsCopiesSubimageWithPaddedStride(t *testing.T) {
 	if !validRGBA(src) {
 		t.Fatal("拒絕有效的有填補列寬之子圖")
 	}
-	copy := ownedRGBA(src)
+	var inputs pixelInputs
+	copy := inputs.own(src)
 	if copy.Bounds() != image.Rect(0, 0, 4, 3) {
 		t.Fatal(copy.Bounds())
 	}
@@ -35,6 +36,27 @@ func TestOwnedPixelsCopiesSubimageWithPaddedStride(t *testing.T) {
 	copy.SetRGBA(1, 1, color.RGBA{})
 	if original.RGBAAt(13, 23).A != 255 {
 		t.Fatal("原生工作者覆寫呼叫端輸入")
+	}
+}
+
+func TestOwnedPixelsReusedAcrossGoroutines(t *testing.T) {
+	var inputs pixelInputs
+	src := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	first := inputs.own(src)
+	if inputs.own(src) == first {
+		t.Fatal("使用中的副本被交給另一個呼叫")
+	}
+	for range 20 {
+		done := make(chan struct{})
+		go func() { inputs.release(first); close(done) }()
+		<-done
+		if inputs.own(src) != first {
+			t.Fatal("工作者歸還後沒有重用")
+		}
+	}
+	inputs.release(first)
+	if out := inputs.own(image.NewRGBA(image.Rect(0, 0, 32, 64))); out == first || out.Bounds() != image.Rect(0, 0, 32, 64) {
+		t.Fatal("尺寸改變後重用了錯誤的副本", out.Bounds())
 	}
 }
 

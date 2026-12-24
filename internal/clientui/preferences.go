@@ -56,7 +56,7 @@ func (s *server) storePreferences(ctx context.Context, preferences Preferences, 
 	committed = true
 	if !managed && (codecChanged || networkChanged) {
 		if host := s.children["host"]; host != nil {
-			_ = host.cmd.Process.Kill()
+			host.stop()
 		}
 	}
 	return nil

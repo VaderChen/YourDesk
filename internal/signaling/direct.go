@@ -176,6 +176,7 @@ func DialDirect(ctx context.Context, address string, secret []byte) (*Client, er
 }
 
 // 每個 Client 提供一個直連工作階段；中央服務離線不影響此入口。
+// ctx 結束後，等進行中的工作階段返回才返回。
 func ListenDirect(ctx context.Context, address string, secret []byte, handle func(context.Context, *Client)) error {
 	config, err := os.UserConfigDir()
 	if err != nil {
@@ -191,6 +192,7 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 	}
 	defer listener.Close()
 	slots := make(chan struct{}, 1)
+	contended := make(chan struct{}, 1)
 	limiter := &directAttemptLimiter{attempts: make(map[string]directAttempt)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/direct", func(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +209,10 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
 		default:
+			select {
+			case contended <- struct{}{}:
+			default:
+			}
 			http.Error(w, "Client busy", 409)
 			return
 		}
@@ -238,7 +244,7 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 			return
 		}
 		limiter.succeeded(source)
-		client := &Client{conn: conn, room: "direct", role: RoleHost, secret: secret, binding: binding}
+		client := &Client{conn: conn, room: "direct", role: RoleHost, secret: secret, binding: binding, contended: contended}
 		handle(session, client)
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}}
@@ -253,9 +259,15 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 	}()
 	err = server.ServeTLS(listener, "", "")
 	if errors.Is(err, http.ErrServerClosed) {
+		// 等待進行中的工作階段收尾，呼叫端才能在返回後結束程序而不漏掉斷線通知。
+		slots <- struct{}{}
 		return nil
 	}
 	return err
 }
 
 func (c *Client) IsDirect() bool { return c.binding != "" }
+
+// Contended 在另一條直連因此工作階段仍佔用名額而被拒時收到通知；非直連的 Host 為 nil。
+// 通知發生在密碼驗證之前，只能用來確認現有連線是否還有回應，不能直接結束它。
+func (c *Client) Contended() <-chan struct{} { return c.contended }

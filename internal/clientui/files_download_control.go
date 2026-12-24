@@ -249,6 +249,13 @@ func (c *fileDownloadControl) request(epoch uint64) (context.Context, func() boo
 	}, nil
 }
 
+// current 確認暫停、中斷或取消之後，不再採用先前要求的資料。
+func (c *fileDownloadControl) current(epoch uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state == "running" && c.epoch == epoch && c.ctx.Err() == nil
+}
+
 func (c *fileDownloadControl) finish(err error) {
 	c.mu.Lock()
 	if err == nil && c.ctx.Err() == nil {

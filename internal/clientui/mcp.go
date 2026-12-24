@@ -168,6 +168,12 @@ func (s *server) mcpServer() *mcp.Server {
 	s.registerTerminalTools(srv)
 	return srv
 }
+
+const (
+	agentPendingLimit = 8
+	filePendingLimit  = 40 // 上傳與下載各自同時保有多個區塊，另留給目錄操作。
+)
+
 func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote.Response, error) {
 	timeout := 10 * time.Second
 	if in.Action == "video.snapshot" || in.Action == "screenshot" {
@@ -203,7 +209,11 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 	if p.agentPending == nil {
 		p.agentPending = make(map[string]chan agentremote.Response)
 	}
-	if len(p.agentPending) >= 8 {
+	limit := agentPendingLimit
+	if p.fileConnection {
+		limit = filePendingLimit
+	}
+	if len(p.agentPending) >= limit {
 		s.mu.Unlock()
 		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("操作佇列已滿")
 	}

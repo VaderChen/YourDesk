@@ -17,6 +17,7 @@ import (
 	"sort"
 	"time"
 	"yourdesk/internal/desktop"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/streampipeline"
 	"yourdesk/internal/video"
 )
@@ -162,7 +163,9 @@ func run(n int, codec string, fps int, parallel bool, live bool) (result, error)
 			}
 			return r, e
 		}
-		if _, e = encode(scaler.Scale(im, 1920, 1080), 80); e != nil {
+		_, e = encode(scaler.Scale(im, 1920, 1080), 80)
+		framepool.Put(im)
+		if e != nil {
 			return r, e
 		}
 	}
@@ -201,7 +204,8 @@ func run(n int, codec string, fps int, parallel bool, live bool) (result, error)
 		Encode: func(ctx context.Context, value raw) (packet, error) {
 			started := time.Now()
 			data, e := encode(scaler.Scale(value.image, 1920, 1080), 80)
-			value.image = nil // 不讓傳送槽持有原始大圖。
+			framepool.Put(value.image) // 原生影格必須歸還，否則持續擷取沒有緩衝區可寫入。
+			value.image = nil          // 不讓傳送槽持有原始大圖。
 			return packet{raw: value, bytes: data, encode: time.Since(started)}, e
 		},
 		Send: func(ctx context.Context, value packet) error {

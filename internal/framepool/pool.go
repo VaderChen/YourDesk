@@ -31,7 +31,12 @@ func Get(width, height int) *image.RGBA {
 
 // Put 交還已沒有任何讀取者的影格，之後呼叫端不可再使用。
 // 非緊密排列的影像可能與其他影格共用像素，一律忽略。
+// 持有系統緩衝區的影格不進入影格池，立即釋放它的參考。
 func Put(img image.Image) {
+	if native, ok := img.(interface{ Release() }); ok {
+		native.Release()
+		return
+	}
 	frame, ok := img.(*image.RGBA)
 	if !ok || frame == nil || frame.Rect.Empty() || frame.Rect.Min != (image.Point{}) ||
 		frame.Stride != frame.Rect.Dx()*4 || len(frame.Pix) != frame.Stride*frame.Rect.Dy() || cap(frame.Pix) != len(frame.Pix) {

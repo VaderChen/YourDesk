@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"yourdesk/internal/agentremote"
@@ -90,27 +90,26 @@ func runCommandSession(address, room string, mode peertransport.Mode, files bool
 		}
 	}
 	emitUIEvent("frame", "")
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	relay := newCommandRelay(ctx, peer, prefix, files, func(req agentremote.Request, out agentremote.Response) {
+		// os.Stdout 的單次寫入由執行階段序列化，同時完成的回覆不會交錯。
+		raw, _ := json.Marshal(out)
+		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(raw))
+		if req.Action == "terminal.close" {
+			closeOnce.Do(func() { close(closed) })
+		}
+	})
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-peer.Done():
 			return nil
+		case <-closed:
+			return nil
 		case req := <-passwords.agent:
-			out := agentremote.Response{ID: req.ID}
-			if !strings.HasPrefix(req.Action, prefix) {
-				out.Error = "此連線不接受其他模式的操作"
-			} else {
-				call, stop := context.WithDeadline(ctx, time.UnixMilli(req.Expires))
-				res, err := peer.CallCommandParams(call, req.Action, req.Params)
-				stop()
-				out = commandAgentResponse(req.ID, res, err)
-			}
-			raw, _ := json.Marshal(out)
-			fmt.Fprintln(os.Stdout, agentremote.Prefix+string(raw))
-			if req.Action == "terminal.close" {
-				return nil
-			}
+			relay.dispatch(req)
 		}
 	}
 }

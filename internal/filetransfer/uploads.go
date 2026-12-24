@@ -11,12 +11,15 @@ import (
 	"errors"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const maxReceipts = 64
+
+var errUploadQuota = errors.New("此主機最多保留 4 個上傳，總大小上限 2 GiB；請取消或完成既有傳輸")
 
 // A hub is process-local only. Tokens/offsets are never saved to disk. Production
 // peers share one bounded hub; tests inject isolated hubs and temporary homes.
@@ -49,6 +52,16 @@ type upload struct {
 	temp, name string
 	offset     int64
 	touched    time.Time
+	detached   time.Time     // 擁有者斷線的時間；續接後歸零。
+	changed    chan struct{} // 有提前抵達的區塊等待時才建立；受 hub.mu 保護。
+}
+
+// wake 在寫入位置、擁有者或存續狀態改變後喚醒等待中的區塊，由它們重新檢查。
+func (u *upload) wake() {
+	if u.changed != nil {
+		close(u.changed)
+		u.changed = nil
+	}
 }
 
 type receipt struct {
@@ -112,8 +125,11 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 		result["id"], result["resumeToken"] = id, token
 		return result, nil
 	}
-	if in.Size < 0 || in.Size > MaxFileSize || in.Size > MaxFileSize-s.reserved || len(s.uploads) >= maxUploads {
-		return nil, errors.New("此主機最多保留 4 個上傳，總大小上限 2 GiB；請取消或完成既有傳輸")
+	if in.Size < 0 || in.Size > MaxFileSize {
+		return nil, errUploadQuota
+	}
+	if !s.fits(in.Size) && !s.reclaimable(in.Size) {
+		return nil, errUploadQuota
 	}
 	r, base, err := s.parent(name)
 	if err != nil {
@@ -128,6 +144,10 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 	if _, err = r.Lstat(base); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("目的檔案已存在或無法存取；不會覆寫")
 	}
+	// 確認目的地可用後才回收，避免註定失敗的要求犧牲其他上傳。
+	if !s.reclaim(in.Size) {
+		return nil, errUploadQuota
+	}
 	temp := tempPrefix + id + ".part"
 	f, err := r.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -140,7 +160,7 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 	s.uploads[id] = &upload{transferIdentity: transferIdentity{filesystem: s.filesystem != nil, owner: s, home: s.homeInfo, path: name, size: in.Size, tokenHash: sha256.Sum256([]byte(token))}, parent: r, file: f, stageInfo: stageInfo, temp: temp, name: base, touched: s.now()}
 	s.reserved += in.Size
 	keep = true
-	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0)}, nil
+	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0), "window": chunkWindow}, nil
 }
 
 func validResumeToken(token string) bool {
@@ -229,14 +249,48 @@ func (s *session) resume(raw json.RawMessage) (any, error) {
 	}
 	u.owner = s
 	u.touched = s.now()
-	return map[string]any{"state": "uploading", "nextOffset": u.offset}, nil
+	u.detached = time.Time{}
+	return map[string]any{"state": "uploading", "nextOffset": u.offset, "window": chunkWindow}, nil
 }
 
-func (s *session) write(raw json.RawMessage) (any, error) {
+// awaitTurn 等待較早的區塊寫入。同時送出的區塊由不同 goroutine 處理，抵達順序不等於執行順序。
+// 呼叫時持有 hub.mu，等待期間釋放；返回後須以回傳的 upload 為準。
+func (s *session) awaitTurn(ctx context.Context, id string, offset int64) (*upload, error) {
+	for {
+		u := s.uploads[id]
+		if u == nil || u.owner != s {
+			return nil, errors.New("傳輸不存在、未續接或已逾時")
+		}
+		if offset <= u.offset || offset-u.offset > chunkWindow*ChunkSize {
+			return u, nil
+		}
+		if u.changed == nil {
+			u.changed = make(chan struct{})
+		}
+		changed := u.changed
+		s.mu.Unlock()
+		var err error
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		s.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
+		if s.closed || !s.allowed() {
+			return nil, errors.New("目前工作階段不允許檔案傳輸")
+		}
+	}
+}
+
+func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
 	var in struct {
 		ID     string `json:"id"`
 		Offset int64  `json:"offset"`
 		Data   string `json:"data"`
+		Wait   bool   `json:"wait,omitempty"` // 依 window 提前送出的區塊；未指定時位移不連續立即失敗。
 	}
 	if err := decode(raw, &in); err != nil {
 		return nil, err
@@ -247,6 +301,12 @@ func (s *session) write(raw json.RawMessage) (any, error) {
 	u := s.uploads[in.ID]
 	if u == nil || u.owner != s {
 		return nil, errors.New("傳輸不存在、未續接或已逾時")
+	}
+	if in.Wait {
+		var err error
+		if u, err = s.awaitTurn(ctx, in.ID, in.Offset); err != nil {
+			return nil, err
+		}
 	}
 	n, err := base64.StdEncoding.Strict().Decode(s.writeBuffer[:], []byte(in.Data))
 	if err != nil || n < 1 || n > ChunkSize || in.Offset != u.offset || int64(n) > u.size-u.offset {
@@ -261,6 +321,7 @@ func (s *session) write(raw json.RawMessage) (any, error) {
 	}
 	u.offset += int64(written)
 	u.touched = s.now()
+	u.wake()
 	return map[string]int64{"nextOffset": u.offset}, nil
 }
 
@@ -400,6 +461,45 @@ func (h *transferHub) releaseUpload(id string) {
 	u.parent.Close()
 	h.reserved -= u.size
 	delete(h.uploads, id)
+	u.wake()
+}
+
+func (h *transferHub) fits(size int64) bool {
+	return size <= MaxFileSize-h.reserved && len(h.uploads) < maxUploads
+}
+
+// abandoned 列出斷線過久、可讓出額度的上傳，由最早斷線的開始。
+func (h *transferHub) abandoned() []string {
+	var ids []string
+	for id, u := range h.uploads {
+		if !ownerLive(u.owner) && !u.detached.IsZero() && h.now().Sub(u.detached) >= uploadAbandoned {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b string) int { return h.uploads[a].detached.Compare(h.uploads[b].detached) })
+	return ids
+}
+
+// reclaimable 回報全部讓出後是否放得下；放不下時不應回收任何一個。
+func (h *transferHub) reclaimable(size int64) bool {
+	ids, free := h.abandoned(), MaxFileSize-h.reserved
+	for _, id := range ids {
+		free += h.uploads[id].size
+	}
+	return size <= free && len(h.uploads)-len(ids) < maxUploads
+}
+
+// reclaim 逐一回收到放得下為止。無法刪除的暫存檔保留額度供日後重試，改試下一個。
+func (h *transferHub) reclaim(size int64) bool {
+	if h.fits(size) {
+		return true
+	}
+	for _, id := range h.abandoned() {
+		if h.removeUpload(id) == nil && h.fits(size) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *transferHub) expireLocked() {
@@ -440,6 +540,8 @@ func (s *session) detach() {
 	for _, u := range s.uploads {
 		if u.owner == s {
 			u.owner = nil
+			u.detached = s.now()
+			u.wake()
 		}
 	}
 	for _, c := range s.receipts {
@@ -462,6 +564,9 @@ func (s *session) close() {
 	s.cancelAllLocked()
 	s.root.Close()
 }
+
+// DiscardUploads 供 Host 結束前呼叫：續傳憑證只存在記憶體，程序結束後暫存檔已無法續傳。
+func DiscardUploads() { processHub.close() }
 
 func (h *transferHub) close() {
 	h.mu.Lock()

@@ -4,7 +4,6 @@ package video
 
 import (
 	"image"
-	"image/draw"
 	"log/slog"
 	"sync"
 	"yourdesk/internal/optimization"
@@ -74,20 +73,8 @@ func (e *windowsEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 	if w < 1 || h < 1 || w > 8192 || h > 8192 || w*h > 32<<20 {
 		return nil, ErrVideoUnavailable
 	}
-	rect := image.Rect(0, 0, w, h)
-	if e.pixels == nil || e.pixels.Bounds() != rect {
-		e.pixels = image.NewRGBA(rect)
-	}
-	draw.Draw(e.pixels, image.Rect(0, 0, b.Dx(), b.Dy()), src, b.Min, draw.Src)
-	// 延伸邊緣填滿 4:2:0 的偶數尺寸，避免黑色邊緣污染最後一列／行。
-	if w > b.Dx() {
-		for y := 0; y < b.Dy(); y++ {
-			copy(e.pixels.Pix[y*e.pixels.Stride+(w-1)*4:], e.pixels.Pix[y*e.pixels.Stride+(w-2)*4:y*e.pixels.Stride+(w-1)*4])
-		}
-	}
-	if h > b.Dy() {
-		copy(e.pixels.Pix[(h-1)*e.pixels.Stride:], e.pixels.Pix[(h-2)*e.pixels.Stride:(h-1)*e.pixels.Stride])
-	}
+	// EncodeCodec 會複製一份交給原生工作者，這裡不必先複製。
+	pixels := evenPixels(src, &e.pixels)
 	// 零碼率優先使用品質控制；驅動不支援時由同一硬體後端協商備援模式。
 	rate := max(0, e.bitrate)
 	q := max(1, min(100, quality))
@@ -97,7 +84,7 @@ func (e *windowsEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 		e.sequence = nil
 		e.configuration = configuration
 	}
-	data, config, backend, err := e.session.EncodeCodec(e.pixels, rate, e.fps, q, e.gop, int(e.codec))
+	data, config, backend, err := e.session.EncodeCodec(pixels, rate, e.fps, q, e.gop, int(e.codec))
 	if err != nil {
 		e.hevcSets = hevcParameterSets{}
 		e.sequence = nil

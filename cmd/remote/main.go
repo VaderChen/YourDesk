@@ -114,6 +114,7 @@ type game struct {
 	mu                                          sync.RWMutex
 	frame                                       *image.RGBA
 	texture                                     *ebiten.Image
+	redraw                                      redrawGate
 	dirty                                       bool
 	width, height                               int
 	lastButtons                                 map[ebiten.MouseButton]bool
@@ -365,15 +366,16 @@ func (g *game) Update() (err error) {
 	return nil
 }
 
-// 避免影像先畫到中間畫布，再被引擎縮放一次。
-func (g *game) Draw(_ *ebiten.Image) {}
-
 func (g *game) DrawFinalScreen(screen ebiten.FinalScreen, _ *ebiten.Image, geoM ebiten.GeoM) {
 	g.finalTransform = geoM
 	w, h := screen.Bounds().Dx(), screen.Bounds().Dy()
 	if w < 1 || h < 1 {
 		return
 	}
+	if g.redraw.hidden {
+		return
+	}
+	g.redraw.started = true
 	// Metal 回到 screen render pass 時會清除畫面。裁切圖層須先和影像
 	// 合成，再一次提交最終畫布；一般串流保留直接繪製路徑。
 	if g.crop.visible() {
@@ -495,6 +497,26 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	if dirty {
 		g.presentedFrames.Add(1)
 	}
+	g.announceFirstFrame()
+}
+
+// exitWhenAsked 在介面要求結束時先通知被控端再退出，不經繪圖迴圈：視窗可能正縮到 Dock、
+// 尚未開啟或等待重連。介面在 2 秒後會強制終止。
+func (g *game) exitWhenAsked(quit <-chan struct{}) {
+	<-quit
+	g.mu.RLock()
+	connection := g.connection
+	g.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if connection != nil {
+		_ = connection.CloseAndWait(ctx)
+	}
+	os.Exit(0)
+}
+
+// 用戶端以第一個影格判斷連線完成；視窗被遮住時仍須回報。
+func (g *game) announceFirstFrame() {
 	if g.uiEvents && !g.firstPresented {
 		g.firstPresented = true
 		emitUIEvent("frame", "")
@@ -579,6 +601,14 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	connected := make(chan struct{})
+	go func() {
+		select {
+		case <-passwords.quit:
+			stop()
+		case <-connected:
+		}
+	}()
 	var sig *signaling.Client
 	if address, direct := signaling.DirectAddress(*room); direct {
 		sig, err = signaling.DialDirect(ctx, address, secret)
@@ -636,6 +666,8 @@ func main() {
 	g.peer = connection.peer
 	g.clipboard = connection.clipboard
 	g.mu.Unlock()
+	close(connected)
+	go g.exitWhenAsked(passwords.quit)
 	emitUIEvent("authenticated", "")
 	defer func() {
 		g.mu.RLock()
@@ -689,6 +721,8 @@ func main() {
 	ebiten.SetCursorMode(ebiten.CursorModeVisible)
 	// Agent 由私有管道操作時，失焦仍須處理更新與回應。
 	ebiten.SetRunnableOnUnfocused(true)
+	// 沒有變化時由引擎略過繪製與送顯，見 game.Draw。
+	ebiten.SetScreenClearedEveryFrame(!skipsUnchangedFrames)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetWindowSizeLimits(640, 270, -1, -1)
 	ebiten.SetWindowSize(g.preferences.current.Width, g.preferences.current.Height)
@@ -704,6 +738,9 @@ func max(a, b int) int {
 	return b
 }
 func fatal(err error) {
+	if quitRequested.Load() {
+		os.Exit(0)
+	}
 	message := "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。"
 	if err.Error() == "對方尚未支援命令列，請更新對方的 YourDesk 後再試。" || err.Error() == "此裝置沒有桌面環境，請改用命令列連線。" {
 		message = err.Error()

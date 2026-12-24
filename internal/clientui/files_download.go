@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -307,7 +306,6 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 	}
 	emitProgress(0)
 	var offset int64
-	var decoded []byte
 	for offset < meta.Size {
 		if err = ctx.Err(); err != nil {
 			return out, err
@@ -322,14 +320,15 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 				return out, err
 			}
 		}
-		var chunk struct {
-			Data       string `json:"data"`
-			Bytes      int    `json:"bytes"`
-			NextOffset int64  `json:"nextOffset"`
-			EOF        bool   `json:"eof"`
-		}
-		length := min(int64(4096), meta.Size-offset)
-		if err = c.controlledCall(ctx, control, epoch, "read", map[string]any{"path": path, "offset": offset, "length": length, "modified": meta.Modified, "size": meta.Size}, &chunk); err != nil {
+		err = c.readBlocks(ctx, control, epoch, path, meta, offset, func(data []byte) error {
+			if _, err := f.Write(data); err != nil {
+				return err
+			}
+			offset += int64(len(data))
+			emitProgress(offset)
+			return nil
+		})
+		if err != nil {
 			if errors.Is(err, errFileDownloadSuspended) {
 				continue
 			}
@@ -339,16 +338,6 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 			}
 			return out, err
 		}
-		var decodeErr error
-		decoded, decodeErr = base64.StdEncoding.AppendDecode(decoded[:0], []byte(chunk.Data))
-		if decodeErr != nil || int64(len(decoded)) != length || chunk.Bytes != len(decoded) || chunk.NextOffset != offset+length || chunk.EOF != (offset+length == meta.Size) {
-			return out, errors.New("遠端檔案區塊不完整或已變更")
-		}
-		if _, err = f.Write(decoded); err != nil {
-			return out, err
-		}
-		offset += length
-		emitProgress(offset)
 	}
 	// 包含零位元檔，提交前再驗證快照，以免完成後才發現遠端來源已變更。
 	if _, _, err = c.downloadCheckpoint(ctx, control, path, &meta, nil); err != nil {

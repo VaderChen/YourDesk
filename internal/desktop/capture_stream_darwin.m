@@ -13,6 +13,8 @@ unsigned int yd_capture_display_id(int index) {
 @public
  NSCondition *condition;
  SCStream *stream;
+ SCContentFilter *filter; // 與 stream 相同的來源及格式，供靜止畫面取樣沿用。
+ SCStreamConfiguration *config;
  dispatch_queue_t queue;
  CVPixelBufferRef latest;
  uint64_t revision,consumed;
@@ -31,12 +33,13 @@ unsigned int yd_capture_display_id(int index) {
    [condition lock];if(closed){[condition unlock];return;}
    SCDisplay *target=nil;for(SCDisplay *item in content.displays){if(item.displayID==display){target=item;break;}}
    if(err||!target){failure=[(err.localizedDescription?:@"找不到擷取螢幕") copy];ready=YES;[condition broadcast];[condition unlock];return;}
-   SCContentFilter *filter=[[SCContentFilter alloc]initWithDisplay:target excludingWindows:@[]];
-   SCStreamConfiguration *config=[SCStreamConfiguration new];config.width=w;config.height=h;
+   filter=[[SCContentFilter alloc]initWithDisplay:target excludingWindows:@[]];
+   config=[SCStreamConfiguration new];config.width=w;config.height=h;
    config.pixelFormat=kCVPixelFormatType_32BGRA;config.showsCursor=NO;config.capturesAudio=NO;
-   config.minimumFrameInterval=CMTimeMake(1,60);config.queueDepth=3;config.colorSpaceName=kCGColorSpaceSRGB;
+   config.minimumFrameInterval=CMTimeMake(1,60);
+   // 下游最多同時持有兩張（等待與編碼中），另需一張最新畫面及系統寫入的緩衝區。
+   config.queueDepth=5;config.colorSpaceName=kCGColorSpaceSRGB;
    stream=[[SCStream alloc]initWithFilter:filter configuration:config delegate:self];
-   [filter release];[config release];
    NSError *outputError=nil;
    if(![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError]){
     failure=[outputError.localizedDescription copy];ready=YES;[condition broadcast];[condition unlock];return;
@@ -73,7 +76,7 @@ unsigned int yd_capture_display_id(int index) {
  [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
  [stream stopCaptureWithCompletionHandler:nil];
 }
--(void)dealloc {if(latest)CVPixelBufferRelease(latest);[stream release];[failure release];[condition release];dispatch_release(queue);[super dealloc];}
+-(void)dealloc {if(latest)CVPixelBufferRelease(latest);[stream release];[filter release];[config release];[failure release];[condition release];dispatch_release(queue);[super dealloc];}
 @end
 
 void *yd_capture_open(int display,int w,int h,char *error,int length){@autoreleasepool{
@@ -96,19 +99,50 @@ int yd_capture_take(void *handle,void **out,int w,int h,char *error,int length){
  if(capture->failure||capture->closed){snprintf(error,length,"%s",capture->failure.UTF8String?:"擷取已結束");[capture->condition unlock];return -1;}
  CVPixelBufferRef buffer=capture->latest;
  if(!buffer||capture->revision==capture->consumed){[capture->condition unlock];return 0;}
- CVPixelBufferRetain(buffer);capture->consumed=capture->revision;[capture->condition unlock];
+ // 每張只交付一次，直接移交參考；不再多佔用一個擷取緩衝區。
+ capture->latest=NULL;capture->consumed=capture->revision;[capture->condition unlock];
  if(CVPixelBufferGetWidth(buffer)!=w||CVPixelBufferGetHeight(buffer)!=h){CVPixelBufferRelease(buffer);snprintf(error,length,"擷取尺寸已改變");return -1;}
  *out=buffer;return 1;
 }}
-void yd_capture_release(void *pixel){CVPixelBufferRelease((CVPixelBufferRef)pixel);}
-int yd_capture_copy(void *pixel,unsigned char *out,int w,int h,char *error,int length){@autoreleasepool{
- CVPixelBufferRef buffer=(CVPixelBufferRef)pixel;
- if(!buffer||!out||w<=0||h<=0||CVPixelBufferGetWidth(buffer)!=(size_t)w||CVPixelBufferGetHeight(buffer)!=(size_t)h){snprintf(error,length,"擷取尺寸無效");return -1;}
- CVReturn locked=CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
- if(locked!=kCVReturnSuccess){snprintf(error,length,"無法讀取擷取影像");return -1;}
- const unsigned char *base=CVPixelBufferGetBaseAddress(buffer);size_t stride=CVPixelBufferGetBytesPerRow(buffer);
- if(!base||stride<(size_t)w*4){CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);snprintf(error,length,"無效擷取影像");return -1;}
- for(int y=0;y<h;y++){const unsigned char *src=base+y*stride;unsigned char *dst=out+(size_t)y*w*4;for(int x=0;x<w;x++){dst[x*4]=src[x*4+2];dst[x*4+1]=src[x*4+1];dst[x*4+2]=src[x*4];dst[x*4+3]=255;}}
- CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);return 1;
+// 結果由完成區塊與等待端共同持有，內容以擷取器的 condition 保護；
+// 等待端先離開時，較晚完成的影像隨最後一個參考釋放。
+@interface YDSnapshot : NSObject {
+@public
+ BOOL done;
+ CVPixelBufferRef buffer;
+}
+@end
+@implementation YDSnapshot
+-(void)dealloc {if(buffer)CVPixelBufferRelease(buffer);[super dealloc];}
+@end
+
+// 以持續擷取的來源與色彩設定取得目前畫面。取樣期間若持續擷取已有新影格，直接交付新影格，
+// 不讓剛發生的更新等待取樣完成。返回 1 時 out 的參考移交呼叫端，0 表示須改用其他截圖方式。
+int yd_capture_snapshot(void *handle,void **out,int w,int h){@autoreleasepool{
+ *out=NULL;
+ if(@available(macOS 14.0,*)){
+  YDLiveCapture *capture=handle;[capture->condition lock];
+  if(!capture->ready||capture->closed||capture->failure||!capture->filter||!capture->config){[capture->condition unlock];return 0;}
+  YDSnapshot *result=[[YDSnapshot new] autorelease];
+  // 已有尚未交付的新影格時，下方迴圈會直接取用，不必再要求系統截圖。
+  if(!capture->latest||capture->revision==capture->consumed)[SCScreenshotManager captureSampleBufferWithFilter:capture->filter configuration:capture->config completionHandler:^(CMSampleBufferRef sample,NSError *err){
+   CVPixelBufferRef image=!err&&sample?CMSampleBufferGetImageBuffer(sample):NULL;
+   [capture->condition lock];
+   if(image)result->buffer=CVPixelBufferRetain(image);
+   result->done=YES;[capture->condition broadcast];[capture->condition unlock];
+  }];
+  NSDate *until=[NSDate dateWithTimeIntervalSinceNow:1];CVPixelBufferRef image=NULL;
+  for(;;){
+   if(capture->closed||capture->failure)break;
+   if(capture->latest&&capture->revision!=capture->consumed){image=capture->latest;capture->latest=NULL;capture->consumed=capture->revision;break;}
+   if(result->done){image=result->buffer;result->buffer=NULL;break;}
+   if(![capture->condition waitUntilDate:until])break;
+  }
+  [capture->condition unlock];
+  if(!image)return 0;
+  if(CVPixelBufferGetWidth(image)!=(size_t)w||CVPixelBufferGetHeight(image)!=(size_t)h){CVPixelBufferRelease(image);return 0;}
+  *out=image;return 1;
+ }
+ return 0;
 }}
 void yd_capture_close(void *handle){@autoreleasepool{YDLiveCapture *capture=handle;[capture shutdown];[capture release];}}

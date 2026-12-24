@@ -1,7 +1,7 @@
 'use strict';
 // Bounded browser-side metadata and 4 KiB reads; 本機下載由使用者選擇目的目錄。
 const YourDeskFiles = (() => {
-  const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096;
+  const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096, WINDOW = 5;
   class FileError extends Error { constructor(code) { super(code); this.code = code; } }
   const utf8 = new TextEncoder();
   function component(name) {
@@ -82,6 +82,53 @@ const YourDeskFiles = (() => {
     const bytes = new Uint8Array(32); crypto.getRandomValues(bytes);
     return Array.from(bytes,value => value.toString(16).padStart(2,'0')).join('');
   }
+  // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢。舊版被控端沒有回覆 window，維持逐塊送出。
+  function writeWindow(out) {
+    return Number.isSafeInteger(out.window) && out.window > 1 ? Math.min(WINDOW,out.window) : 1;
+  }
+  // 多塊同時送出，但只依檔案順序確認；record.offset 永遠是連續且已確認的位置。
+  // 任何情況都等在途區塊有結果才返回，呼叫端接著取消或續傳時不會與舊寫入交錯。
+  async function writeBlocks(item, record, call, progress, check) {
+    const limit = record.window, pending = [];
+    let next = record.offset, width = Math.min(limit,2), fastest = Infinity;
+    // 依序讀檔並在送出前確認狀態；暫停後不會留下缺少前一塊的寫入，讓被控端空等。
+    const read = async offset => {
+      const bytes = new Uint8Array(await item.file.slice(offset,Math.min(offset + CHUNK,item.size)).arrayBuffer());
+      check();
+      if (!bytes.length || bytes.length > CHUNK || offset + bytes.length > item.size) throw new FileError('readFailed');
+      return bytes;
+    };
+    const send = async (offset,bytes) => {
+      const params = {id:record.id,offset,data:btoa(String.fromCharCode(...bytes))};
+      if (limit > 1) params.wait = true;
+      const alone = width === 1 && !pending.length, started = Date.now(), out = await call('write',params);
+      if (out.nextOffset !== offset + bytes.length) throw new FileError('invalidReply');
+      return {end:out.nextOffset,elapsed:Date.now() - started,alone};
+    };
+    const confirm = async () => {
+      const {end,...timing} = await pending.shift();
+      record.offset = end; progress(end,item.size); return timing;
+    };
+    try {
+      while (record.offset < item.size) {
+        check();
+        while (pending.length < width && next < item.size) {
+          const bytes = await read(next), block = send(next,bytes); block.catch(()=>{});
+          pending.push(block); next += bytes.length;
+        }
+        // 回覆時間明顯變長代表資料已在途中排隊，縮小額度以免拖慢同一條網路上的影像。
+        const {elapsed,alone} = await confirm();
+        // 單獨送出的區塊沒有自己造成的排隊；仍然偏慢表示路徑已改變，須逐步上調基準，否則會一直停在一塊。
+        fastest = Math.min(elapsed,alone ? fastest * 1.25 + 1 : fastest);
+        width = elapsed > 1.5 * fastest + 60 ? Math.max(1,width >> 1) : Math.min(limit,width + 1);
+      }
+    } catch (error) {
+      // 被控端只依順序寫入；後面的區塊若仍獲確認，代表更早的內容也已寫入。
+      try { while (pending.length) await confirm(); } catch { /* 續傳時以被控端回覆的位置為準。 */ }
+      await Promise.allSettled(pending);
+      throw error;
+    }
+  }
   async function upload(item, call, progress, control) {
     const record = transfer(item);
     const check = () => {
@@ -104,7 +151,7 @@ const YourDeskFiles = (() => {
     }
     if (record.acknowledged) {
       const out = confirmed(await call('resume',{id:record.id,token:record.token,path:item.path,size:item.size}),item.size);
-      record.offset = out.nextOffset; progress(record.offset,item.size);
+      record.offset = out.nextOffset; record.window = writeWindow(out); progress(record.offset,item.size);
       if (out.state === 'complete') {record.complete = true; return;}
       check();
     } else {
@@ -113,20 +160,11 @@ const YourDeskFiles = (() => {
       const out = confirmed(await call('begin',{path:item.path,size:item.size,token:record.token}),item.size);
       if (out.id !== record.id || out.resumeToken !== record.token) throw new FileError('invalidReply');
       record.acknowledged = true;
-      record.offset = out.nextOffset; progress(record.offset,item.size);
+      record.offset = out.nextOffset; record.window = writeWindow(out); progress(record.offset,item.size);
       if (out.state === 'complete') {record.complete = true; return;}
       check();
     }
-    while (record.offset < item.size) {
-      check();
-      const offset = record.offset;
-      const bytes = new Uint8Array(await item.file.slice(offset,Math.min(offset + CHUNK,item.size)).arrayBuffer());
-      check();
-      if (!bytes.length || bytes.length > CHUNK || offset + bytes.length > item.size) throw new FileError('readFailed');
-      const out = await call('write',{id:record.id,offset,data:btoa(String.fromCharCode(...bytes))});
-      if (out.nextOffset !== offset + bytes.length) throw new FileError('invalidReply');
-      record.offset = out.nextOffset; progress(record.offset,item.size);
-    }
+    await writeBlocks(item,record,call,progress,check);
     check();
     const out = await call('commit',{id:record.id});
     if (out.ok !== true) throw new FileError('invalidReply');

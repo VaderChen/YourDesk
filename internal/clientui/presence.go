@@ -5,12 +5,95 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 	"time"
 	"yourdesk/internal/prelogin"
 	"yourdesk/internal/security"
 	"yourdesk/internal/signaling"
 )
+
+const (
+	// 介面每 5 秒查詢；超過這段時間沒有查詢，可能經歷休眠或換網路，舊連線不再可信。
+	presenceIdle = 30 * time.Second
+	// 定期重建，讓系統憑證與名稱解析的變更生效。
+	presenceMaxAge = 10 * time.Minute
+)
+
+// presenceConnections 讓定期上線查詢重用 TLS 連線，不必每次重新交握。
+// 每個伺服器各自獨立，其中一個離線時不影響其他伺服器。
+type presenceConnections struct {
+	mu      sync.Mutex
+	servers map[string]*presenceConnection
+}
+
+type presenceConnection struct {
+	client        *http.Client
+	created, used time.Time
+}
+
+// get 回傳 signal 可用的連線，以及它是否曾經用過。
+func (p *presenceConnections) get(signal string, now time.Time) (*http.Client, bool, error) {
+	now = now.Round(0) // 單調時鐘在休眠期間可能停止，以實際時間判斷閒置。
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for name, c := range p.servers {
+		if now.Sub(c.used) >= presenceIdle || now.Sub(c.created) >= presenceMaxAge || now.Before(c.used) {
+			c.client.CloseIdleConnections()
+			delete(p.servers, name)
+		}
+	}
+	if c := p.servers[signal]; c != nil {
+		c.used = now
+		return c.client, true, nil
+	}
+	client, err := security.TLSHTTPClient(3 * time.Second)
+	if err != nil {
+		return nil, false, err
+	}
+	if p.servers == nil {
+		p.servers = make(map[string]*presenceConnection)
+	}
+	p.servers[signal] = &presenceConnection{client: client, created: now, used: now}
+	return client, false, nil
+}
+
+// drop 捨棄失敗的連線；其他查詢已換成新連線時不受影響。
+func (p *presenceConnections) drop(signal string, client *http.Client) {
+	p.mu.Lock()
+	if c := p.servers[signal]; c != nil && c.client == client {
+		delete(p.servers, signal)
+	}
+	p.mu.Unlock()
+	client.CloseIdleConnections()
+}
+
+var presenceClients presenceConnections
+
+// requestPresence 在重用的連線沒有任何回應時換新連線重試一次，避免把失效的舊連線當成對方離線。
+// 伺服器有回應但拒絕要求時，連線仍可用，不重試；answered 回報是否收到過回應。
+func requestPresence(ctx context.Context, signal string, body []byte) (response *http.Response, answered bool, err error) {
+	var replied atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: func() { replied.Store(true) }})
+	for {
+		client, reused, err := presenceClients.get(signal, time.Now())
+		if err != nil {
+			return nil, false, err
+		}
+		response, err := security.SignalHTTPRequest(ctx, client, signal, "POST", "/presence", body)
+		if err == nil {
+			return response, true, nil
+		}
+		if replied.Load() || ctx.Err() != nil {
+			return nil, replied.Load(), err
+		}
+		presenceClients.drop(signal, client)
+		if !reused {
+			return nil, false, err
+		}
+	}
+}
 
 type presence struct {
 	Online       *bool                       `json:"online"`
@@ -63,12 +146,6 @@ func queryPresence(ctx context.Context, sites []Site) map[string]presence {
 	var mu sync.Mutex
 	var pending sync.WaitGroup
 	slots := make(chan struct{}, 4)
-	client, err := security.TLSHTTPClient(3 * time.Second)
-	if err != nil {
-		return states
-	}
-	// 本次查詢使用獨立連線池，所有工作結束後釋放閒置連線。
-	defer client.CloseIdleConnections()
 	for signal, group := range groups {
 		pending.Add(1)
 		go func(signal string, group []Site) {
@@ -86,19 +163,22 @@ func queryPresence(ctx context.Context, sites []Site) map[string]presence {
 					rooms = append(rooms, site.Room)
 				}
 				body, _ := json.Marshal(map[string]any{"rooms": rooms, "details": true})
-				response, err := security.SignalHTTPRequest(ctx, client, signal, "POST", "/presence", body)
-				if err != nil {
-					// 舊 Server 可能拒絕 details；共用 HTTP 層已關閉失敗回應。
+				response, answered, err := requestPresence(ctx, signal, body)
+				if err != nil && answered {
+					// 舊 Server 可能拒絕 details；共用 HTTP 層已關閉失敗回應。沒有回應則不是
+					// 格式問題，不再等待一次逾時，其他站台的狀態也不必陪著等。
 					body, _ = json.Marshal(map[string]any{"rooms": rooms})
-					response, err = security.SignalHTTPRequest(ctx, client, signal, "POST", "/presence", body)
-					if err != nil {
-						return
-					}
+					response, _, err = requestPresence(ctx, signal, body)
+				}
+				if err != nil {
+					return
 				}
 				var result map[string]json.RawMessage
 				if response.StatusCode == 200 {
 					err = json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(&result)
 				}
+				// 讀完剩餘內容，連線才能重用。
+				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
 				response.Body.Close()
 				if response.StatusCode != 200 || err != nil {
 					return

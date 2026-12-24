@@ -28,7 +28,7 @@ func (s *server) terminalAction(w http.ResponseWriter, r *http.Request) {
 	p := s.children[in.Session]
 	valid := p != nil && p.terminalConnection && in.Instance != "" && p.terminalInstance == in.Instance
 	if valid && in.Action == "disconnect" {
-		_ = p.cmd.Process.Kill()
+		p.stop()
 		s.mu.Unlock()
 		respond(w, 200, map[string]bool{"ok": true})
 		return

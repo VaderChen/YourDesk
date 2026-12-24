@@ -30,7 +30,12 @@ const (
 	pageSize            = 16
 	maxListOffset       = 100000
 	uploadIdle          = 24 * time.Hour
-	tempPrefix          = ".yourdesk-transfer-"
+	// 斷線超過此時間的上傳仍可續傳，但額度不足時會讓給新的上傳。續傳憑證只存在
+	// 傳輸視窗內，視窗已關閉的上傳無人能續傳或取消。
+	uploadAbandoned = 10 * time.Minute
+	tempPrefix      = ".yourdesk-transfer-"
+	// 同時處理的區塊數。逐塊等待回覆時，速度受網路延遲限制，與頻寬無關。
+	chunkWindow = 16
 )
 
 type Entry struct {
@@ -77,6 +82,10 @@ func Available() bool {
 	return true
 }
 
+// 每次註冊都會公告目前的清單，檢視端看到 list 就開始使用並決定區塊額度；
+// read 與 write 必須先註冊，否則公告之間有延遲時，整段連線會退回逐塊等待。
+var commandMethods = []string{"read", "write", "location", "list", "stat", "begin", "resume", "commit", "cancel", "mkdir", "remove"}
+
 // Register binds transfer commands to the peer's authorization and lifetime.
 // Every request rechecks the OS identity, even after initial registration.
 func Register(peer *p2p.Peer, authorized func() bool) {
@@ -104,11 +113,16 @@ func Register(peer *p2p.Peer, authorized func() bool) {
 		}
 	}
 	processHub.startMaintenance()
-	for _, method := range []string{"location", "list", "stat", "read", "begin", "resume", "write", "commit", "cancel", "mkdir", "remove"} {
+	for _, method := range commandMethods {
 		name := method
-		_ = peer.RegisterCommandParams("xfer."+name, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		handler := func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return s.command(ctx, name, raw)
-		})
+		}
+		if name == "read" || name == "write" {
+			_ = peer.RegisterCommandWindow("xfer."+name, chunkWindow, handler)
+			continue
+		}
+		_ = peer.RegisterCommandParams("xfer."+name, handler)
 	}
 	go func() {
 		<-peer.Done()
@@ -314,7 +328,7 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 	case "resume":
 		return s.resume(raw)
 	case "write":
-		return s.write(raw)
+		return s.write(ctx, raw)
 	case "commit", "cancel":
 		return s.finish(ctx, method, raw)
 	case "mkdir":

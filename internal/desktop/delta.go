@@ -2,10 +2,12 @@ package desktop
 
 import (
 	"bytes"
-	"hash/fnv"
+	"hash/maphash"
 	"image"
 	"image/draw"
 	"image/jpeg"
+
+	"yourdesk/internal/nativeframe"
 )
 
 const DefaultTileSize = 128
@@ -49,6 +51,7 @@ func (e *DeltaEncoder) Encode(src image.Image, forceKeyframe bool) ([]Patch, err
 // EncodeWithRefresh 在畫面不變且到達更新期限時輪流編碼一排區塊。
 // 先比對整張來源，任何變動都照常傳送，完整關鍵幀仍依原排程重建基底。
 func (e *DeltaEncoder) EncodeWithRefresh(src image.Image, forceKeyframe, refresh bool) ([]Patch, error) {
+	src = nativeframe.Pixels(src)
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	tile := e.TileSize
@@ -182,8 +185,14 @@ func encodePatch(src image.Image, r image.Rectangle, quality int, key bool) (Pat
 	err := jpeg.Encode(&out, region, &jpeg.Options{Quality: quality})
 	return Patch{X: r.Min.X, Y: r.Min.Y, Width: r.Dx(), Height: r.Dy(), JPEG: out.Bytes(), Keyframe: key}, err
 }
+
+// 雜湊只在同一個 DeltaEncoder 的前後兩張之間比較，不需跨程序固定；
+// maphash 使用硬體加速，逐位元組的 FNV 掃過整張畫面要多花十倍以上時間。
+var tileSeed = maphash.MakeSeed()
+
 func hashRegion(src image.Image, r image.Rectangle) uint64 {
-	h := fnv.New64a()
+	var h maphash.Hash
+	h.SetSeed(tileSeed)
 	if rgba, ok := src.(*image.RGBA); ok {
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			i := rgba.PixOffset(r.Min.X, y)

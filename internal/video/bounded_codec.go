@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"yourdesk/internal/nativeframe"
 	"yourdesk/internal/optimization"
 	"yourdesk/internal/ownedworker"
 )
@@ -145,14 +146,19 @@ func (e *boundedEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 	if b.Dx() < 1 || b.Dy() < 1 || b.Dx() > 8192 || b.Dy() > 8192 || int64(b.Dx())*int64(b.Dy()) > 32<<20 {
 		return nil, ErrVideoUnavailable
 	}
-	copy := e.pixels.Swap(nil)
-	if copy == nil || copy.Bounds().Size() != b.Size() {
-		copy = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	// 原生影格由工作者持有自己的參考；其他影像才需要複製整張像素。
+	input, release := nativeframe.Share(src)
+	if input == nil {
+		copy := e.pixels.Swap(nil)
+		if copy == nil || copy.Bounds().Size() != b.Size() {
+			copy = image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		}
+		draw.Draw(copy, copy.Bounds(), src, b.Min, draw.Src)
+		input, release = copy, func() { e.pixels.Store(copy) }
 	}
-	draw.Draw(copy, copy.Bounds(), src, b.Min, draw.Src)
 	r := e.call(func(resource IntraEncoder) codecOutput {
-		defer e.pixels.Store(copy)
-		data, err := resource.Encode(copy, quality)
+		defer release()
+		data, err := resource.Encode(input, quality)
 		backend := "unknown"
 		if value, ok := resource.(BackendReporter); ok {
 			backend = value.Backend()

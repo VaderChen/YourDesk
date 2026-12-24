@@ -148,6 +148,12 @@ func TestDownloadPauseResumeKeepsConfirmedOffset(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("second block was not requested")
 	}
+	// 區塊同時要求；第二塊已發出不代表第一塊已寫入。
+	for deadline := time.Now().Add(3 * time.Second); control.snapshot().Received != 4096; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("first block was not confirmed")
+		}
+	}
 	paused, err := control.pause()
 	if err != nil || paused.Received != 4096 || paused.Total != int64(len(data)) {
 		t.Fatalf("pause offset: %+v %v", paused, err)

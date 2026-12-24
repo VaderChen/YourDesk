@@ -290,6 +290,9 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		_ = pc.Close()
 		return nil, err
 	}
+	if contended := signal.Contended(); contended != nil {
+		go p.yieldWhenStale(contended)
+	}
 	return p, nil
 }
 

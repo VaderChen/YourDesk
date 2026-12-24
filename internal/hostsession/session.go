@@ -650,7 +650,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		}
 		img, refresh, err := idleRefresh.capture(fullFrameRequested.Swap(false) || changed || captureTickFPS == minimumStreamFPS,
 			func() (image.Image, error) { return capturer.Capture(current) },
-			func() (image.Image, error) { return (desktop.ScreenshotCapturer{}).Capture(current) })
+			func() (image.Image, error) { return desktop.Snapshot(capturer, current) })
 		if err != nil {
 			if !errors.Is(err, desktop.ErrNoNewFrame) {
 				slog.Warn("capture failed", "error", err)
@@ -678,6 +678,13 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		backlog.add(lastCapture)
 		return capturedFrame{Image: img, Refresh: refresh, Display: current, Epoch: epoch, ViewID: view.ViewID}, nil
 	}
+	// 關閉後由下方的編碼器協商依目前設定重新建立。
+	closeEncoder := func() {
+		if hardwareEncoder != nil {
+			hardwareEncoder.Close()
+			hardwareEncoder = nil
+		}
+	}
 	encodeStage := func(stageCtx context.Context, raw capturedFrame) (encodedFrames, error) {
 		if err := stageCtx.Err(); err != nil {
 			return encodedFrames{}, err
@@ -699,10 +706,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		if encodedEpoch != raw.Epoch || encodedRecovery != recoveryGeneration {
 			encodedEpoch, encodedRecovery = raw.Epoch, recoveryGeneration
 			delta = desktop.DeltaEncoder{TileSize: desktop.DefaultTileSize, Quality: encodeQuality, Encoder: jpegEncoder, CompareBytes: policy.CompareBytes}
-			if hardwareEncoder != nil {
-				hardwareEncoder.Close()
-				hardwareEncoder = nil
-			}
+			closeEncoder()
 			activeCodec = video.WireJPEG
 			lastKeyframe = time.Time{}
 		}
@@ -721,10 +725,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		if profileChanged {
 			streamFPS = max(minimumStreamFPS, activeConfig.FrameRate(baseFPS))
 			captureFPS.Store(int32(streamFPS))
-			if hardwareEncoder != nil {
-				hardwareEncoder.Close()
-				hardwareEncoder = nil
-			}
+			closeEncoder()
 			activeCodec = video.WireJPEG
 			lastKeyframe = time.Time{}
 			delta.Quality = encodeQuality
@@ -741,10 +742,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		if size != encodedSize {
 			encodedSize = size
 			lastKeyframe = time.Time{}
-			if hardwareEncoder != nil {
-				hardwareEncoder.Close()
-				hardwareEncoder = nil
-			}
+			closeEncoder()
 			activeCodec = video.WireJPEG
 		}
 		// 未收到新協定能力前維持 JPEG，避免舊版 遠端顯示 黑畫面。
@@ -753,10 +751,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		desired := video.WireForCodec(desiredEncoder)
 
 		if desired != activeCodec || (desired != video.WireJPEG && desiredEncoder != activeEncoderCodec) {
-			if hardwareEncoder != nil {
-				hardwareEncoder.Close()
-				hardwareEncoder = nil
-			}
+			closeEncoder()
 			activeCodec = desired
 			if desired != video.WireJPEG {
 				chosen := desiredEncoder
@@ -799,8 +794,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 				return encodedFrames{ViewID: raw.ViewID, Frames: []p2p.Frame{{Display: current, Codec: byte(activeCodec), Sequence: seq, Width: uint32(b.Dx()), Height: uint32(b.Dy()), Keyframe: keyframe, JPEG: payload}}, Epoch: raw.Epoch, Recovery: recoveryGeneration, BitrateLimit: transmissionLimit()}, nil
 			}
 			slog.Warn("此編碼配置失敗，本張退回 JPEG，後續嘗試下一候選", "error", encodeErr)
-			hardwareEncoder.Close()
-			hardwareEncoder = nil
+			closeEncoder()
 			failedCodecs[codecAttempt{activeEncoderCodec, (size.X + 1) &^ 1, (size.Y + 1) &^ 1}] = true
 			activeCodec = video.WireJPEG
 			lastKeyframe = time.Time{}

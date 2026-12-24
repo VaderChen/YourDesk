@@ -49,6 +49,15 @@ type transportOffer struct {
 	Secret  string             `json:"secret,omitempty"`
 }
 
+// 兩端只交換實際 IP，不使用 .local 名稱。mDNS 若啟用卻找不到可用介面，
+// ICE 不會關閉已開啟的 5353 埠 socket，每次連線或重新註冊都會洩漏兩個。
+func baseSettings() webrtc.SettingEngine {
+	settings := webrtc.SettingEngine{}
+	tuneSCTP(&settings)
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return settings
+}
+
 // waiting 非 nil 時，在其結束前維持 STUN 查得的公開位址；僅供 Host 待機使用。
 func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
 	link, err := peertransport.Open(ctx, mode, host, offer)
@@ -65,15 +74,13 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 			if waiting != nil {
 				network = &natKeepaliveNet{Net: network, waiting: waiting, interval: natKeepaliveInterval}
 			}
-			settings := webrtc.SettingEngine{}
-			tuneSCTP(&settings)
+			settings := baseSettings()
 			settings.SetNet(network)
 			pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(connectionConfig(signal))
 		}
 		return pc, nil, err
 	}
-	settings := webrtc.SettingEngine{}
-	tuneSCTP(&settings)
+	settings := baseSettings()
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })

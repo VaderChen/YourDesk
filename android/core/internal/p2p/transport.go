@@ -31,11 +31,14 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 	if err != nil {
 		return nil, nil, err
 	}
+	settings := webrtc.SettingEngine{}
+	// 兩端只交換實際 IP，不使用 .local 名稱。行動網路介面不支援群播時，
+	// ICE 啟動 mDNS 失敗後不會關閉已開啟的 socket。
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	if link == nil {
-		pc, err := webrtc.NewPeerConnection(connectionConfig(signal))
+		pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(connectionConfig(signal))
 		return pc, nil, err
 	}
-	settings := webrtc.SettingEngine{}
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })

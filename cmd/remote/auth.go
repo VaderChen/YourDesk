@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"yourdesk/internal/agentremote"
@@ -23,6 +24,9 @@ func emitUIEvent(event, message string) {
 	fmt.Fprintln(os.Stdout, uiEventPrefix+string(data))
 }
 
+// quitRequested 表示介面已要求結束；此後的連線錯誤都是取消造成的，不是連線失敗。
+var quitRequested atomic.Bool
+
 // 密碼只經標準輸入傳入，不寫入站台資料或診斷輸出。
 type passwordValue struct {
 	secret string
@@ -31,6 +35,7 @@ type passwordValue struct {
 
 type passwordInput struct {
 	done     chan struct{}
+	quit     chan struct{} // 介面要求結束；管道意外關閉時不觸發，遠端畫面不隨介面當機消失。
 	agent    chan agentremote.Request
 	values   chan passwordValue
 	start    sync.Once
@@ -38,7 +43,7 @@ type passwordInput struct {
 }
 
 func newPasswordInput() *passwordInput {
-	return &passwordInput{done: make(chan struct{}), values: make(chan passwordValue, 1), agent: make(chan agentremote.Request, 8)}
+	return &passwordInput{done: make(chan struct{}), quit: make(chan struct{}), values: make(chan passwordValue, 1), agent: make(chan agentremote.Request, 40)}
 }
 
 func (p *passwordInput) read(ctx context.Context, prompt bool) ([]byte, error) {
@@ -53,6 +58,12 @@ func (p *passwordInput) read(ctx context.Context, prompt bool) ([]byte, error) {
 					Agent        *agentremote.Request `json:"agent"`
 					ProbeFPS     *int                 `json:"probeFPS"`
 					Optimization *optimization.Policy `json:"optimization"`
+					Quit         bool                 `json:"quit"`
+				}
+				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.Quit {
+					quitRequested.Store(true) // 須早於 quit，收到通知的一方才看得到。
+					close(p.quit)
+					return
 				}
 				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.Optimization != nil {
 					// 本機父程序的控制訊息不得進入密碼重試佇列。

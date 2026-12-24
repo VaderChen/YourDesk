@@ -63,6 +63,9 @@ static OSStatus yd_intra_create(int w,int h,CMVideoCodecType codec,int gop,VTCom
  CFNumberRef interval=CFNumberCreate(NULL,kCFNumberIntType,&gop);
  if(!s)s=VTSessionSetProperty(session,kVTCompressionPropertyKey_MaxKeyFrameInterval,interval);
  CFRelease(interval);
+ // 小尺寸時系統會改用 BT.601 又不寫入位元流，解碼端一律以 BT.709 還原而偏色。
+ // 高解析度預設就是 BT.709，不更動既有位元流；此屬性不支援時沿用系統預設。
+ if(!s&&(w<1280||h<720))VTSessionSetProperty(session,kVTCompressionPropertyKey_YCbCrMatrix,kCVImageBufferYCbCrMatrix_ITU_R_709_2);
  if(!s)s=VTCompressionSessionPrepareToEncodeFrames(session);
  CFTypeRef hardware=NULL;
  if(!s)s=VTSessionCopyProperty(session,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,NULL,&hardware);
@@ -79,28 +82,22 @@ static OSStatus yd_intra_rate(VTCompressionSessionRef session,int bitrate,int fp
  if(!s)s=VTSessionSetProperty(session,kVTCompressionPropertyKey_ExpectedFrameRate,frames);
  CFRelease(frames);return s;
 }
-static OSStatus yd_intra_encode(VTCompressionSessionRef session,uintptr_t *cached,const unsigned char *rgba,int w,int h,int stride,int64_t sequence,int quality,int fps,int keyframe,unsigned char **out,size_t *len) {
- *out=NULL;*len=0;
- CVPixelBufferRef pixel=(CVPixelBufferRef)*cached;
- OSStatus s=noErr;
- if(!pixel){s=CVPixelBufferCreate(NULL,w,h,kCVPixelFormatType_32BGRA,NULL,&pixel);if(!s)*cached=(uintptr_t)pixel;}
- if(s)return s;
- s=CVPixelBufferLockBaseAddress(pixel,0);
- if(s)return s;
- unsigned char *base=CVPixelBufferGetBaseAddress(pixel);size_t row=CVPixelBufferGetBytesPerRow(pixel);
- for(int y=0;y<h;y++)yd_swap_rb_opaque(base+y*row,rgba+y*stride,w);
- CVPixelBufferUnlockBaseAddress(pixel,0);
+static void yd_intra_quality(VTCompressionSessionRef session,int quality) {
  float q=(quality<1?1:quality>100?100:quality)/100.0f;
- CFNumberRef qualityNumber=CFNumberCreate(NULL,kCFNumberFloatType,&q);
+ CFNumberRef number=CFNumberCreate(NULL,kCFNumberFloatType,&q);
  // 部分硬體不提供 Quality；此屬性非核心建立條件。
- VTSessionSetProperty(session,kVTCompressionPropertyKey_Quality,qualityNumber);CFRelease(qualityNumber);
+ VTSessionSetProperty(session,kVTCompressionPropertyKey_Quality,number);CFRelease(number);
+}
+static OSStatus yd_intra_encode(VTCompressionSessionRef session,uintptr_t handle,int64_t sequence,int fps,int keyframe,unsigned char **out,size_t *len) {
+ *out=NULL;*len=0;
+ CVPixelBufferRef pixel=(CVPixelBufferRef)handle;
  const void *key=kVTEncodeFrameOptionKey_ForceKeyFrame,*value=(keyframe?kCFBooleanTrue:kCFBooleanFalse);
  CFDictionaryRef options=CFDictionaryCreate(NULL,&key,&value,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
  yd_intra_result result={NULL,0,-1};
- s=VTCompressionSessionEncodeFrame(session,pixel,CMTimeMake(sequence,fps),CMTimeMake(1,fps),options,&result,NULL);
+ OSStatus s=VTCompressionSessionEncodeFrame(session,pixel,CMTimeMake(sequence,fps),CMTimeMake(1,fps),options,&result,NULL);
  CFRelease(options);
  OSStatus complete=VTCompressionSessionCompleteFrames(session,kCMTimeInvalid);
- // CompleteFrames 已同步完成，下一張才可覆寫同一 pixel buffer。
+ // CompleteFrames 已同步完成，呼叫端才可覆寫或釋放 pixel buffer。
  if(!s)s=complete;if(!s)s=result.status;
  if(s){free(result.data);return s;}
  *out=result.data;*len=result.size;return noErr;

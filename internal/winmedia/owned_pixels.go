@@ -2,10 +2,12 @@ package winmedia
 
 import (
 	"image"
-	"sync"
+	"sync/atomic"
 )
 
-var pixelInputs sync.Pool
+// pixelInputs 保留一張可重用的輸入副本。呼叫端取用、工作者歸還，兩者在不同 P；
+// sync.Pool 的私有槽無法跨 P 取回，會反覆配置整張影格。
+type pixelInputs struct{ spare atomic.Pointer[image.RGBA] }
 
 func validRGBA(src *image.RGBA) bool {
 	if src == nil {
@@ -19,25 +21,18 @@ func validRGBA(src *image.RGBA) bool {
 	return len(src.Pix) >= w*4 && (h == 1 || src.Stride <= (len(src.Pix)-w*4)/(h-1))
 }
 
-// 原生工作者逾時後仍持有自己的副本，呼叫端可立即重用或釋放來源。
-func ownedRGBA(src *image.RGBA) *image.RGBA {
-	out, _ := pixelInputs.Get().(*image.RGBA)
-	if out == nil {
-		out = new(image.RGBA)
+// own 複製輸入；原生工作者逾時後仍持有自己的副本，呼叫端可立即重用或釋放來源。
+func (p *pixelInputs) own(src *image.RGBA) *image.RGBA {
+	bounds := image.Rect(0, 0, src.Bounds().Dx(), src.Bounds().Dy())
+	out := p.spare.Swap(nil)
+	if out == nil || out.Rect != bounds {
+		out = image.NewRGBA(bounds)
 	}
-	out.Rect = image.Rect(0, 0, src.Bounds().Dx(), src.Bounds().Dy())
-	out.Stride = src.Bounds().Dx() * 4
-	size := out.Stride * src.Bounds().Dy()
-	if cap(out.Pix) < size {
-		out.Pix = make([]byte, size)
-	} else {
-		out.Pix = out.Pix[:size]
-	}
-	for y := 0; y < src.Bounds().Dy(); y++ {
+	for y := 0; y < bounds.Dy(); y++ {
 		copy(out.Pix[y*out.Stride:(y+1)*out.Stride], src.Pix[y*src.Stride:y*src.Stride+out.Stride])
 	}
 	return out
 }
 
-// 必須由原生呼叫返回後的工作者歸還，逾時的呼叫端不可提早重用。
-func releaseOwnedRGBA(src *image.RGBA) { pixelInputs.Put(src) }
+// release 必須由原生呼叫返回後的工作者執行，逾時的呼叫端不可提早重用。
+func (p *pixelInputs) release(src *image.RGBA) { p.spare.Store(src) }

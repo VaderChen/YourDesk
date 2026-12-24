@@ -19,6 +19,8 @@ import (
 	"yourdesk/internal/deviceid"
 )
 
+var currentIdentity = deviceid.Current
+
 // 首次建立時混入硬體識別與安全隨機值；硬體識別不是秘密，不能單獨當私鑰。
 func ServerTLSIdentity(dir string, hosts []string) (tls.Certificate, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -52,9 +54,10 @@ func ServerTLSIdentity(dir string, hosts []string) (tls.Certificate, error) {
 	} else if !os.IsNotExist(err) {
 		return tls.Certificate{}, err
 	}
-	identity, err := deviceid.Current()
+	// 私鑰的保密性只來自下方的安全隨機值；容器等環境沒有硬體識別時省略混入，不影響強度。
+	identity, err := currentIdentity()
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("首次建立 TLS 無法讀取硬體識別：%w", err)
+		identity = deviceid.Identity{}
 	}
 	entropy := make([]byte, 64)
 	if _, err = rand.Read(entropy); err != nil {

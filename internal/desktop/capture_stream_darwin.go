@@ -7,8 +7,7 @@ package desktop
 #include <stdlib.h>
 void *yd_capture_open(int,int,int,char*,int);
 int yd_capture_take(void*,void**,int,int,char*,int);
-int yd_capture_copy(void*,unsigned char*,int,int,char*,int);
-void yd_capture_release(void*);
+int yd_capture_snapshot(void*,void**,int,int);
 void yd_capture_close(void*);
 unsigned int yd_capture_display_id(int);
 */
@@ -20,7 +19,7 @@ import (
 	"time"
 	"unsafe"
 
-	"yourdesk/internal/framepool"
+	"yourdesk/internal/nativeframe"
 )
 
 type liveCapturer struct {
@@ -68,13 +67,12 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	var pixel unsafe.Pointer
 	status := int(C.yd_capture_take(c.stream, &pixel, C.int(c.w), C.int(c.h), &message[0], 512))
 	if status == 1 {
-		// 確認有新影格後才配置；原生 buffer 已 retain，不會被擷取回呼覆寫。
-		defer C.yd_capture_release(pixel)
-		out := framepool.Get(c.w, c.h)
-		status = int(C.yd_capture_copy(pixel, (*C.uchar)(unsafe.Pointer(&out.Pix[0])), C.int(c.w), C.int(c.h), &message[0], 512))
-		if status == 1 {
-			return out, nil
+		// 緩衝區的參考移交給影格，擷取回呼不會再覆寫；需要 CPU 像素的下游才轉換。
+		frame, err := nativeframe.Adopt(uintptr(pixel))
+		if err == nil {
+			return frame, nil
 		}
+		status = -1
 	}
 	if status == 0 {
 		return nil, ErrNoNewFrame
@@ -82,5 +80,20 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	c.Close()
 	c.retry = time.Now().Add(30 * time.Second)
 	slog.Warn("持續擷取中斷，暫用截圖", "原因", C.GoString(&message[0]))
+	return c.ScreenshotCapturer.Capture(display)
+}
+
+// Snapshot 沿用持續擷取的來源與色彩設定；一般截圖不轉換螢幕色域，
+// 兩者交替會讓靜止與更新中的畫面顏色不同，並觸發整張重新編碼。
+func (c *liveCapturer) Snapshot(display int) (image.Image, error) {
+	b := c.Bounds(display)
+	if c.stream != nil && c.w == b.Dx() && c.h == b.Dy() && c.id == uint32(C.yd_capture_display_id(C.int(display))) {
+		var pixel unsafe.Pointer
+		if C.yd_capture_snapshot(c.stream, &pixel, C.int(c.w), C.int(c.h)) == 1 {
+			if frame, err := nativeframe.Adopt(uintptr(pixel)); err == nil {
+				return frame, nil
+			}
+		}
+	}
 	return c.ScreenshotCapturer.Capture(display)
 }

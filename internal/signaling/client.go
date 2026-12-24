@@ -26,6 +26,7 @@ type Client struct {
 	room      string
 	role      Role
 	secret    []byte
+	contended <-chan struct{}
 	// 驗證失敗時由呼叫端取得密碼，保留同一份 offer 與 WebSocket。
 	ResolveSecret func(context.Context) ([]byte, error)
 }
