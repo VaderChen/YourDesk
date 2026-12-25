@@ -40,7 +40,7 @@ IP 허용 목록은 기본으로 켜져 있고 `127.0.0.1`만 허용합니다. �
 
 ## 다운로드와 시작
 
-파일 전송이 훨씬 빨라졌고, 연결을 닫은 뒤 바로 다시 연결할 수 있습니다. macOS 호스트는 스트리밍 중 CPU와 메모리도 덜 사용합니다. 변경 사항과 검증 범위는 [1.26.1225 build 0710 릴리스 노트](RELEASE-1.26.1225-build-0710.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
+macOS 호스트를 조작할 때의 트래픽과 지연이 크게 줄었고, 명령줄 창과 파일 전송도 빨라졌습니다. macOS의 메모리와 백그라운드 CPU 사용량도 줄었습니다. 변경 사항과 검증 범위는 [1.26.1225 build 1900 릴리스 노트](RELEASE-1.26.1225-build-1900.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest)에서 macOS Apple Silicon용 DMG, Windows x64 또는 Windows ARM64 Portable ZIP을 받으세요. macOS 패키지는 서명 및 Apple 공증을 완료했습니다. 휴대폰용 Viewer는 [Android 릴리스](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)에서 다운로드하세요.
 

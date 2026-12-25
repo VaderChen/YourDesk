@@ -41,7 +41,7 @@ Local endpoint: `http://127.0.0.1:12345/mcp`. Remote windows are hidden by defau
 
 ## Download and start
 
-File transfers are much faster, you can reconnect immediately after closing a session, and macOS hosts use less CPU and memory while streaming. See the [1.26.1225 build 0710 release notes](RELEASE-1.26.1225-build-0710.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
+Controlling a macOS host uses far less traffic and responds faster, command-line windows and file transfers are quicker, and macOS uses less memory and background CPU. See the [1.26.1225 build 1900 release notes](RELEASE-1.26.1225-build-1900.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
 
 Download desktop packages from [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest). For the phone Viewer, use the [Android release](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451).
 
