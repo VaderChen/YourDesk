@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"yourdesk/internal/applaunch"
 	"yourdesk/internal/childprocess"
 )
 
@@ -19,10 +20,10 @@ func main() {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	args := append([]string{"-ui", "-signal", "wss://desktop.mars-cloud.com:8080/ws"}, os.Args[1:]...)
+	args := applaunch.Arguments(os.Args[1:])
 	path := filepath.Join(filepath.Dir(executable), name)
 	if runtime.GOOS == "darwin" {
-		// 讓 Finder 啟動的程序直接成為主視窗，保留單一 Dock 身分與重新開啟事件。
+		// APP 本身已直接啟動 Client；此入口只供直接執行與舊版更新程式的檔案檢查。
 		err = syscall.Exec(path, append([]string{path}, args...), os.Environ())
 	} else {
 		child := childprocess.Command(path, args...)

@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"testing"
+	"time"
 )
 
 func TestMLQueueReplacementReusesSnapshot(t *testing.T) {
@@ -130,5 +131,88 @@ func BenchmarkMLQueuedSnapshot(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func finishedJob(t *testing.T, w *mlWorker) *image.RGBA {
+	t.Helper()
+	job := <-w.jobs
+	b := job.frame.Bounds()
+	var out *image.RGBA
+	select {
+	case out = <-w.outputs:
+	default:
+		out = image.NewRGBA(image.Rect(0, 0, b.Dx()*2, b.Dy()*2))
+	}
+	w.results <- mlResult{frame: out, source: job.frame, display: job.display, generation: job.generation, width: b.Dx(), height: b.Dy(), sequence: job.sequence}
+	return out
+}
+
+func testWorker(source *image.RGBA) *mlWorker {
+	return &mlWorker{jobs: make(chan mlJob, 1), results: make(chan mlResult, 1), outputs: make(chan *image.RGBA, 1), width: source.Rect.Dx(), height: source.Rect.Dy()}
+}
+
+// 放大後的影格可達數十 MB；連續播放只能在固定的幾張之間輪替，且不可寫入正在顯示的那一張。
+func TestMLFramesAreReused(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 64, 48))
+	w := testWorker(source)
+	outputs, snapshots := map[*image.RGBA]bool{}, map[*image.RGBA]bool{}
+	for range 20 {
+		w.enqueue(source, 0, 0)
+		shown := w.frame
+		if out := finishedJob(t, w); out == shown {
+			t.Fatal("推論寫入了正在顯示的影格")
+		} else {
+			outputs[out] = true
+		}
+		if !w.busy() || !w.current() || w.busy() {
+			t.Fatal("結果沒有立即可用")
+		}
+		snapshots[w.snapshot] = true
+	}
+	if len(outputs) != 2 || len(snapshots) != 1 {
+		t.Fatalf("沒有重用影格：放大結果 %d 張，快照 %d 張", len(outputs), len(snapshots))
+	}
+	w.enqueue(source, 0, 0)
+	w.reset()
+	if w.frame != nil || w.snapshot != nil || len(w.outputs) != 0 || w.busy() || w.current() {
+		t.Fatal("停用後仍保留影格")
+	}
+}
+
+// 停用或切換尺寸前送出的工作，完成後不可顯示，也不可留住影格。
+func TestMLDiscardsOutdatedResult(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 64, 48))
+	w := testWorker(source)
+	w.enqueue(source, 0, 0)
+	job := <-w.jobs
+	w.reset()
+	w.results <- mlResult{frame: image.NewRGBA(image.Rect(0, 0, 128, 96)), source: job.frame, generation: job.generation, width: 64, height: 48, sequence: job.sequence}
+	if w.current() || w.frame != nil || w.snapshot != nil || len(w.outputs) != 0 || w.busy() {
+		t.Fatal("採用了停用前的結果")
+	}
+}
+
+// 畫面靜止時沒有新影格，既有結果仍對應目前畫面；只有推論卡住才改用 FSR 1。
+func TestMLResultExpiresOnlyWhenInferenceStalls(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 64, 48))
+	w := testWorker(source)
+	w.enqueue(source, 0, 0)
+	finishedJob(t, w)
+	if !w.current() || !w.waiting.IsZero() {
+		t.Fatal("沒有等待中的影格，結果不應過期")
+	}
+	w.enqueue(source, 0, 0)
+	if w.waiting.IsZero() || !w.current() {
+		t.Fatal("推論期間應繼續顯示前一個結果")
+	}
+	w.waiting = time.Now().Add(-mlStaleAfter - time.Second)
+	w.enqueue(source, 0, 0) // 更新的影格不可重新計時，否則永遠不會回退。
+	if w.current() {
+		t.Fatal("推論卡住時仍顯示過時的影格")
+	}
+	finishedJob(t, w)
+	if !w.current() {
+		t.Fatal("推論恢復後沒有採用新結果")
 	}
 }

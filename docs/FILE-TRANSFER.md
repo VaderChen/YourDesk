@@ -61,7 +61,7 @@ Mac 磁碟清單直接讀取系統掛載表，列出 `/` 與掛載於 `/Volumes`
 - 45 項 JavaScript 回歸與 Edge 四語系 smoke 通過，涵蓋暫停／續傳、回覆遺失、重連舊回覆、取消失敗後繼續佇列及限時關窗清理。
 - 真 TLS／已簽章 signaling／loopback Pion 檔案模式測試連續十輪 race 通過，涵蓋一般及 headless Host、舊 Viewer 相容與舊 Host 明確拒絕檔案模式。
 - macOS 原生 Client 視窗測試與 Cocoa 關窗攔截測試各三輪通過；涵蓋頁面準備完成、下載暫停／重綁／手動續傳／取消、父管線 EOF 強制回收，以及恢復原生關窗回呼。
-- Windows 的 Go 邏輯測試交叉編譯通過；不含 Windows CGo 原生視窗、關窗及拖放的執行驗證。Finder／Explorer 實際拖入拖出與跨機傳輸仍須依下列清單驗收。
+- Windows 的 Go 邏輯測試交叉編譯通過；不含 Windows CGo 原生視窗、關窗及拖放的執行驗證。Finder／Explorer 實際拖入與跨機傳輸仍須依下列清單驗收。
 
 ### 重跑入口
 

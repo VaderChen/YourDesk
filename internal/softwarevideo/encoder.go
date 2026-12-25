@@ -27,7 +27,8 @@ static yd_av1_encoder *yd_av1_encoder_open(int w,int h,int rate,int fps,int gop,
  AVDictionary *opts=NULL;
  av_dict_set(&opts,"usage","realtime",0);av_dict_set(&opts,"cpu-used","8",0);
  av_dict_set(&opts,"lag-in-frames","0",0);av_dict_set(&opts,"row-mt","1",0);
- if (!rate) av_dict_set_int(&opts,"crf",63-(quality*59/100),0);
+ // 固定畫質並以碼率為上限。只設碼率時會把額度用滿：靜止畫面照樣佔滿頻寬，低碼率下文字反而模糊。
+ av_dict_set_int(&opts,"crf",63-(quality*59/100),0);
  int status=avcodec_open2(c,codec,&opts);av_dict_free(&opts);
  if (status<0) { yd_av1_encoder_close(e);return NULL; }
  e->frame->format=c->pix_fmt;e->frame->width=w;e->frame->height=h;
@@ -39,11 +40,11 @@ static yd_av1_encoder *yd_av1_encoder_open(int w,int h,int rate,int fps,int gop,
  if (sws_setColorspaceDetails(e->scale,coeff,1,coeff,0,0,1<<16,1<<16)<0) { yd_av1_encoder_close(e);return NULL; }
  return e;
 }
-static int yd_av1_encoder_encode(yd_av1_encoder *e,const unsigned char *rgba,int stride,AVPacket *packet) {
+static int yd_av1_encoder_encode(yd_av1_encoder *e,const unsigned char *rgba,int stride,int keyframe,AVPacket *packet) {
  int status=av_frame_make_writable(e->frame);if (status<0)return status;
  const unsigned char *planes[4]={rgba,NULL,NULL,NULL};int strides[4]={stride,0,0,0};
  if (sws_scale(e->scale,planes,strides,0,e->codec->height,e->frame->data,e->frame->linesize)!=e->codec->height)return AVERROR(EINVAL);
- e->frame->pts=e->pts++;
+ e->frame->pts=e->pts++;e->frame->pict_type=keyframe?AV_PICTURE_TYPE_I:AV_PICTURE_TYPE_NONE;
  status=avcodec_send_frame(e->codec,e->frame);if(status<0)return status;
  return avcodec_receive_packet(e->codec,packet);
 }
@@ -71,7 +72,9 @@ func NewAV1Encoder() (*Encoder, error) {
 	}
 	return &Encoder{}, nil
 }
-func (e *Encoder) Encode(src *image.RGBA, rate, fps, gop, quality int) ([]byte, error) {
+
+// Encode 以 gop 為原生關鍵影格間隔上限；keyframe 要求這一張必須是關鍵影格。
+func (e *Encoder) Encode(src *image.RGBA, rate, fps, gop, quality int, keyframe bool) ([]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed || src == nil {
@@ -83,7 +86,7 @@ func (e *Encoder) Encode(src *image.RGBA, rate, fps, gop, quality int) ([]byte, 
 	}
 	rate = max(0, rate)
 	fps = max(1, min(240, fps))
-	gop = max(1, min(300, gop))
+	gop = max(1, gop)
 	quality = max(1, min(100, quality))
 	if e.native == nil || e.width != w || e.height != h || e.rate != rate || e.fps != fps || e.gop != gop || (rate == 0 && e.quality != quality) {
 		C.yd_av1_encoder_close(e.native)
@@ -99,7 +102,11 @@ func (e *Encoder) Encode(src *image.RGBA, rate, fps, gop, quality int) ([]byte, 
 		return nil, fmt.Errorf("AV1 封包配置失敗")
 	}
 	defer C.av_packet_free(&packet)
-	status := C.yd_av1_encoder_encode(e.native, (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(src.Stride), packet)
+	force := C.int(0)
+	if keyframe {
+		force = 1
+	}
+	status := C.yd_av1_encoder_encode(e.native, (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(src.Stride), force, packet)
 	if status < 0 {
 		var msg [256]C.char
 		C.av_strerror(status, &msg[0], 256)

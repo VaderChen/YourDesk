@@ -182,8 +182,6 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.acks, begin.ID); s.mu.Unlock() }()
 	completed := false
-	s.startProgress(begin, "send")
-	defer func() { s.finishProgress(begin.ID, "send", completed) }()
 	if err = s.sendPacket(ctx, begin); err != nil {
 		return err
 	}
@@ -236,7 +234,6 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 			_, _ = checksum.Write(buffer[17 : 17+n])
 			sent += int64(n)
 			s.sendProgress.Add(1)
-			s.updateProgress(begin.ID, "send", sent, "transferring")
 		}
 		if readErr == io.EOF {
 			break
@@ -248,7 +245,6 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	if sent != begin.Size {
 		return errors.New("傳輸期間檔案大小已變更")
 	}
-	s.updateProgress(begin.ID, "send", sent, "confirming")
 	if err = s.sendPacket(ctx, packet{Type: "end", ID: begin.ID, Digest: hex.EncodeToString(checksum.Sum(nil))}); err != nil {
 		return err
 	}
@@ -284,30 +280,23 @@ func waitClipboardAck(ctx context.Context, ack <-chan error, kind string) error 
 }
 
 type incoming struct {
-	archive     *os.File
-	progressEnd func(bool)
-	meta        packet
-	hash        hash.Hash
-	received    int64
-	memory      bytes.Buffer
-	dir         string
-	files       []*os.File
-	index       int
-	fileBytes   int64
-	revision    int64
-	activity    time.Time
+	archive   *os.File
+	meta      packet
+	hash      hash.Hash
+	received  int64
+	memory    bytes.Buffer
+	dir       string
+	files     []*os.File
+	index     int
+	fileBytes int64
+	revision  int64
+	activity  time.Time
 }
 
 func (in *incoming) close(remove bool) {
 	if in.archive != nil {
-		name := in.archive.Name()
-		_ = in.archive.Close()
-		_ = os.Remove(name)
+		closeTemporary(in.archive)
 		in.archive = nil
-	}
-	if in.progressEnd != nil {
-		in.progressEnd(!remove)
-		in.progressEnd = nil
 	}
 	for _, f := range in.files {
 		_ = f.Close()
@@ -378,7 +367,7 @@ func (s *Sync) startIncoming(meta packet) (*incoming, error) {
 			return nil, err
 		}
 		if meta.Kind == "tree" {
-			in.archive, err = os.CreateTemp(root, ".archive-")
+			in.archive, err = openTemporary(root, ".archive-*")
 			if err != nil {
 				in.close(true)
 				return nil, err
@@ -542,8 +531,6 @@ func (s *Sync) receive(ctx context.Context) {
 					respond(current.meta.ID, err)
 					current.close(true)
 					current = nil
-				} else {
-					s.updateProgress(current.meta.ID, "receive", current.received, "transferring")
 				}
 				continue
 			}
@@ -589,11 +576,6 @@ func (s *Sync) receive(ctx context.Context) {
 				}
 				var err error
 				current, err = s.startIncoming(message)
-				if err == nil {
-					s.startProgress(message, "receive")
-					id := message.ID
-					current.progressEnd = func(ok bool) { s.finishProgress(id, "receive", ok) }
-				}
 				if err != nil {
 					respond(message.ID, err)
 				}
@@ -606,7 +588,6 @@ func (s *Sync) receive(ctx context.Context) {
 				if current == nil || current.meta.ID != message.ID {
 					continue
 				}
-				s.updateProgress(current.meta.ID, "receive", current.received, "verifying")
 				err := s.finishIncoming(current, message.Digest)
 				respond(message.ID, err)
 				current.close(err != nil)

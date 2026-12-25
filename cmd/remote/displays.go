@@ -27,6 +27,19 @@ func (g *game) receiveDisplays(c p2p.Control) {
 	g.displayKnown, g.display, g.displayCount = true, selected, c.DisplayCount
 }
 
+// skipDisplayFrame 判斷影格是否不屬於目前螢幕，呼叫端須持有 g.mu。新螢幕的完整影格
+// 若早於切換通知抵達就會被略過；之後只收到相依影格時 missed 為真，須主動要求補送。
+func (g *game) skipDisplayFrame(f p2p.Frame) (skip, missed bool) {
+	if !g.displayKnown {
+		return false, false
+	}
+	if f.Display != g.display {
+		return true, false
+	}
+	missed = g.displayPending && !f.Keyframe
+	return missed, missed
+}
+
 func (g *game) nextDisplay()            { g.changeDisplay(-1) }
 func (g *game) selectDisplay(index int) { g.changeDisplay(index) }
 

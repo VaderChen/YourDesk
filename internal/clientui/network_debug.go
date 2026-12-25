@@ -73,6 +73,7 @@ func (s *server) packetTest(w http.ResponseWriter, r *http.Request) {
 		p = s.children[key]
 		p.room = selected.Room
 		p.mcpVisible = false
+		s.trayChange()
 		if err := sendProcessSecret(p, secret); err != nil {
 			_ = p.cmd.Process.Kill()
 			s.mu.Unlock()

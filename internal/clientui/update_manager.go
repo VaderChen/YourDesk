@@ -20,7 +20,6 @@ import (
 
 const updateInterval = 12 * time.Hour
 const maxUpdateSize int64 = 2 << 30
-const installerMarker = "YourDesk.installed"
 
 type releaseAsset struct {
 	Name   string `json:"name"`
@@ -257,8 +256,6 @@ type githubRelease struct {
 	Assets      []releaseAsset `json:"assets"`
 }
 
-func fetchRelease(ctx context.Context) (updateStatus, error) { return fetchReleaseChannel(ctx, false) }
-
 func fetchReleaseChannel(ctx context.Context, prerelease bool) (updateStatus, error) {
 	var result updateStatus
 	result.Prerelease = prerelease
@@ -413,14 +410,6 @@ func fetchReleaseNotes(ctx context.Context, assets []releaseAsset) map[string][]
 	return notes
 }
 
-func runningFromInstaller() bool {
-	executable, err := os.Executable()
-	if err != nil {
-		return false
-	}
-	info, err := os.Stat(filepath.Join(filepath.Dir(executable), installerMarker))
-	return err == nil && info.Mode().IsRegular()
-}
 func validReleaseAsset(asset releaseAsset) bool {
 	parsed, err := url.Parse(asset.URL)
 	return err == nil && parsed.Scheme == "https" && parsed.Host == "github.com" && parsed.User == nil && strings.HasPrefix(parsed.Path, "/VaderChen/YourDesk/releases/download/") && asset.Name != "" && filepath.Base(asset.Name) == asset.Name && !strings.ContainsAny(asset.Name, "/\\:") && asset.Size > 0 && asset.Size <= maxUpdateSize

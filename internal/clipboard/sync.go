@@ -30,9 +30,6 @@ type Sync struct {
 	sendProgress      atomic.Uint64
 	remoteDirectories atomic.Bool
 	mu                sync.Mutex
-	progressMu        sync.Mutex
-	progressHandler   func([]Progress)
-	progress          map[string]*transferProgress
 	nativeMu          sync.Mutex
 	transferGate      chan struct{}
 	peer              *p2p.Peer
@@ -57,7 +54,7 @@ type Sync struct {
 }
 
 func New() *Sync {
-	return &Sync{pull: newPullState(), packets: make(chan []byte, 256), observed: nativeRevision(), progress: make(map[string]*transferProgress), transferGate: make(chan struct{}, 1), keys: newInputQueue(), acks: make(map[string]chan error), held: make(map[string]p2p.Control)}
+	return &Sync{pull: newPullState(), packets: make(chan []byte, 256), observed: nativeRevision(), transferGate: make(chan struct{}, 1), keys: newInputQueue(), acks: make(map[string]chan error), held: make(map[string]p2p.Control)}
 }
 
 func newInputQueue() *eventqueue.Queue[keyJob] {
@@ -68,6 +65,7 @@ func newInputQueue() *eventqueue.Queue[keyJob] {
 
 // Run 僅在工作階段驗證完成後啟動；剪貼簿通道失敗不關閉操作通道。
 func (s *Sync) Run(ctx context.Context, peer *p2p.Peer) {
+	removeLeftovers()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	clipCtx, cancelClip := context.WithCancel(ctx)
@@ -88,7 +86,7 @@ func (s *Sync) Run(ctx context.Context, peer *p2p.Peer) {
 		wg.Add(1)
 		go func(worker func(context.Context)) { defer wg.Done(); worker(clipCtx) }(worker)
 	}
-	for _, worker := range []func(context.Context){s.watch, s.reportProgress, s.keyboard} {
+	for _, worker := range []func(context.Context){s.watch, s.keyboard} {
 		wg.Add(1)
 		go func(worker func(context.Context)) { defer wg.Done(); worker(ctx) }(worker)
 	}

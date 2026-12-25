@@ -27,7 +27,6 @@ import (
 	"time"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/childprocess"
-	"yourdesk/internal/clipboard"
 	"yourdesk/internal/remoteaudio"
 
 	"yourdesk/internal/agentremote"
@@ -81,7 +80,6 @@ type process struct {
 	terminalConnection           bool
 	fileConnection               bool
 	fileOwner                    *process
-	transfers                    []clipboard.Progress
 	credentialKey, pendingSecret string
 	remember                     bool
 	stdin                        io.WriteCloser
@@ -128,6 +126,22 @@ type Preferences struct {
 	Theme                   string   `json:"theme"`
 }
 
+// 主視窗、檔案與命令列視窗共用的本機伺服器設定；整合測試也使用同一份，才能驗到正式的安全標頭與逾時。
+func newUIServer(host string, mux http.Handler) *http.Server {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != host {
+			http.Error(w, "無效的主機", 403)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		mux.ServeHTTP(w, r)
+	})
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+}
+
 type server struct {
 	automationShow  chan string
 	incomingActive  bool
@@ -136,8 +150,8 @@ type server struct {
 
 	mcpStop                               func()
 	updater                               *updateManager
-	transferNotice                        chan struct{}
 	connected                             chan struct{}
+	trayChanged                           chan struct{}
 	closeApplication                      context.CancelFunc
 	viewerClosed                          chan struct{}
 	preferences                           Preferences
@@ -153,7 +167,6 @@ type server struct {
 }
 
 func Run(ctx context.Context, options Options) error {
-	superres.StartProbe()
 	if err := windowAvailable(); err != nil {
 		return err
 	}
@@ -181,7 +194,7 @@ func Run(ctx context.Context, options Options) error {
 		hardwareprobe.WaitForShutdown()
 	}()
 	hardwareprobe.Start(probeCtx)
-	s := &server{transferNotice: make(chan struct{}, 1), options: options, executable: executable, configPath: filepath.Join(configDir, "sites.json"),
+	s := &server{options: options, executable: executable, configPath: filepath.Join(configDir, "sites.json"),
 		viewerClosed: make(chan struct{}, 1), children: make(map[string]*process), library: Library{Groups: []Group{}, Sites: []Site{}}}
 	if data, err := os.ReadFile(s.configPath); err == nil {
 		if err = json.Unmarshal(data, &s.library); err != nil {
@@ -259,18 +272,7 @@ func Run(ctx context.Context, options Options) error {
 	defer stopAutomation()
 	web, _ := fs.Sub(assets, "web")
 	mux.Handle("/", http.FileServer(http.FS(web)))
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != listener.Addr().String() {
-			http.Error(w, "無效的主機", 403)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-		mux.ServeHTTP(w, r)
-	})
-	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	httpServer := newUIServer(listener.Addr().String(), mux)
 	windowContext, closeWindow := context.WithCancel(ctx)
 	defer closeWindow()
 	s.closeApplication = closeWindow
@@ -284,6 +286,7 @@ func Run(ctx context.Context, options Options) error {
 	fmt.Println("站台設定：", s.configPath)
 	fmt.Println("關閉視窗只隱藏介面；使用 Tray 的「關閉程式」或 Ctrl-C 結束 Client 與 遠端顯示。")
 	s.connected = make(chan struct{}, 8)
+	s.trayChanged = make(chan struct{}, 1)
 	hostSupervisorDone := make(chan struct{})
 	go func() {
 		defer close(hostSupervisorDone)
@@ -311,7 +314,7 @@ func Run(ctx context.Context, options Options) error {
 			s.mcpStop = nil
 		}
 	}()
-	err = runWindow(windowContext, s.origin+"/#"+s.token, s.connected, s.updater.notify, s.transferNotice, s.viewerClosed, s)
+	err = runWindow(windowContext, s.origin+"/#"+s.token, s.connected, s.updater.notify, s.viewerClosed, s)
 	closeWindow()
 	<-hostSupervisorDone
 	<-updaterDone
@@ -471,8 +474,6 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, hardwareprobe.DeepSnapshot())
 	case r.URL.Path == "/api/diagnostics" && (r.Method == "GET" || r.Method == "POST" || r.Method == "DELETE"):
 		s.connectionDiagnostics(w, r)
-	case r.URL.Path == "/api/transfers" && r.Method == "GET":
-		respond(w, 200, s.transferSnapshot())
 	case r.URL.Path == "/api/state" && r.Method == "GET":
 		running := make(map[string]string)
 		sessions := make(map[string]map[string]string)
@@ -903,6 +904,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 		p.stdin = newProcessInput(p.stdin)
 	}
 	s.children[key] = p
+	s.trayChange()
 	if kind == "viewer" || kind == "quick" {
 		go s.sendViewerOptimization(key, p)
 	}
@@ -919,6 +921,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 						s.mu.Lock()
 						if response.Error == "" && response.Visible != nil && p.mcpOwned {
 							p.mcpVisible = *response.Visible
+							s.trayChange()
 						}
 						if ch := p.agentPending[response.ID]; ch != nil {
 							select {
@@ -932,13 +935,12 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 				}
 				if payload, ok := strings.CutPrefix(line, "YOURDESK_UI_EVENT "); ok {
 					var event struct {
-						Session   uint64               `json:"session"`
-						Local     bool                 `json:"local"`
-						Sample    *diagnostics.Sample  `json:"sample"`
-						Proof     string               `json:"proof"`
-						Event     string               `json:"event"`
-						Message   string               `json:"message"`
-						Transfers []clipboard.Progress `json:"transfers"`
+						Session uint64              `json:"session"`
+						Local   bool                `json:"local"`
+						Sample  *diagnostics.Sample `json:"sample"`
+						Proof   string              `json:"proof"`
+						Event   string              `json:"event"`
+						Message string              `json:"message"`
 					}
 					if json.Unmarshal([]byte(payload), &event) == nil {
 						s.mu.Lock()
@@ -955,10 +957,12 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 							if p.kind == "host" && event.Session >= p.incomingGeneration {
 								p.incomingGeneration = event.Session
 								p.incomingConnected = true
+								s.trayChange()
 							}
 						case "host-disconnected":
 							if p.kind == "host" && event.Session == p.incomingGeneration {
 								p.incomingConnected = false
+								s.trayChange()
 							}
 						case "host-ready":
 							if p.kind == "host" {
@@ -980,8 +984,6 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 							if (p.kind == "viewer" || p.kind == "quick") && s.closeApplication != nil {
 								s.closeApplication()
 							}
-						case "clipboard-progress":
-							// 傳輸進度由各自的 遠端顯示 顯示，不喚起管理主畫面。
 						case "remote-audio-toggle":
 							if s.children[key] == p && (p.kind == "viewer" || p.kind == "quick") && !p.fileConnection && !p.terminalConnection && !p.diagnosticConnection {
 								if err := s.toggleRemoteAudio(); err != nil {
@@ -1047,6 +1049,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 		defer s.mu.Unlock()
 		if s.children[key] == p {
 			delete(s.children, key)
+			s.trayChange()
 		}
 		close(p.done)
 		if p.kind == "files-window" && p.fileOwner != nil {
@@ -1085,26 +1088,19 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 
 // 每個 Viewer 僅傳送一次本機策略；不等待偵測才啟動或傳送連線密碼。
 func (s *server) sendViewerOptimization(key string, p *process) {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		status := hardwareprobe.Snapshot().Status
-		if status == "failed" || status == "cancelled" {
-			return
-		}
-		if policy := hardwareprobe.Policy(); policy != nil {
-			s.mu.Lock()
-			if s.children[key] == p && p.stdin != nil && !p.terminalConnection && !p.fileConnection {
-				_ = json.NewEncoder(p.stdin).Encode(map[string]any{"optimization": policy})
-			}
-			s.mu.Unlock()
-			return
-		}
-		select {
-		case <-p.done:
-			return
-		case <-ticker.C:
-		}
+	select {
+	case <-p.done:
+		return
+	case <-hardwareprobe.Finished():
+	}
+	policy := hardwareprobe.Policy()
+	if policy == nil {
+		return // 偵測失敗或已取消。
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.children[key] == p && p.stdin != nil && !p.terminalConnection && !p.fileConnection {
+		_ = json.NewEncoder(p.stdin).Encode(map[string]any{"optimization": policy})
 	}
 }
 
@@ -1203,8 +1199,9 @@ func (s *server) keepHostRunning(ctx context.Context) {
 		}
 		s.mu.Unlock()
 		if child != nil {
-			ticker := time.NewTicker(time.Second)
-			policySent := false
+			// APP 內的服務變更會先停止這個 Host；這裡只需發現由其他程式安裝的服務。
+			ticker := time.NewTicker(serviceCheckInterval)
+			probed := hardwareprobe.Finished()
 			waiting := true
 			for waiting {
 				select {
@@ -1213,17 +1210,15 @@ func (s *server) keepHostRunning(ctx context.Context) {
 					return
 				case <-child.done:
 					waiting = false
-				case <-ticker.C:
+				case <-probed:
+					probed = nil
 					// Host 已可正常接受連線；偵測完成後再透過私有管道送策略。
-					if !policySent {
-						if policy := hardwareprobe.Policy(); policy != nil {
-							s.mu.Lock()
-							if child.stdin != nil {
-								policySent = json.NewEncoder(child.stdin).Encode(map[string]any{"optimization": policy}) == nil
-							}
-							s.mu.Unlock()
-						}
+					if policy := hardwareprobe.Policy(); policy != nil {
+						s.mu.Lock()
+						_ = json.NewEncoder(child.stdin).Encode(map[string]any{"optimization": policy})
+						s.mu.Unlock()
 					}
+				case <-ticker.C:
 					if prelogin.Status().Managed() {
 						child.stdin.Close()
 					}

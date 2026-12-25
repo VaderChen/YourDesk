@@ -29,9 +29,14 @@ func (g *game) publishEnhancementStatus(applied bool, width, height int) {
 	status.Interpolation = g.interpolation.status
 	status.Algorithm = "FSR 1 · EASU + RCAS"
 	if g.superResolution > 0 {
+		model := "Core ML · " + superres.ModelName(int(g.superResolution)-1)
 		if g.mlApplied {
-			status.Algorithm = "Core ML · " + superres.ModelName(int(g.superResolution)-1)
+			status.Algorithm = model
 			status.Detail = "Core ML 自動分配運算裝置"
+		} else if !g.mlNeeded {
+			if !applied {
+				status.Algorithm = model // 目前不需放大，沒有執行任何演算法。
+			}
 		} else {
 			status.Detail = "Core ML 未就緒，暫用 FSR 1"
 			if g.ml.reason != "" {

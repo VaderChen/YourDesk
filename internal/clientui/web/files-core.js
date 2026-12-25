@@ -1,7 +1,9 @@
 'use strict';
 // Bounded browser-side metadata and 4 KiB reads; 本機下載由使用者選擇目的目錄。
 const YourDeskFiles = (() => {
-  const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096, WINDOW = 5;
+  const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096;
+  // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢；每次要求最多合併 4 塊，才能用滿被控端的 16 塊。
+  const WINDOW = 16, REQUESTS = 5, BATCH = 4;
   class FileError extends Error { constructor(code) { super(code); this.code = code; } }
   const utf8 = new TextEncoder();
   function component(name) {
@@ -82,50 +84,66 @@ const YourDeskFiles = (() => {
     const bytes = new Uint8Array(32); crypto.getRandomValues(bytes);
     return Array.from(bytes,value => value.toString(16).padStart(2,'0')).join('');
   }
-  // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢。舊版被控端沒有回覆 window，維持逐塊送出。
+  // 舊版被控端沒有回覆 window，維持逐塊送出。
   function writeWindow(out) {
     return Number.isSafeInteger(out.window) && out.window > 1 ? Math.min(WINDOW,out.window) : 1;
+  }
+  // 依回覆時間調整在途區塊數，規則與下載的 blockWindow 相同。回覆時間明顯高於最低值代表資料已在途中排隊，
+  // 再增加只會拖慢同一條網路上的影像。首次排隊前每次確認加一，之後每輪加一；每輪最多縮小一次。
+  function blockWindow(limit) {
+    let size = Math.min(limit,2), fastest = Infinity, queued = false, hold = 0, confirmed = 0;
+    return {
+      size:() => size,
+      observe(elapsed, blocks) {
+        hold = Math.max(0,hold - blocks);
+        // 單獨送出的區塊沒有自己造成的排隊；仍然偏慢表示路徑已改變，須逐步上調基準，否則會一直停在一塊。
+        fastest = Math.min(elapsed,size === 1 && !hold ? fastest * 1.25 + 1 : fastest);
+        if (elapsed > 1.5 * fastest + 60) {
+          if (!hold) {hold = size; size = Math.max(1,size >> 1); queued = true; confirmed = 0;}
+          return;
+        }
+        confirmed += blocks;
+        if (!queued || confirmed >= size) {size = Math.min(limit,size + 1); confirmed = 0;}
+      },
+    };
   }
   // 多塊同時送出，但只依檔案順序確認；record.offset 永遠是連續且已確認的位置。
   // 任何情況都等在途區塊有結果才返回，呼叫端接著取消或續傳時不會與舊寫入交錯。
   async function writeBlocks(item, record, call, progress, check) {
-    const limit = record.window, pending = [];
-    let next = record.offset, width = Math.min(limit,2), fastest = Infinity;
+    const window = blockWindow(record.window), pending = [];
+    let next = record.offset, flying = 0;
     // 依序讀檔並在送出前確認狀態；暫停後不會留下缺少前一塊的寫入，讓被控端空等。
-    const read = async offset => {
-      const bytes = new Uint8Array(await item.file.slice(offset,Math.min(offset + CHUNK,item.size)).arrayBuffer());
+    const read = async (offset, size) => {
+      const bytes = new Uint8Array(await item.file.slice(offset,Math.min(offset + size,item.size)).arrayBuffer());
       check();
-      if (!bytes.length || bytes.length > CHUNK || offset + bytes.length > item.size) throw new FileError('readFailed');
+      if (!bytes.length || bytes.length > size || offset + bytes.length > item.size) throw new FileError('readFailed');
       return bytes;
     };
-    const send = async (offset,bytes) => {
-      const params = {id:record.id,offset,data:btoa(String.fromCharCode(...bytes))};
-      if (limit > 1) params.wait = true;
-      const alone = width === 1 && !pending.length, started = Date.now(), out = await call('write',params);
+    // 新版被控端接受提前抵達的區塊，由本機伺服器把一次要求拆成多塊同時送出。
+    const send = async (offset, bytes) => {
+      const started = Date.now(), out = await call(record.window > 1 ? 'writes' : 'write',{id:record.id,offset,data:btoa(String.fromCharCode(...bytes))});
       if (out.nextOffset !== offset + bytes.length) throw new FileError('invalidReply');
-      return {end:out.nextOffset,elapsed:Date.now() - started,alone};
+      return {end:out.nextOffset,elapsed:Date.now() - started};
     };
     const confirm = async () => {
-      const {end,...timing} = await pending.shift();
-      record.offset = end; progress(end,item.size); return timing;
+      const {blocks,reply} = pending.shift(), {end,elapsed} = await reply;
+      flying -= blocks; record.offset = end; progress(end,item.size); window.observe(elapsed,blocks);
     };
     try {
       while (record.offset < item.size) {
         check();
-        while (pending.length < width && next < item.size) {
-          const bytes = await read(next), block = send(next,bytes); block.catch(()=>{});
-          pending.push(block); next += bytes.length;
+        while (flying < window.size() && pending.length < REQUESTS && next < item.size) {
+          // 在途數量少時一次只送一塊，慢速網路仍可逐塊調整。
+          const blocks = Math.min(BATCH,Math.ceil(window.size() / (REQUESTS - 1)),window.size() - flying);
+          const bytes = await read(next,blocks * CHUNK), reply = send(next,bytes); reply.catch(()=>{});
+          pending.push({blocks,reply}); flying += blocks; next += bytes.length;
         }
-        // 回覆時間明顯變長代表資料已在途中排隊，縮小額度以免拖慢同一條網路上的影像。
-        const {elapsed,alone} = await confirm();
-        // 單獨送出的區塊沒有自己造成的排隊；仍然偏慢表示路徑已改變，須逐步上調基準，否則會一直停在一塊。
-        fastest = Math.min(elapsed,alone ? fastest * 1.25 + 1 : fastest);
-        width = elapsed > 1.5 * fastest + 60 ? Math.max(1,width >> 1) : Math.min(limit,width + 1);
+        await confirm();
       }
     } catch (error) {
       // 被控端只依順序寫入；後面的區塊若仍獲確認，代表更早的內容也已寫入。
       try { while (pending.length) await confirm(); } catch { /* 續傳時以被控端回覆的位置為準。 */ }
-      await Promise.allSettled(pending);
+      await Promise.allSettled(pending.map(({reply}) => reply));
       throw error;
     }
   }

@@ -16,7 +16,25 @@ import (
 
 // 操作僅在遠端顯示主迴圈執行，避免與滑鼠、螢幕切換狀態競爭。
 func (g *game) updateAgent() {
-	g.applyAgentVideo()
+	g.applyPendingVideo()
+	g.releaseExpiredAgent()
+	select {
+	case req := <-g.agentRequests:
+		g.handleAgent(req)
+	default:
+	}
+}
+
+func (g *game) applyPendingVideo() {
+	select {
+	case result := <-g.agentVideoResults:
+		g.applyAgentVideo(result)
+	default:
+	}
+}
+
+// 逾時未放開的按鍵與按鈕視為操作中斷。
+func (g *game) releaseExpiredAgent() {
 	if !g.agentDeadline.IsZero() && (!g.controlEnabled || time.Now().After(g.agentDeadline)) {
 		g.clipboard.CancelKeys("Agent 操作逾時或停用")
 		for _, c := range g.agentButtons {
@@ -26,23 +44,19 @@ func (g *game) updateAgent() {
 		clear(g.agentButtons)
 		g.agentDeadline = time.Time{}
 	}
-	if g.agentRequests == nil {
+}
+
+func (g *game) handleAgent(req agentremote.Request) {
+	if req.Action == "screenshot" && g.peer != nil && g.peer.SupportsCommand("video.snapshot") {
+		req.Action = "video.snapshot"
+		req.Params = json.RawMessage(`{}`)
+	}
+	if g.dispatchAgentVideo(req) || g.dispatchAgentCommand(req) {
 		return
 	}
-	select {
-	case req := <-g.agentRequests:
-		if req.Action == "screenshot" && g.peer != nil && g.peer.SupportsCommand("video.snapshot") {
-			req.Action = "video.snapshot"
-			req.Params = json.RawMessage(`{}`)
-		}
-		if g.dispatchAgentVideo(req) || g.dispatchAgentCommand(req) {
-			return
-		}
-		res := g.agentAction(req)
-		data, _ := json.Marshal(res)
-		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
-	default:
-	}
+	res := g.agentAction(req)
+	data, _ := json.Marshal(res)
+	fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
 }
 func (g *game) agentAction(r agentremote.Request) (out agentremote.Response) {
 	out.ID = r.ID
@@ -170,24 +184,16 @@ func (g *game) agentAction(r agentremote.Request) (out agentremote.Response) {
 	return
 }
 
+// 連續操作的最短間隔；按下與放開相隔太短時，部分程式會漏掉點擊。
+const agentActionGap = 20 * time.Millisecond
+
 // 背景模式沿用相同連線與解碼器；使用者開啟前不建立顯示視窗。
+// 操作與結果抵達時立即處理；定時檢查只負責畫面狀態與逾時，收到首張影格後放慢。
 func (g *game) runAgentHidden(ctx context.Context) bool {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-g.peer.Done():
-			return false
-		case <-ticker.C:
-		}
-		// 先處理顯示要求；尚無首張影格也直接建立 Viewer。
-		g.updateAgent()
-		if g.agentShow {
-			g.agentHeadless = false
-			return true
-		}
+	var handled time.Time
+	refresh := func() {
 		g.mu.Lock()
 		ready := g.frame != nil && !g.displayPending
 		if ready {
@@ -200,10 +206,36 @@ func (g *game) runAgentHidden(ctx context.Context) bool {
 		if ready && !g.firstPresented {
 			g.firstPresented = true
 			emitUIEvent("frame", "")
+			ticker.Reset(100 * time.Millisecond)
 		}
 		if ready {
 			g.updateQuality()
 		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-g.peer.Done():
+			return false
+		case result := <-g.agentVideoResults:
+			g.applyAgentVideo(result)
+		case req := <-g.agentRequests:
+			time.Sleep(time.Until(handled.Add(agentActionGap)))
+			// 先採用已收到的結果與畫面，否則剛切換視野後的操作會被當成尚未就緒。
+			g.applyPendingVideo()
+			refresh()
+			g.handleAgent(req)
+			handled = time.Now()
+		case <-ticker.C:
+			g.releaseExpiredAgent()
+		}
+		// 尚無首張影格也可直接建立 Viewer。
+		if g.agentShow {
+			g.agentHeadless = false
+			return true
+		}
+		refresh()
 	}
 }
 

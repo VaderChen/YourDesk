@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,7 +22,7 @@ func TestAndroidInputRemainsResponsiveDuringBlockedSend(t *testing.T) {
 			}
 			sent = append(sent, c)
 			return nil
-		})
+		}, func() bool { return false })
 		if err := s.enqueue(p2p.Control{Type: "button", Button: 1, Down: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -52,6 +53,58 @@ func TestAndroidInputRemainsResponsiveDuringBlockedSend(t *testing.T) {
 		synctest.Wait()
 		if err := s.enqueue(p2p.Control{Type: "move"}); err == nil {
 			t.Fatal("斷線後仍接受輸入")
+		}
+	})
+}
+
+// 壅塞時只保留最新位置；點擊立即依序送出，持續移動仍定期更新，最後位置不遺失。
+func TestAndroidMovesWaitForCongestedChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		type record struct {
+			c  p2p.Control
+			at time.Duration
+		}
+		var congested atomic.Bool
+		var sent []record
+		start := time.Now()
+		s := newInputSender(ctx, func(c p2p.Control) error { sent = append(sent, record{c, time.Since(start)}); return nil }, congested.Load)
+		congested.Store(true)
+		for i := range 50 { // 連續移動 500 毫秒。
+			if err := s.enqueue(p2p.Control{Type: "move", X: float64(i)}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		synctest.Wait()
+		if len(sent) < 4 || len(sent) > 6 {
+			t.Fatalf("壅塞時應約每 100 毫秒更新一次位置，實際 %d 次", len(sent))
+		}
+		count, clicked := len(sent), time.Since(start)
+		if err := s.enqueue(p2p.Control{Type: "move", X: 100}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.enqueue(p2p.Control{Type: "button", Button: 1, Down: true, X: 100}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := sent[count:]; len(got) < 2 || got[len(got)-2].c.X != 100 || got[len(got)-1].c.Type != "button" || got[len(got)-1].at != clicked {
+			t.Fatalf("點擊未立即依序送出：%v", got)
+		}
+		count = len(sent)
+		if err := s.enqueue(p2p.Control{Type: "move", X: 200}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(sent) != count {
+			t.Fatal("壅塞時移動未暫緩")
+		}
+		congested.Store(false)
+		time.Sleep(moveHoldCheck)
+		synctest.Wait()
+		if len(sent) != count+1 || sent[count].c.X != 200 {
+			t.Fatal("恢復後未送出最後位置")
 		}
 	})
 }

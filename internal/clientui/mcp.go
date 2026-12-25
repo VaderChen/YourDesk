@@ -221,6 +221,7 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 		p.mcpOwned = true
 		// 接管使用者已開啟的視窗，不因背景 MCP 偏好而自動隱藏。
 		p.mcpVisible = true
+		s.trayChange()
 	}
 	p.agentPending[id] = ch
 	input, ok := p.stdin.(*processInput)

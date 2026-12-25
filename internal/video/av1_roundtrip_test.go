@@ -51,6 +51,49 @@ func TestAV1SoftwareRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// 碼率是上限而非目標：靜止畫面不可佔用額度，低碼率下文字也須保持清楚。
+func TestAV1RateIsCeiling(t *testing.T) {
+	e, err := NewIntraEncoder(CodecSoftwareAV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.(GOPEncoder).SetKeyframeInterval(300)
+	e.(RateEncoder).SetRate(2_000_000, 20)
+	d, err := softwarevideo.New(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	src := detailedTestImage()
+	size, frames := 0, 0
+	var decoded *image.RGBA
+	for n := range 40 {
+		data, err := e.Encode(src, 80)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded, err = d.Decode(data); err != nil {
+			t.Fatal(err)
+		}
+		if n >= 20 {
+			size += len(data)
+			frames++
+		}
+	}
+	if average := size / frames; average > 4096 {
+		t.Errorf("靜止畫面平均每張 %d 位元組", average)
+	}
+	total := 0
+	for i, v := range src.Pix {
+		total += max(int(v), int(decoded.Pix[i])) - min(int(v), int(decoded.Pix[i]))
+	}
+	if mean := float64(total) / float64(len(src.Pix)); mean > 6 {
+		t.Errorf("平均像素誤差 %.1f", mean)
+	}
+}
+
 func TestAV1ReceiverRoundTrip(t *testing.T) {
 	e, err := NewIntraEncoder(CodecSoftwareAV1)
 	if err != nil {

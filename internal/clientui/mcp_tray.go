@@ -18,19 +18,6 @@ func contextMCP(args []string) (string, bool) {
 	}
 	return "", false
 }
-func (s *server) mcpSessionCount() (int, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	visible := false
-	for _, p := range s.children {
-		if p.mcpOwned {
-			n++
-			visible = visible || p.mcpVisible
-		}
-	}
-	return n, visible
-}
 func (s *server) showMCPWindows() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,17 +49,18 @@ func setMCPVisibility(p *process, visible bool) {
 	_ = json.NewEncoder(p.stdin).Encode(map[string]any{"agent": agentremote.Request{ID: "tray-visibility", Action: action, Expires: time.Now().Add(10 * time.Second).UnixMilli()}})
 }
 
-func (s *server) incomingConnected() bool {
+// incomingConnected 另回傳連線是否由系統服務管理。
+func (s *server) incomingConnected() (connected, managed bool) {
 	if prelogin.Status().Managed() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		connected, _ := prelogin.Incoming(ctx, false)
-		return connected
+		return connected, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.children["host"]
-	return p != nil && p.incomingConnected
+	return p != nil && p.incomingConnected, false
 }
 func (s *server) disconnectIncoming() error {
 	if prelogin.Status().Managed() {

@@ -1,6 +1,6 @@
 # QuickSRNet Small 部署
 
-畫面增強的 Core ML 後端同時嵌入 Qualcomm QuickSRNet Small 2× 與 SESR M5 2×，取代 PiperSR。選擇 Core ML 後顯示模型下拉選單，預設 QuickSRNet Small。設定仍使用 `coreml`，既有偏好設定相容；FSR 1 選項及三種增強策略維持不變。啟動時偵測 Apple Silicon／macOS 12 以上並載入模型；不可用或推論失敗時回退 FSR 1，遠端顯示 提示顯示實際後端。
+畫面增強的 Core ML 後端同時嵌入 Qualcomm QuickSRNet Small 2× 與 SESR M5 2×，取代 PiperSR。選擇 Core ML 後顯示模型下拉選單，預設 QuickSRNet Small。設定仍使用 `coreml`，既有偏好設定相容；FSR 1 選項及三種增強策略維持不變。設定頁只依平台判斷能否使用（Apple Silicon；產品最低版本 macOS 13 已符合需求），遠端顯示在選用 Core ML 並啟用畫面增強後才於背景載入所選的模型；影像不需放大時不執行，直接縮小顯示；不可用或推論失敗時回退 FSR 1，遠端顯示 提示顯示實際後端。
 
 ## 模型與大小
 
@@ -10,7 +10,7 @@
 - SESR M5 Core ML FP16 套件：51,783 bytes（約 50.6 KiB）。
 - 原始 checkpoint 含訓練狀態；不能直接拿它的大小當作部署權重大小。
 
-SESR M5 同樣轉為 Core ML FP16；兩者各自於啟動時探測可用性。模型偏好 `coreMLModel` 使用 `quicksrnet-small` 或 `sesr-m5`，空值相容舊設定並採用 QuickSRNet Small。選擇其他超解析度時隱藏模型選單但保留偏好；模型切換會清除舊影格結果。
+SESR M5 同樣轉為 Core ML FP16；兩者只在選用時各自載入，編譯結果保存於使用者快取的 `YourDesk/Models`，見[整體結構檢視](STRUCTURE-REVIEW-2026-12-25.md)。模型偏好 `coreMLModel` 使用 `quicksrnet-small` 或 `sesr-m5`，空值相容舊設定並採用 QuickSRNet Small。選擇其他超解析度時隱藏模型選單但保留偏好；模型切換會清除舊影格結果。
 
 ## 輸入與執行
 

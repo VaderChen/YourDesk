@@ -1,6 +1,7 @@
 """Filesystem metadata filters; no real build, signing or release packaging."""
 from contextlib import ExitStack
 import json
+import plistlib
 from pathlib import Path
 import shlex
 import shutil
@@ -220,6 +221,17 @@ class ReleasePathTests(unittest.TestCase):
             resources = folder / 'YourDesk.app/Contents/Resources/ThirdPartyLicenses'
             names = {str(path.relative_to(resources)) for path in resources.rglob('*') if path.is_file()}
             self.assertEqual(names, {'libjpeg-turbo/nested/LICENSE', 'FFmpeg/nested/LICENSE', 'Opus/nested/LICENSE'})
+            info = plistlib.loads((folder / 'YourDesk.app/Contents/Info.plist').read_bytes())
+            # 必須直接啟動 Client，否則選單列圖示不會出現；標記名稱須與 Go 端一致。
+            self.assertEqual(info['CFBundleExecutable'], 'yourdesk-client')
+            source = (release.ROOT / 'internal/applaunch/applaunch.go').read_text()
+            for name, value in info['LSEnvironment'].items():
+                self.assertIn(f'const Variable = "{name}"', source)
+                self.assertTrue(value)
+            self.assertEqual(len(info['LSEnvironment']), 1)
+            # 已安裝的舊版更新程式仍會檢查這三個檔案。
+            self.assertEqual({path.name for path in (folder / 'YourDesk.app/Contents/MacOS').iterdir()},
+                             {'YourDesk', 'yourdesk-client', 'yourdesk-remote'})
 
     def test_mac_dmg_staging_copy_omits_metadata_before_signing(self):
         with tempfile.TemporaryDirectory() as temporary:

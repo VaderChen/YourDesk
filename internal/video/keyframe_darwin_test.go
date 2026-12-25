@@ -6,6 +6,8 @@ import (
 	"errors"
 	"image"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func keyframeTestImage(n int) *image.RGBA {
@@ -18,7 +20,7 @@ func keyframeTestImage(n int) *image.RGBA {
 }
 
 func TestRequestKeyframeRestoresStreamWithoutRebuild(t *testing.T) {
-	for _, codec := range []Codec{CodecHardwareH264, CodecHardwareHEVC} {
+	for _, codec := range []Codec{CodecHardwareH264, CodecHardwareHEVC, CodecSoftwareAV1} {
 		t.Run(string(codec), func(t *testing.T) {
 			encoder, err := NewIntraEncoder(codec)
 			if err != nil {
@@ -78,6 +80,59 @@ func TestRequestKeyframeRestoresStreamWithoutRebuild(t *testing.T) {
 			if _, err := decoder.Decode(wire, data); err != nil {
 				t.Fatal(err)
 			}
+		})
+	}
+}
+
+// 靜止畫面穩定後不再依間隔重送完整影格，系統編碼器也不可自行插入；
+// 遺失影格時仍可要求補送。
+func TestStillPictureDefersKeyframes(t *testing.T) {
+	for _, codec := range []Codec{CodecHardwareH264, CodecHardwareHEVC, CodecSoftwareAV1} {
+		t.Run(string(codec), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				encoder, err := NewIntraEncoder(codec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer encoder.Close()
+				source := detailedTestImage()
+				encoder.(GOPEncoder).SetKeyframeInterval(10)
+				wire := WireForCodec(codec)
+				var decoder DecodeSession
+				defer decoder.Close()
+				count := func(length time.Duration) (keys int) {
+					t.Helper()
+					for end := time.Now().Add(length); time.Now().Before(end); time.Sleep(400 * time.Millisecond) {
+						data, err := encoder.Encode(source, 80)
+						if err != nil {
+							t.Fatal(err)
+						}
+						key, err := IsKeyframe(wire, data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if key {
+							keys++
+						}
+						if _, err := decoder.Decode(wire, data); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return keys
+				}
+				if keys := count(keyframeSettle); keys != 3 {
+					t.Fatal("開始傳送時未依間隔重送", keys)
+				}
+				if keys := count(20 * time.Second); keys != 0 {
+					t.Fatal("靜止畫面仍重送完整影格", keys)
+				}
+				if !encoder.(KeyframeEncoder).RequestKeyframe() {
+					t.Fatal("未接受補送要求")
+				}
+				if keys := count(time.Second); keys != 1 {
+					t.Fatal("未補送完整影格", keys)
+				}
+			})
 		})
 	}
 }

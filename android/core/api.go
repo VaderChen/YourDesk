@@ -98,7 +98,7 @@ func (v *Viewer) Connect(url, room, secret string) error {
 		cancel()
 		return err
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在連線建立期間執行。
 	defer ticker.Stop()
 	// 連線完成的判斷只能依賴新版雙端共用的內建能力；桌面模式的 Host
 	// 可能沒有註冊 terminal.open，否則 GUI 會在已完成 P2P/ICE 後永遠等待。
@@ -123,7 +123,7 @@ func (v *Viewer) Connect(url, room, secret string) error {
 		return context.Canceled
 	}
 	v.peer = p
-	v.input = newInputSender(ctx, p.SendControl)
+	v.input = newInputSender(ctx, p.SendControl, p.ControlCongested)
 	v.mu.Unlock()
 	go func() {
 		select {

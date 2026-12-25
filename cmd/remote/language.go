@@ -51,6 +51,8 @@ func refreshViewerLanguage(previous string) string {
 				ImageEnhancement        bool   `json:"imageEnhancement"`
 				Language                string `json:"language"`
 				DisableKeyMapping       bool   `json:"disableKeyMapping"`
+				DisableHints            bool   `json:"disableHints"`
+				Theme                   string `json:"theme"`
 			}
 			if json.Unmarshal(data, &preferences) == nil {
 				fps := 20
@@ -68,6 +70,8 @@ func refreshViewerLanguage(previous string) string {
 				viewerCloseWhenIdle.Store(preferences.CloseWhenIdle)
 				viewerFitWindow.Store(preferences.FitWindow)
 				viewerDisableKeyMapping.Store(preferences.DisableKeyMapping)
+				nativeSetHintsHidden(preferences.DisableHints)
+				nativeSetTheme(preferences.Theme)
 				viewerImageEnhancement.Store(preferences.ImageEnhancement)
 				viewerInterpolation.Store(preferences.Interpolation)
 				switch preferences.InterpolationMethod {

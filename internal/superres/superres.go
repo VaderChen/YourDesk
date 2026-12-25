@@ -1,10 +1,13 @@
-// Package superres 管理 遠端顯示 超解析度後端；探測與推論都在背景執行。
+// Package superres 管理 遠端顯示 超解析度後端；載入與推論都在背景執行。
 package superres
 
 import (
 	"fmt"
 	"image"
+	"log/slog"
+	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 type Capability struct {
@@ -14,65 +17,61 @@ type Capability struct {
 	Reason    string `json:"reason"`
 }
 
-var once sync.Once
-var mu sync.RWMutex
 var inferenceMu sync.Mutex
 var models = []Capability{
-	{ID: "quicksrnet-small", Name: "QuickSRNet Small 2×", Reason: "正在偵測"},
-	{ID: "sesr-m5", Name: "SESR M5 2×", Reason: "正在偵測"},
+	{ID: "quicksrnet-small", Name: "QuickSRNet Small 2×"},
+	{ID: "sesr-m5", Name: "SESR M5 2×"},
 }
+var loads = make([]struct {
+	once  sync.Once
+	ready atomic.Bool
+}, len(models))
 
-func StartProbe() {
-	once.Do(func() {
+// Prepare 在背景載入模型。只在使用者選用後呼叫；載入須占用記憶體與處理器，未選用者不必付出。
+func Prepare(id int) {
+	if id < 0 || id >= len(models) {
+		return
+	}
+	loads[id].once.Do(func() {
 		go func() {
-			for i := range models {
-				err := loadModel(i)
-				mu.Lock()
-				models[i].Available = err == nil
-				models[i].Reason = ""
-				if err != nil {
-					models[i].Reason = err.Error()
-				}
-				mu.Unlock()
+			if err := loadModel(id); err != nil {
+				slog.Warn("Core ML 模型無法載入，使用 FSR 1", "model", models[id].ID, "error", err)
+				return
 			}
+			loads[id].ready.Store(true)
 		}()
 	})
 }
+
+// Models 只依平台判斷能否使用，不載入模型；模型內嵌在程式中，所有支援的 macOS 都能執行。
 func Models() []Capability {
-	StartProbe()
-	mu.RLock()
-	defer mu.RUnlock()
-	return append([]Capability(nil), models...)
-}
-func Capabilities() []Capability {
-	entries := Models()
-	core := Capability{ID: "coreml", Name: "Core ML", Reason: entries[0].Reason}
-	for _, m := range entries {
-		if m.Available {
-			core.Available = true
-			core.Reason = ""
+	entries := append([]Capability(nil), models...)
+	for i := range entries {
+		entries[i].Available = runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+		if !entries[i].Available {
+			entries[i].Reason = "僅支援 Apple Silicon Mac"
 		}
 	}
-	return []Capability{{ID: "fsr1", Name: "FSR 1 · EASU + RCAS", Available: true}, core}
+	return entries
+}
+func Capabilities() []Capability {
+	model := Models()[0]
+	return []Capability{{ID: "fsr1", Name: "FSR 1 · EASU + RCAS", Available: true}, {ID: "coreml", Name: "Core ML", Available: model.Available, Reason: model.Reason}}
 }
 func ModelName(id int) string {
-	mu.RLock()
-	defer mu.RUnlock()
 	if id < 0 || id >= len(models) {
 		return "Core ML"
 	}
 	return models[id].Name
 }
-func Ready(id int) bool {
-	mu.RLock()
-	defer mu.RUnlock()
-	return id >= 0 && id < len(models) && models[id].Available
-}
-func Enhance(id int, src *image.RGBA) (*image.RGBA, error) {
+func Ready(id int) bool { return id >= 0 && id < len(loads) && loads[id].ready.Load() }
+
+// Enhance 將影像放大兩倍。reuse 尺寸相符時直接寫入並返回，否則另外配置；呼叫端須確定它已沒有讀取者。
+func Enhance(id int, src, reuse *image.RGBA) (*image.RGBA, error) {
 	if !Ready(id) {
 		return nil, fmt.Errorf("Core ML 模型尚未就緒")
 	}
 	inferenceMu.Lock()
 	defer inferenceMu.Unlock()
-	return predict(id, src)
+	return predict(id, src, reuse)
 }

@@ -88,48 +88,79 @@ test('uploads in 4 KiB chunks with client-generated begin token and percentage',
   assert.equal(item.transfer.id,item.transfer.token.slice(0,32));assert.equal(item.transfer.complete,true);
   assert.equal(h.uploads.get(item.transfer.id).bytes.length,10000);assert.equal(files.percent(10000,10000),100);
 });
-// 模擬新版被控端：公告額度，提前抵達的區塊等待前一塊寫入。
+// 模擬本機伺服器與新版被控端：一次要求拆成多塊同時送出，提前抵達的區塊等待前一塊寫入。
 function windowedHost(latency=()=>2){
-  const h=host(),state={active:0,peak:0,writes:[],fail:null},turns=new Map();
-  const call=async(action,params)=>{
-    if(action!=='write'){const out=await h.call(action,params);if(out.state==='uploading')out.window=16;return out;}
-    state.writes.push(params);state.peak=Math.max(state.peak,++state.active);
+  const h=host(),state={active:0,peak:0,requests:0,peakRequests:0,writes:[],fail:null},turns=new Map();
+  const block=async(id,offset,bytes)=>{
+    state.writes.push(offset);state.peak=Math.max(state.peak,++state.active);
     try{
-      await new Promise(resolve=>setTimeout(resolve,latency(params.offset)));
-      assert.equal(params.wait,true);const {wait,...plain}=params,item=h.uploads.get(params.id);
-      while(item.bytes.length<params.offset){
+      await new Promise(resolve=>setTimeout(resolve,latency(offset)));
+      const item=h.uploads.get(id);
+      while(item.bytes.length<offset){
         if(state.broken)throw Error('interrupted');
-        await new Promise(resolve=>{const list=turns.get(params.id)||[];list.push(resolve);turns.set(params.id,list);});
+        await new Promise(resolve=>{const list=turns.get(id)||[];list.push(resolve);turns.set(id,list);});
       }
-      if(state.fail?.(params)){state.broken=true;throw Error('interrupted');}
-      return await h.call('write',plain);
-    }finally{state.active--;for(const resolve of turns.get(params.id)||[])resolve();turns.delete(params.id);}
+      if(state.fail?.(offset)){state.broken=true;throw Error('interrupted');}
+      return await h.call('write',{id,offset,data:bytes.toString('base64')});
+    }finally{state.active--;for(const resolve of turns.get(id)||[])resolve();turns.delete(id);}
+  };
+  const call=async(action,params)=>{
+    assert.notEqual(action,'write');
+    if(action!=='writes'){const out=await h.call(action,params);if(out.state==='uploading')out.window=16;return out;}
+    assert.deepEqual(Object.keys(params).sort(),['data','id','offset']);
+    const bytes=Buffer.from(params.data,'base64');assert.ok(bytes.length>0&&bytes.length<=4*4096);
+    state.peakRequests=Math.max(state.peakRequests,++state.requests);
+    try{
+      const blocks=[];for(let at=0;at<bytes.length;at+=4096)blocks.push(block(params.id,params.offset+at,bytes.subarray(at,at+4096)));
+      const results=await Promise.allSettled(blocks),failed=results.find(result=>result.status==='rejected');
+      if(failed)throw failed.reason;return results.at(-1).value;
+    }finally{state.requests--;}
   };
   return{...h,call,state};
 }
 const pattern=size=>new Uint8Array(size).map((_,i)=>(i*7+(i>>12))%256);
 test('windowed host receives concurrent blocks and an identical file',async()=>{
-  const data=pattern(40*4096+99),h=windowedHost(offset=>offset/4096%3===0?6:1),item=task('large',data),progress=[];
-  await files.upload(item,h.call,n=>progress.push(n),{});
-  assert.ok(h.state.peak>=3&&h.state.peak<=5,`peak ${h.state.peak}`);assert.equal(h.state.active,0);
+  const data=pattern(150*4096+99),h=windowedHost(offset=>offset/4096%3===0?6:1),item=task('large',data),progress=[],realNow=Date.now;
+  // 固定時鐘：這裡只檢查並行上限，測試機忙碌造成的延遲不應被當成網路排隊。
+  Date.now=()=>0;
+  try{await files.upload(item,h.call,n=>progress.push(n),{});}finally{Date.now=realNow;}
+  // 用滿被控端的 16 塊，但不超過瀏覽器可同時使用的連線。
+  assert.equal(h.state.peak,16);assert.ok(h.state.peakRequests<=5,`requests ${h.state.peakRequests}`);assert.equal(h.state.active,0);
   assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
   assert.deepEqual(progress,[...progress].sort((a,b)=>a-b));assert.equal(item.transfer.complete,true);
 });
 test('upload window recovers after the path becomes permanently slower',async()=>{
   // 一開始很快，之後固定變慢；基準若不上調，每塊都會被當成排隊而停在一塊。
   const total=60,h=windowedHost(offset=>offset/4096<6?2:90),item=task('slower',pattern(total*4096));
-  let active=0,widest=0;
-  await files.upload(item,async(action,params)=>{
-    if(action!=='write')return h.call(action,params);
-    active++;if(params.offset/4096>=total/2)widest=Math.max(widest,active);
-    try{return await h.call(action,params);}finally{active--;}
+  let widest=0;
+  await files.upload(item,(action,params)=>{
+    const reply=h.call(action,params);
+    if(action==='writes'&&params.offset/4096>=total/2)widest=Math.max(widest,h.state.active);
+    return reply;
   },()=>{},{});
   assert.ok(widest>=4,`後半段最多同時 ${widest} 塊`);
+});
+test('upload window shrinks once per round trip and stays small while replies keep queueing',async()=>{
+  // 每塊依序佔用 45 ms 的頻寬（約 1 Mbps），再加上固定往返時間；時間以模擬時鐘計算。
+  const total=300,h=windowedHost(),item=task('slow',pattern(total*4096)),realNow=Date.now;let clock=0,free=0;const ends=[],waits=[];
+  Date.now=()=>clock;
+  try{
+    await files.upload(item,async(action,params)=>{
+      if(action!=='writes')return h.call(action,params);
+      const sent=clock,blocks=Math.ceil(Buffer.from(params.data,'base64').length/4096);
+      const out=await h.call(action,params);
+      for(let i=0;i<blocks;i++)free=Math.max(free,sent+60)+45;
+      ends.push(free);clock=Math.max(clock,free);waits.push(clock-sent);return out;
+    },()=>{},{});
+  }finally{Date.now=realNow;}
+  assert.ok(Math.max(...waits.slice(20))<=450,`排隊過長 ${Math.max(...waits.slice(20))} ms`);
+  assert.ok(clock<=total*45*1.25,`沒有用滿頻寬 ${clock} ms`);
 });
 test('host without a window still receives one block at a time without new fields',async()=>{
   const h=host(),item=task('large',pattern(20000));let active=0,peak=0;
   await files.upload(item,async(action,params)=>{peak=Math.max(peak,++active);await new Promise(resolve=>setTimeout(resolve,1));try{return await h.call(action,params);}finally{active--;}},()=>{},{});
-  assert.equal(peak,1);assert.ok(h.calls.filter(call=>call.action==='write').every(call=>!('wait' in call.params)));
+  assert.equal(peak,1);assert.equal(h.calls.some(call=>call.action==='writes'),false);
+  assert.ok(h.calls.filter(call=>call.action==='write').every(call=>!('wait' in call.params)&&Buffer.from(call.params.data,'base64').length<=4096));
 });
 test('pausing a windowed upload settles blocks in flight and resumes contiguously',async()=>{
   const data=pattern(30*4096),h=windowedHost(),item=task('large',data),control={};
@@ -141,9 +172,11 @@ test('pausing a windowed upload settles blocks in flight and resumes contiguousl
   assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
 });
 test('a failed block rejects only after every other block has settled',async()=>{
-  const data=pattern(30*4096),h=windowedHost(),item=task('large',data);h.state.fail=params=>params.offset===10*4096;
+  const data=pattern(30*4096),h=windowedHost(),item=task('large',data);h.state.fail=offset=>offset===10*4096;
   await assert.rejects(files.upload(item,h.call,()=>{},{}));
-  assert.equal(h.state.active,0);assert.equal(item.transfer.offset,10*4096);assert.equal(h.uploads.get(item.transfer.id).bytes.length,10*4096);
+  assert.equal(h.state.active,0);assert.equal(h.uploads.get(item.transfer.id).bytes.length,10*4096);
+  // 同一次要求內已寫入的部分由續傳取得；本機位置不得超前。
+  assert.ok(item.transfer.offset<=10*4096&&item.transfer.offset>6*4096,`offset ${item.transfer.offset}`);
   h.state.fail=null;h.state.broken=false;await files.upload(item,h.call,()=>{},{});
   assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
 });
@@ -214,14 +247,14 @@ class Element {
   querySelector(tag){for(const child of this.children){if(child.tagName===tag)return child;const found=child.querySelector(tag);if(found)return found;}return null;}
   showModal(){this.open=true;}close(){this.open=false;this.events.get('close')?.();}focus(){}click(){this.events.get('click')?.();}
 }
-function browser(respond,language='en',bindings={}){
+function browser(respond,language='en',bindings={},extra=''){
   const elements=new Map(),calls=[],events=new Map(),timers=new Map(),closeTimers=new Map();let replaced='',connection=true;
   const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const document={documentElement:{},getElementById:get,querySelectorAll:()=>[],createElement:tag=>new Element(tag),addEventListener:()=>{}};
   const window={yourdeskListDirectories:async()=>({path:'/local',parent:'/',entries:[],nextOffset:-1}),...bindings,addEventListener:(name,callback)=>events.set(name,callback)};
   const schedule=(callback,delay)=>{if(delay!==3000&&delay!==8000)return setTimeout(callback,delay);const id=Symbol('timer');(delay===3000?timers:closeTimers).set(id,callback);return id;};
   const clear=id=>{if(typeof id==='symbol'){timers.delete(id);closeTimers.delete(id);}else clearTimeout(id);};
-  const context={document,window,location:{hash:'#token=secret-token&session=demo&instance=one&language='+language+'&name=Example',pathname:'/files.html'},history:{replaceState:(_,__,value)=>{replaced=value;}},navigator:{language:'en'},URLSearchParams,AbortController,TextEncoder,setTimeout:schedule,clearTimeout:clear,Uint8Array,btoa,crypto:webcrypto,fetch:async(url,options)=>{
+  const context={document,window,location:{hash:'#token=secret-token&session=demo&instance=one&language='+language+'&name=Example'+extra,pathname:'/files.html'},history:{replaceState:(_,__,value)=>{replaced=value;}},navigator:{language:'en'},URLSearchParams,AbortController,TextEncoder,setTimeout:schedule,clearTimeout:clear,Uint8Array,btoa,crypto:webcrypto,fetch:async(url,options)=>{
     const body=JSON.parse(options.body);if(body.action==='location')return{ok:false,status:400,json:async()=>({error:'old host'})};
     calls.push({url,options});
     if(body.action==='status'){const connected=typeof connection==='function'?await connection():connection;return{ok:true,status:200,json:async()=>({connected})};}
@@ -246,6 +279,20 @@ test('browser strips fragment token and renders only relative plain-text names',
   assert.equal(env.replaced,'/files.html');assert.equal(env.calls[0].options.headers['X-YourDesk-Token'],'secret-token');
   assert.equal(env.get('files-list').children[1].querySelector('bdi').textContent,entry.name);
   assert.equal(env.get('files-status').textContent,'Connected');
+});
+test('disabled hints remove explanatory bubbles and keep only truncated names',async()=>{
+  const respond=async request=>response({path:request.params.path,entries:[fileEntry('Docs',true),fileEntry('long.txt')],nextOffset:-1});
+  const buttons=env=>env.get('files-list').children.map(row=>row.querySelector('button'));
+  const shown=browser(respond);await flush();
+  assert.deepEqual(buttons(shown).map(button=>Boolean(button.title)),[true,true,true]);
+  const quiet=browser(respond,'en',{},'&hints=0');await flush();
+  const [up,folder,long]=buttons(quiet);
+  assert.deepEqual([up,folder,long].map(button=>button.title||''),['','','']);
+  // 說明移除後，輔助閱讀仍要知道「..」的用途。
+  assert.match(up['aria-label'],/\.\. · ./);assert.equal(up.events.get('pointerenter'),undefined);
+  Object.assign(folder.querySelector('bdi'),{scrollWidth:50,clientWidth:50});Object.assign(long.querySelector('bdi'),{scrollWidth:90,clientWidth:50});
+  folder.events.get('pointerenter')();long.events.get('pointerenter')();
+  assert.equal(folder.title,'');assert.equal(long.title,'long.txt');
 });
 test('listing merges pages with folders first, hides dot names, and uses distinct icons',async()=>{
   const pages=[{entries:[fileEntry('Zulu.txt'),fileEntry('.hidden'),fileEntry('zeta',true)],nextOffset:3},{entries:[fileEntry('Bravo.txt'),fileEntry('alpha.txt'),fileEntry('.private',true),fileEntry('Alpha',true)],nextOffset:-1}];

@@ -12,7 +12,7 @@ import (
 	"yourdesk/internal/nativeframe"
 )
 
-// StreamScaler 在編碼前等比例縮小，重用輸出緩衝；不放大來源。
+// gpuScaler 是各平台的原生縮圖；macOS 對較小的來源改用 CPU 向量指令，不啟用 GPU。
 type gpuScaler interface {
 	Scale(*image.RGBA, *image.RGBA) error
 	Close()
@@ -23,6 +23,8 @@ type gpuScaler interface {
 type frameScaler interface {
 	ScaleFrame(src, reuse image.Image, width, height int) (out image.Image, handled bool, err error)
 }
+
+// StreamScaler 在編碼前等比例縮小，重用輸出緩衝；不放大來源。
 type StreamScaler struct {
 	buffer  *image.RGBA
 	frame   image.Image // 原生縮圖輸出，由本物件持有。
@@ -112,7 +114,7 @@ func (s *StreamScaler) ensureGPU() {
 		return
 	}
 	s.gpu, s.warned = gpu, false
-	slog.Info("串流縮圖使用 GPU")
+	slog.Info("串流縮圖使用系統加速")
 }
 
 func (s *StreamScaler) fallback(err error) {

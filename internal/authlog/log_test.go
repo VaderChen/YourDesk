@@ -265,7 +265,7 @@ func TestCrossProcessGateRefresh(t *testing.T) {
 	}
 	wait := func(want bool) {
 		t.Helper()
-		deadline := time.Now().Add(time.Second)
+		deadline := time.Now().Add(3 * gateInterval)
 		for IsEnabled() != want {
 			if time.Now().After(deadline) {
 				t.Fatal("跨程序開關未同步")

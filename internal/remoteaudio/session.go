@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+const (
+	capturePoll = 5 * time.Millisecond
+	// 完全無聲這麼久後停止編碼與傳送。macOS 沒有聲音時仍持續提供全零資料，
+	// Windows 則不提供；接收端 0.5 秒沒有封包就會釋放播放裝置，兩個平台因此行為一致。
+	silenceHold = 3 * time.Second
+	// 無聲期間放慢檢查；最多晚這麼久送出第一包，擷取緩衝足以保留期間的聲音。
+	silentPoll = 20 * time.Millisecond
+
+	playbackIdle = 500 * time.Millisecond
+	// 封包到達時就會套用設定；此間隔只負責發現沒有封包時的變更與釋放播放裝置。
+	receiverPoll = 250 * time.Millisecond
+)
+
 type Status struct {
 	Generation uint64 `json:"generation"`
 	Enabled    bool   `json:"enabled"`
@@ -88,6 +101,15 @@ func appendCapturedPCM(pending, data []byte, frameBytes int) []byte {
 	return append(pending, data...)
 }
 
+func silentPCM(pcm []byte) bool {
+	for _, v := range pcm {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 	open := s.open
 	if open == nil {
@@ -100,6 +122,8 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 	var pending []byte
 	var sequence uint64
 	var emptyFrames int
+	var heard time.Time // 最近一次有聲音的時間。
+	poll := capturePoll
 	stop := func() {
 		if capture != nil {
 			capture.close()
@@ -113,7 +137,7 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 		emptyFrames = 0
 	}
 	defer stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ticker := time.NewTicker(capturePoll)
 	defer ticker.Stop()
 	ticker.Stop()
 	s.mu.Lock()
@@ -150,7 +174,8 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 					stop()
 					status.Error = err.Error()
 				} else {
-					ticker.Reset(5 * time.Millisecond)
+					heard, poll = time.Now(), capturePoll
+					ticker.Reset(poll)
 					status.Enabled = true
 					status.Hardware = encoder.hardware()
 				}
@@ -173,6 +198,11 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 		for len(pending)-consumed >= frameBytes {
 			pcm := pending[consumed : consumed+frameBytes]
 			consumed += frameBytes
+			if !silentPCM(pcm) {
+				heard = time.Now()
+			} else if time.Since(heard) > silenceHold {
+				continue
+			}
 			encoded, e := encoder.process(pcm)
 			if len(encoded) == 0 {
 				emptyFrames++
@@ -204,6 +234,16 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 		if pending != nil {
 			// 編碼及硬體備援完成後才搬動殘餘資料，保留整個緩衝區供下次擷取重用。
 			pending = pending[:copy(pending, pending[consumed:])]
+		}
+		if capture != nil {
+			next := capturePoll
+			if time.Since(heard) > silenceHold {
+				next = silentPoll
+			}
+			if next != poll {
+				poll = next
+				ticker.Reset(poll)
+			}
 		}
 	}
 }
@@ -242,7 +282,7 @@ func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Setti
 		publish(Status{Generation: current.Generation})
 	}
 	defer stop()
-	ticker := time.NewTicker(20 * time.Millisecond)
+	ticker := time.NewTicker(receiverPoll)
 	defer ticker.Stop()
 	for {
 		var wire []byte
@@ -263,7 +303,7 @@ func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Setti
 			continue
 		}
 		if len(wire) == 0 {
-			if playback != nil && time.Since(lastPacket) > 500*time.Millisecond {
+			if playback != nil && time.Since(lastPacket) > playbackIdle {
 				stop()
 			}
 			continue

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
@@ -140,5 +141,66 @@ func TestCommandRelayKeepsTerminalSerial(t *testing.T) {
 	}
 	if replies["5"].Error == "" {
 		t.Fatal("終端機連線接受了檔案操作")
+	}
+}
+
+type waitingPeer struct {
+	arrived chan struct{}
+	writes  chan string
+	reads   int
+}
+
+func (p *waitingPeer) CommandWindow(method string) int {
+	return map[string]int{terminalRead: 2}[method]
+}
+func (p *waitingPeer) CallCommandParams(ctx context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
+	if method != terminalRead {
+		p.writes <- string(params)
+		return p2p.CommandResponse{Result: params}, nil
+	}
+	if p.reads++; p.reads == 1 {
+		return p2p.CommandResponse{}, fmt.Errorf("%w：%w", p2p.ErrCommandInterrupted, context.DeadlineExceeded)
+	}
+	select {
+	case <-p.arrived:
+		return p2p.CommandResponse{Result: params}, nil
+	case <-ctx.Done():
+		return p2p.CommandResponse{}, ctx.Err()
+	}
+}
+
+// 被控端等待輸出時，輸入仍須立即送達；短暫逾時的讀取重試一次，不視為命令列中斷。
+func TestCommandRelayTypesWhileReadWaits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	peer := &waitingPeer{arrived: make(chan struct{}), writes: make(chan string, 2)}
+	replies := make(chan agentremote.Response, 3)
+	relay := newCommandRelay(ctx, peer, "terminal.", false, func(_ agentremote.Request, out agentremote.Response) { replies <- out })
+	for _, request := range relayRequests(terminalRead, "terminal.write", "terminal.write") {
+		relay.dispatch(request)
+	}
+	for _, want := range []string{"1", "2"} {
+		select {
+		case got := <-peer.writes:
+			if got != want {
+				t.Fatalf("輸入順序：%s，應為 %s", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("等待輸出的讀取阻擋了輸入")
+		}
+	}
+	close(peer.arrived)
+	for range 3 {
+		select {
+		case out := <-replies:
+			if out.Error != "" {
+				t.Fatalf("%+v", out)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("沒有回覆")
+		}
+	}
+	if peer.reads != 2 {
+		t.Fatalf("讀取 %d 次", peer.reads)
 	}
 }

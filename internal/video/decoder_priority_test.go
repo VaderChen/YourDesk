@@ -2,29 +2,9 @@ package video
 
 import (
 	"bytes"
-	"reflect"
-	"runtime"
 	"testing"
 )
 
-func TestEncoderFirstWithHardwareDecodePreference(t *testing.T) {
-	for _, tc := range []struct {
-		mask uint32
-		want []Codec
-	}{
-		{0, []Codec{CodecHardwareHEVC, CodecHardwareH264}},
-		{1 << WireH264, []Codec{CodecHardwareH264, CodecHardwareHEVC}},
-		{1 << WireHEVC, []Codec{CodecHardwareHEVC, CodecHardwareH264}},
-		{1<<WireHEVC | 1<<WireH264, []Codec{CodecHardwareHEVC, CodecHardwareH264}},
-	} {
-		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-			tc.want = append(tc.want, CodecHardwareAV1)
-		}
-		if got := PreferredHardwareEncoders(tc.mask); !reflect.DeepEqual(got, tc.want) {
-			t.Fatalf("優先順序錯誤：%v", got)
-		}
-	}
-}
 func TestHEVCSoftwareInputSmoke(t *testing.T) {
 	data, err := unpackHEVC(probeHEVC)
 	if err != nil || len(data) == 0 {

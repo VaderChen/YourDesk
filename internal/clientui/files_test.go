@@ -79,6 +79,11 @@ func TestFilesStatusIsLocalAndInstanceBound(t *testing.T) {
 
 func TestFilesWindowAddressAndNames(t *testing.T) {
 	valid := "http://127.0.0.1:1234/files.html#token=token&session=viewer%3Atest&instance=id"
+	for query, accepted := range map[string]bool{"&hints=0&theme=dark": true, "&theme=light": true, "&hints=1": false, "&theme=x": false, "&theme=dark&theme=light": false, "&other=1": false} {
+		if _, _, err := parseFilesAddress(valid + query); (err == nil) != accepted {
+			t.Fatalf("%s：%v", query, err)
+		}
+	}
 	if _, _, err := parseFilesAddress(valid); err != nil {
 		t.Fatal(err)
 	}

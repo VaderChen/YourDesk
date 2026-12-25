@@ -28,11 +28,11 @@ func nativeTitlebarOverlay() bool { return false }
 func nativeTitlebarVisible() bool { return false }
 
 func nativeSetLanguage(string, string) {}
+func nativeSetHintsHidden(bool)        {}
+func nativeSetTheme(string)            {}
 
 func nativeSetCodecStatus(string, string, string) {}
 func nativeSetAudioStatus(audioDisplayStatus)     {}
-
-func nativeShowCloseConfirmation() {}
 
 func nativeVirtualKeyboardPointerOver() bool { return false }
 func nativeTitlebarPopupOpen() bool          { return false }

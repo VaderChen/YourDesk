@@ -7,7 +7,6 @@
 #include <dispatch/dispatch.h>
 int yd_rife_predict(const unsigned char*,const unsigned char*,int,int,int,int,unsigned char*,char*,int);
 static MLModel *rife;
-static NSURL *compiled;
 static const int MW=512,MH=384;
 static void msg(char *out,int n,NSString *s){snprintf(out,n,"%s",s.UTF8String ?: "RIFE error");}
 int yd_rife_load(const char *path,char *error,int n){@autoreleasepool{
@@ -15,11 +14,10 @@ int yd_rife_load(const char *path,char *error,int n){@autoreleasepool{
  msg(error,n,@"RIFE 僅支援 Apple Silicon Mac");return 0;
 #else
  if(@available(macOS 13.0,*)){
- NSError *err=nil;NSURL *url=[MLModel compileModelAtURL:[NSURL fileURLWithPath:@(path)] error:&err];if(!url){msg(error,n,err.localizedDescription);return 0;}
+ NSError *err=nil;NSURL *url=[NSURL fileURLWithPath:@(path)]; // 已編譯的模型，見 internal/modelcache。
  MLModelConfiguration *config=[MLModelConfiguration new];config.computeUnits=MLComputeUnitsCPUAndGPU;
- rife=[[MLModel modelWithContentsOfURL:url configuration:config error:&err] retain];[config release];
+ [rife release];rife=[[MLModel modelWithContentsOfURL:url configuration:config error:&err] retain];[config release];
  if(!rife){msg(error,n,err.localizedDescription);return 0;}
- compiled=[url retain];
  unsigned char *blank=calloc(512*384*4,1),*out=malloc(512*384*4);
  if(!blank||!out){free(blank);free(out);msg(error,n,@"RIFE 記憶體配置失敗");return 0;}
  int ok=1;for(int i=0;i<2 && ok;i++)ok=yd_rife_predict(blank,blank,512,384,512*4,512*4,out,error,n);

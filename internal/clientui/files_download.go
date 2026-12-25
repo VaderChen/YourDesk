@@ -73,7 +73,7 @@ func parseFilesAddress(address string) (*url.URL, url.Values, error) {
 		return nil, nil, errors.New("檔案傳輸工作階段無效")
 	}
 	for name, values := range params {
-		if len(values) != 1 || (name != "token" && name != "session" && name != "instance" && name != "name" && name != "language") {
+		if len(values) != 1 || (name != "token" && name != "session" && name != "instance" && name != "name" && name != "language" && (name != "hints" || values[0] != "0") && (name != "theme" || values[0] != "light" && values[0] != "dark")) {
 			return nil, nil, errors.New("檔案傳輸工作階段參數無效")
 		}
 	}

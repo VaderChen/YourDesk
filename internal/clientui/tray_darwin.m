@@ -190,22 +190,27 @@ void yd_set_app_icon(void *tray, const void *bytes, size_t length) {
         NSData *data = [NSData dataWithBytes:bytes length:length];
         NSImage *icon = [[NSImage alloc] initWithData:data];
         if (!icon) return;
-        // 原始圖檔包含灰色外圍；以透明畫布與圓角裁切呈現。
-        NSSize size = icon.size;
-        NSImage *clipped = [[NSImage alloc] initWithSize:size];
-        [clipped lockFocus];
-        [[NSColor clearColor] set];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, size.width, size.height), NSCompositingOperationCopy);
+        // 原始圖檔包含灰色外圍；以透明畫布與圓角裁切呈現。Dock 最大只顯示 256 像素，
+        // 沿用原圖尺寸會讓程序一直保留約 12 MB 的點陣圖。
+        const NSInteger pixels = 512;
+        NSSize size = NSMakeSize(pixels, pixels);
+        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:pixels pixelsHigh:pixels
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
         [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
         NSRect tile = NSMakeRect(size.width * .065, size.height * .065, size.width * .87, size.height * .865);
         [[NSBezierPath bezierPathWithRoundedRect:tile xRadius:size.width * .18 yRadius:size.height * .18] addClip];
         [icon drawInRect:NSMakeRect(0, 0, size.width, size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
         [NSGraphicsContext restoreGraphicsState];
-        [clipped unlockFocus];
+        NSImage *clipped = [[NSImage alloc] initWithSize:size];
+        [clipped addRepresentation:bitmap];
+        [bitmap release];
         [NSApp setApplicationIconImage:clipped];
         // Tray 只取圖案範圍，避免透明留白讓圖示再次縮小。
         NSImage *statusIcon = [[NSImage alloc] initWithSize:NSMakeSize(22, 22)];
         [statusIcon lockFocus];
+        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
         [clipped drawInRect:NSMakeRect(0, 0, 22, 22) fromRect:tile operation:NSCompositingOperationSourceOver fraction:1];
         [statusIcon unlockFocus];
         [clipped release];
@@ -253,13 +258,6 @@ void yd_update_window(void *nativeWindow) {
 }
 
 // 傳輸提示不切換 key window，避免 遠端顯示 失焦取消等待中的貼上。
-void yd_transfer_window(void *nativeWindow) {
- NSWindow *window=(NSWindow *)nativeWindow;
- [NSApp unhideWithoutActivation];
- if (window.miniaturized) [window deminiaturize:nil];
- [window orderFrontRegardless];
-}
-
 void yd_close_interface(void *window) { [(NSWindow *)window performClose:nil]; }
 
 void yd_mcp_tray(void *nativeWindow, int count, int notify, int visible) {

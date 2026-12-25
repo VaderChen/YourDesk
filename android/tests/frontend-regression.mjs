@@ -55,7 +55,7 @@ async function key(key, code, vk, modifiers = 0, text) {
   await delay(40);
 }
 async function shellText() {
-  await evaluate('writes');
+  while (await evaluate('writing')) await delay(5);
   const chunks = await evaluate('sent');
   return Buffer.concat(chunks.map(value => Buffer.from(value, 'base64'))).toString('utf8');
 }
@@ -126,6 +126,13 @@ try {
   assert.equal(await shellText(), paste);
   assert.equal(await evaluate('sent.every(value=>atob(value).length<=2048)'), true);
   pass('Shell large UTF-8 paste preserves all bytes with bounded writes');
+
+  await evaluate(`sent=[];window.quickReply=window.shellReply;window.shellReply=out=>setTimeout(()=>quickReply(out),60);
+    for(const c of 'echo 0123456789')term.input(c)`);
+  assert.equal(await shellText(), 'echo 0123456789');
+  assert.equal(await evaluate('sent.length'), 2);
+  await evaluate('window.shellReply=window.quickReply');
+  pass('Shell typing on a slow link merges pending keys in order');
 
   await navigate('desktop.html', "typeof window.desktopFrameStatus==='function'");
   assert.equal(await evaluate("displaySelect.disabled && displaySelect.options[0].textContent==='等待螢幕資訊'"),true);

@@ -21,7 +21,13 @@ const (
 // 一次關閉，沿用既有結束與返回主畫面流程。
 func (g *game) requestClose() error { return ebiten.Termination }
 
-func (g *game) toolbarScale() float64 { return math.Max(1, ebiten.Monitor().DeviceScaleFactor()) }
+func (g *game) toolbarScale() float64 {
+	scale := g.deviceScale
+	if scale == 0 { // 尚未計算版面。
+		scale = ebiten.Monitor().DeviceScaleFactor()
+	}
+	return math.Max(1, scale)
+}
 func (g *game) toolbarHeight() int {
 	if g.agentHeadless {
 		return 0
@@ -107,7 +113,7 @@ func (g *game) updateToolbar() (bool, error) {
 	}
 	px, py := g.pointerPosition()
 	hovered := -1
-	if ebiten.IsFocused() {
+	if g.focused {
 		for i := 0; i < 7; i++ {
 			if image.Pt(int(px), int(py)).In(g.toolbarButton(i)) {
 				hovered = i
@@ -118,12 +124,12 @@ func (g *game) updateToolbar() (bool, error) {
 	g.toolbarHover = hovered
 	down := ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft)
 	captured := g.toolbarCapture != 0
-	if down && !g.toolbarDown && py >= 0 && py < float64(g.toolbarHeight()) && ebiten.IsFocused() {
+	if down && !g.toolbarDown && py >= 0 && py < float64(g.toolbarHeight()) && g.focused {
 		g.toolbarCapture = hovered + 2 // 空白工具列同樣攔截手勢。
 		captured = true
 	}
 	if !down && g.toolbarDown && g.toolbarCapture != 0 {
-		if hovered >= 0 && hovered+2 == g.toolbarCapture && ebiten.IsFocused() {
+		if hovered >= 0 && hovered+2 == g.toolbarCapture && g.focused {
 			switch hovered {
 			case 0:
 				g.mode = viewOriginal

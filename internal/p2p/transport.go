@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/signaling"
@@ -55,7 +56,17 @@ func baseSettings() webrtc.SettingEngine {
 	settings := webrtc.SettingEngine{}
 	tuneSCTP(&settings)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	// 經路由器的路徑須等區域網路直連有機會先成功；預設 0.5／1 秒，跨網路連線每次都要多等。
+	// 再縮短會在區域網路掉一個封包時就誤選繞行路徑，見 docs/CONNECT-TIME-2026-12-25.md。
+	settings.SetSrflxAcceptanceMinWait(300 * time.Millisecond)
+	settings.SetPrflxAcceptanceMinWait(500 * time.Millisecond)
 	return settings
+}
+
+// 畫面、聲音與檔案都走資料通道，不使用 RTP。不指定時 pion 會為每條連線啟動 RTP 的重傳與報告工作，
+// 即使沒有媒體也每秒喚醒 12 次；桌面版與 Android 都不需要。
+func newAPI(settings webrtc.SettingEngine) *webrtc.API {
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithInterceptorRegistry(&interceptor.Registry{}))
 }
 
 // waiting 非 nil 時，在其結束前維持 STUN 查得的公開位址；僅供 Host 待機使用。
@@ -76,7 +87,7 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 			}
 			settings := baseSettings()
 			settings.SetNet(network)
-			pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(connectionConfig(signal))
+			pc, err = newAPI(settings).NewPeerConnection(connectionConfig(signal))
 		}
 		return pc, nil, err
 	}
@@ -87,7 +98,7 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 	settings.SetReceiveMTU(65535)
 	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: link})
 	settings.SetICEUDPMux(mux)
-	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	pc, err := newAPI(settings).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		mux.Close()
 		return nil, nil, err
@@ -96,10 +107,42 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 }
 func (p *Peer) bindTransport(link peertransport.Link, mode peertransport.Mode) {
 	p.transportMode = mode
-	if link != nil {
-		go func() { <-p.Done(); link.Close() }()
+	if link == nil {
+		return
 	}
+	p.transportFlushed = make(chan struct{})
+	go func() {
+		<-p.Done()
+		// 對端先結束時本機不一定會呼叫 Close；寫入停滯時也不能一直留著傳輸。
+		select {
+		case <-p.transportFlushed:
+		case <-time.After(transportCloseLimit):
+		}
+		link.Close()
+	}()
 }
+
+const (
+	// Tailcat 以自己的網路堆疊非同步送出；實測寫入後立刻關閉，最後的封包幾乎必定遺失，
+	// 留 20 ms 就每次送達。遺失結束通知時，對端約 30 秒後才會發現連線已結束。
+	transportLinger = 100 * time.Millisecond
+	// 通知最多花 200 ms 送出，加上前項仍有餘裕。
+	transportCloseLimit = 500 * time.Millisecond
+)
+
+// closeConnection 通知對端並結束連線；虛擬傳輸須等通知離開本機才能關閉。
+// 在返回前等待，程序隨後結束也不會丟失通知。
+func (p *Peer) closeConnection() error {
+	// 同時有多個呼叫者時，只有第一個會真正送出通知，由它決定何時可以關閉傳輸。
+	first := p.transportFlushed != nil && p.transportClosing.CompareAndSwap(false, true)
+	err := p.pc.Close()
+	if first {
+		time.Sleep(transportLinger)
+		close(p.transportFlushed)
+	}
+	return err
+}
+
 func validateTransport(description transportDescription, mode peertransport.Mode) error {
 	if mode == peertransport.Native && description.Transport == nil {
 		return nil

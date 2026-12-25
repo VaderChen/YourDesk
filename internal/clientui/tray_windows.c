@@ -133,12 +133,6 @@ void yd_update_window(void *nativeWindow) {
     FlashWindowEx(&flash);
 }
 
-void yd_transfer_window(void *nativeWindow) {
- HWND window=(HWND)nativeWindow;
- ShowWindow(window, SW_SHOWNOACTIVATE);
- SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-}
-
 void yd_close_interface(void *window) { PostMessageW((HWND)window, WM_CLOSE, 0, 0); }
 
 static HICON yd_tint_icon(HICON source) {

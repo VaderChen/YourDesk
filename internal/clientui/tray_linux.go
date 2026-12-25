@@ -15,8 +15,6 @@ func showConnectionNotice(unsafe.Pointer) {}
 
 func showUpdateWindow(unsafe.Pointer) {}
 
-func showTransferWindow(unsafe.Pointer) {}
-
 func closeInterfaceWindow(unsafe.Pointer) {}
 
 func updateMCPTray(unsafe.Pointer, int, bool, bool) {}

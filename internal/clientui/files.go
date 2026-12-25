@@ -1,6 +1,7 @@
 package clientui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -21,7 +22,7 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch in.Action {
-	case "status", "location", "list", "stat", "read", "begin", "resume", "write", "commit", "cancel", "mkdir", "remove":
+	case "status", "location", "list", "stat", "read", "begin", "resume", "write", "writes", "commit", "cancel", "mkdir", "remove":
 	default:
 		fail(w, errors.New("不支援的檔案操作"))
 		return
@@ -39,7 +40,18 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		filesSessionUnavailable(w)
 		return
 	}
-	out, err := s.callRemoteAgent(r.Context(), mcpAction{expectedProcess: p, Session: in.Session, Action: "xfer." + in.Action, Params: in.Params})
+	call := func(ctx context.Context, action string, params json.RawMessage) (agentremote.Response, error) {
+		return s.callRemoteAgent(ctx, mcpAction{expectedProcess: p, Session: in.Session, Action: "xfer." + action, Params: params})
+	}
+	var out agentremote.Response
+	var err error
+	if in.Action == "writes" { // 只存在於本機介面；對被控端仍是逐塊的 xfer.write。
+		out, err = writeFileBlocks(r.Context(), in.Params, func(ctx context.Context, params json.RawMessage) (agentremote.Response, error) {
+			return call(ctx, "write", params)
+		})
+	} else {
+		out, err = call(r.Context(), in.Action, in.Params)
+	}
 	if err != nil {
 		// A disconnect between admission and the response is resumable even if
 		// this was the download's first stat, before any metadata was received.
@@ -102,6 +114,12 @@ func (s *server) openFilesWindow(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fragment := url.Values{"token": {s.token}, "session": {in.Session}, "instance": {remote.terminalInstance}, "name": {title}, "language": {s.preferences.Language}}
+	if s.preferences.DisableHints {
+		fragment.Set("hints", "0")
+	}
+	if s.preferences.Theme == "light" || s.preferences.Theme == "dark" {
+		fragment.Set("theme", s.preferences.Theme)
+	}
 	address := s.origin + "/files.html#" + fragment.Encode()
 	// 新的 Peer 已由主視窗完成認證。只重用同站台、同配對目標的舊視窗；
 	// 不把舊 File／暫存 token 帶到使用者後來改成的另一台電腦。

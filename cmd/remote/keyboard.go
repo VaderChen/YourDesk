@@ -1,7 +1,6 @@
 package main
 
 import (
-	"github.com/hajimehoshi/ebiten/v2"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/rawkey"
 	"yourdesk/internal/shortcut"
@@ -15,7 +14,7 @@ func (g *game) releaseRawKeys(reason string) {
 }
 func (g *game) updateRawKeys() bool {
 	supported := g.rawSupported.Load() && rawKeyboardAvailable()
-	enabled := !g.virtualKeyboardOpen() && !g.crop.blockInput() && supported && !nativeTitlebarPopupOpen() && ebiten.IsFocused() && g.controlEnabled && g.displayInputReady()
+	enabled := !g.virtualKeyboardOpen() && !g.crop.blockInput() && supported && !nativeTitlebarPopupOpen() && g.focused && g.controlEnabled && g.displayInputReady()
 	events := captureRawKeys(enabled)
 	if enabled && !g.rawActive {
 		// 能力協商完成時，釋放舊協定留下的按鍵狀態。

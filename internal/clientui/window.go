@@ -24,7 +24,7 @@ func newAccessoryWebView() webview.WebView {
 func windowAvailable() error { return nil }
 
 // WebView 的 init 將主 goroutine 固定在 OS 主執行緒，以符合原生 UI 要求。
-func runWindow(ctx context.Context, address string, connected <-chan struct{}, updates <-chan struct{}, transfers <-chan struct{}, viewerClosed <-chan struct{}, app *server) error {
+func runWindow(ctx context.Context, address string, connected <-chan struct{}, updates <-chan struct{}, viewerClosed <-chan struct{}, app *server) error {
 	window := webview.New(false)
 	defer window.Destroy()
 	if window.Window() == nil {
@@ -93,47 +93,33 @@ func runWindow(ctx context.Context, address string, connected <-chan struct{}, u
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		lastMCP := -1
-		lastVisible := false
-		lastIncoming := false
-		var lastIncomingProcess *process
-		var lastIncomingGeneration uint64
-		lastIncomingCheck := time.Time{}
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		last := trayState{mcp: -1}
+		updateTray := func() {
+			state, wait := app.readTrayState()
+			timer.Reset(wait)
+			if state.incoming != last.incoming || (state.incoming && (state.host != last.host || state.generation != last.generation)) {
+				restart := state.incoming && last.incoming
+				window.Dispatch(func() {
+					if restart {
+						updateIncomingTray(window.Window(), false)
+					}
+					updateIncomingTray(window.Window(), state.incoming)
+				})
+			}
+			if state.mcp != last.mcp || state.mcpVisible != last.mcpVisible {
+				notify := state.mcp > last.mcp && state.mcp > 0
+				window.Dispatch(func() { updateMCPTray(window.Window(), state.mcp, notify, state.mcpVisible) })
+			}
+			last = state
+		}
 		for {
 			select {
-			case <-ticker.C:
-				if time.Since(lastIncomingCheck) >= time.Second {
-					lastIncomingCheck = time.Now()
-					incoming := app.incomingConnected()
-					app.mu.Lock()
-					app.incomingActive = incoming
-					hostProcess := app.children["host"]
-					var generation uint64
-					if hostProcess != nil {
-						generation = hostProcess.incomingGeneration
-					}
-					app.mu.Unlock()
-					if incoming != lastIncoming || (incoming && (hostProcess != lastIncomingProcess || generation != lastIncomingGeneration)) {
-						restart := incoming && lastIncoming
-						lastIncoming = incoming
-						lastIncomingProcess, lastIncomingGeneration = hostProcess, generation
-						window.Dispatch(func() {
-							if restart {
-								updateIncomingTray(window.Window(), false)
-							}
-							updateIncomingTray(window.Window(), incoming)
-						})
-					}
-				}
-				count, visible := app.mcpSessionCount()
-				if count != lastMCP || visible != lastVisible {
-					notify := count > lastMCP && count > 0
-					lastMCP = count
-					lastVisible = visible
-					window.Dispatch(func() { updateMCPTray(window.Window(), count, notify, visible) })
-				}
+			case <-timer.C:
+				updateTray()
+			case <-app.trayChanged:
+				updateTray()
 			case <-ctx.Done():
 				// Windows 的 PostQuitMessage 必須在 UI 執行緒送出。
 				window.Dispatch(window.Terminate)
@@ -154,11 +140,6 @@ func runWindow(ctx context.Context, address string, connected <-chan struct{}, u
 						b, _ := json.Marshal(query)
 						window.Eval("window.dispatchEvent(new CustomEvent('yourdesk-siri-site',{detail:" + string(b) + "}))")
 					}
-				})
-			case <-transfers:
-				window.Dispatch(func() {
-					showTransferWindow(window.Window())
-					window.Eval("window.dispatchEvent(new Event('yourdesk-transfer'))")
 				})
 			case <-updates:
 				window.Dispatch(func() {

@@ -4,7 +4,8 @@ package desktop
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Foundation -framework CoreImage -framework Metal -framework CoreGraphics -framework CoreVideo
+#cgo LDFLAGS: -framework Foundation -framework CoreImage -framework Metal -framework CoreGraphics -framework CoreVideo -framework Accelerate
+#import <Accelerate/Accelerate.h>
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
@@ -61,6 +62,33 @@ static int yd_scale_render_frame(void *handle,uintptr_t source,uintptr_t target,
   } @catch(NSException *exception) { return 0; }
  }
 }
+// 工作區依尺寸重用，避免每張配置數 MB。
+typedef struct { void *data; size_t size; } yd_scale_temp;
+static void yd_scale_temp_free(yd_scale_temp *temp) { free(temp->data); temp->data=NULL; temp->size=0; }
+// 通道順序不影響縮圖，RGBA 與 BGRA 共用。單執行緒與分塊並行的時間相近，不另外喚醒執行緒。
+static int yd_scale_cpu(yd_scale_temp *temp,const void *src,int sw,int sh,size_t stride,void *dst,int dw,int dh,size_t dstStride) {
+ vImage_Buffer from={(void *)src,(vImagePixelCount)sh,(vImagePixelCount)sw,stride},to={dst,(vImagePixelCount)dh,(vImagePixelCount)dw,dstStride};
+ vImage_Error need=vImageScale_ARGB8888(&from,&to,NULL,kvImageDoNotTile|kvImageGetTempBufferSize);
+ if (need<0) return 0;
+ if ((size_t)need>temp->size) {
+  yd_scale_temp_free(temp);
+  if (!(temp->data=malloc((size_t)need))) return 0;
+  temp->size=(size_t)need;
+ }
+ return vImageScale_ARGB8888(&from,&to,temp->data,kvImageDoNotTile)==kvImageNoError;
+}
+static int yd_scale_cpu_frame(yd_scale_temp *temp,uintptr_t source,uintptr_t target,int sw,int sh,int dw,int dh) {
+ CVPixelBufferRef from=(CVPixelBufferRef)source,to=(CVPixelBufferRef)target;
+ if (CVPixelBufferLockBaseAddress(from,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return 0;
+ int ok=0;
+ if (CVPixelBufferLockBaseAddress(to,0)==kCVReturnSuccess) {
+  void *src=CVPixelBufferGetBaseAddress(from),*dst=CVPixelBufferGetBaseAddress(to);
+  if (src&&dst) ok=yd_scale_cpu(temp,src,sw,sh,CVPixelBufferGetBytesPerRow(from),dst,dw,dh,CVPixelBufferGetBytesPerRow(to));
+  CVPixelBufferUnlockBaseAddress(to,0);
+ }
+ CVPixelBufferUnlockBaseAddress(from,kCVPixelBufferLock_ReadOnly);
+ return ok;
+}
 */
 import "C"
 import (
@@ -72,23 +100,52 @@ import (
 	"yourdesk/internal/nativeframe"
 )
 
-type metalScaler struct{ context unsafe.Pointer }
+// 只要使用 Metal，GPU 驅動就會在程序內保留約 70 MB，直到停止縮圖。1080p 等級的來源由 vImage
+// 縮圖，畫質相當，單核心 CPU 只多約 1%；來源更大時 CPU 代價倍增，才使用 GPU。
+var cpuScalePixels = 2_500_000
 
-func newGPUScaler() (gpuScaler, error) {
-	context := C.yd_scale_create()
-	if context == nil {
-		return nil, fmt.Errorf("Metal 縮圖器無法初始化")
-	}
-	return &metalScaler{context: context}, nil
+type darwinScaler struct {
+	context unsafe.Pointer // 第一次需要 GPU 時才建立。
+	temp    C.yd_scale_temp
 }
-func (s *metalScaler) Scale(src, dst *image.RGBA) error {
-	if C.yd_scale_render(s.context, (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(src.Bounds().Dx()), C.int(src.Bounds().Dy()), C.int(src.Stride), (*C.uchar)(unsafe.Pointer(&dst.Pix[0])), C.int(dst.Bounds().Dx()), C.int(dst.Bounds().Dy()), C.int(dst.Stride)) == 0 {
+
+func newGPUScaler() (gpuScaler, error) { return &darwinScaler{}, nil }
+
+func (s *darwinScaler) closeGPU() {
+	if s.context != nil {
+		C.yd_scale_close(s.context)
+		s.context = nil
+	}
+}
+
+func (s *darwinScaler) openGPU() error {
+	if s.context == nil {
+		C.yd_scale_temp_free(&s.temp)
+		if s.context = C.yd_scale_create(); s.context == nil {
+			return fmt.Errorf("Metal 縮圖器無法初始化")
+		}
+	}
+	return nil
+}
+
+func (s *darwinScaler) Scale(src, dst *image.RGBA) error {
+	from, to := src.Bounds(), dst.Bounds()
+	if from.Dx()*from.Dy() <= cpuScalePixels {
+		if C.yd_scale_cpu(&s.temp, unsafe.Pointer(&src.Pix[0]), C.int(from.Dx()), C.int(from.Dy()), C.size_t(src.Stride), unsafe.Pointer(&dst.Pix[0]), C.int(to.Dx()), C.int(to.Dy()), C.size_t(dst.Stride)) != 0 {
+			s.closeGPU()
+			return nil
+		}
+	}
+	if err := s.openGPU(); err != nil {
+		return err
+	}
+	if C.yd_scale_render(s.context, (*C.uchar)(unsafe.Pointer(&src.Pix[0])), C.int(from.Dx()), C.int(from.Dy()), C.int(src.Stride), (*C.uchar)(unsafe.Pointer(&dst.Pix[0])), C.int(to.Dx()), C.int(to.Dy()), C.int(dst.Stride)) == 0 {
 		return fmt.Errorf("Metal 縮圖失敗")
 	}
 	return nil
 }
 
-func (s *metalScaler) ScaleFrame(src, reuse image.Image, width, height int) (image.Image, bool, error) {
+func (s *darwinScaler) ScaleFrame(src, reuse image.Image, width, height int) (image.Image, bool, error) {
 	source, ok := src.(*nativeframe.Frame)
 	if !ok {
 		return nil, false, nil
@@ -102,15 +159,33 @@ func (s *metalScaler) ScaleFrame(src, reuse image.Image, width, height int) (ima
 	}
 	target.Invalidate()
 	b := source.Bounds()
-	rendered := C.yd_scale_render_frame(s.context, C.uintptr_t(source.Handle()), C.uintptr_t(target.Handle()), C.int(b.Dx()), C.int(b.Dy()), C.int(width), C.int(height))
+	err := s.render(source.Handle(), target.Handle(), b.Dx(), b.Dy(), width, height)
 	runtime.KeepAlive(source)
 	runtime.KeepAlive(target)
-	if rendered == 0 {
+	if err != nil {
 		if target != reuse {
 			target.Release()
 		}
-		return nil, true, fmt.Errorf("Metal 影格縮圖失敗")
+		return nil, true, err
 	}
 	return target, true, nil
 }
-func (s *metalScaler) Close() { C.yd_scale_close(s.context); s.context = nil }
+
+func (s *darwinScaler) render(source, target uintptr, sw, sh, dw, dh int) error {
+	if sw*sh <= cpuScalePixels && C.yd_scale_cpu_frame(&s.temp, C.uintptr_t(source), C.uintptr_t(target), C.int(sw), C.int(sh), C.int(dw), C.int(dh)) != 0 {
+		s.closeGPU()
+		return nil
+	}
+	if err := s.openGPU(); err != nil {
+		return err
+	}
+	if C.yd_scale_render_frame(s.context, C.uintptr_t(source), C.uintptr_t(target), C.int(sw), C.int(sh), C.int(dw), C.int(dh)) == 0 {
+		return fmt.Errorf("Metal 影格縮圖失敗")
+	}
+	return nil
+}
+
+func (s *darwinScaler) Close() {
+	s.closeGPU()
+	C.yd_scale_temp_free(&s.temp)
+}

@@ -28,8 +28,9 @@ void yd_set_audio_status(const char *json);
 void yd_set_traffic(double tx, double rx, double fps, int render);
 void yd_set_quality(int quality);
 void yd_set_enhancement_status(const char *json);
-void yd_show_close_confirmation(void);
 void yd_set_language(const char *dictionary, const char *language);
+void yd_set_hints_hidden(int hidden);
+void yd_set_theme(int theme);
 */
 import "C"
 import (
@@ -83,6 +84,18 @@ func nativeSetLanguage(dictionary, language string) {
 	C.yd_set_language(data, lang)
 }
 
+func nativeSetHintsHidden(hidden bool) {
+	flag := C.int(0)
+	if hidden {
+		flag = 1
+	}
+	C.yd_set_hints_hidden(flag)
+}
+
+func nativeSetTheme(theme string) {
+	C.yd_set_theme(C.int(map[string]int{"light": 1, "dark": 2}[theme]))
+}
+
 func nativeSetCodecStatus(codec, source, receiver string) {
 	c, s, r := C.CString(codec), C.CString(source), C.CString(receiver)
 	defer C.free(unsafe.Pointer(c))
@@ -100,8 +113,6 @@ func nativeSetAudioStatus(status audioDisplayStatus) {
 	defer C.free(unsafe.Pointer(value))
 	C.yd_set_audio_status(value)
 }
-
-func nativeShowCloseConfirmation() { C.yd_show_close_confirmation() }
 
 func nativeVirtualKeyboardPointerOver() bool { return C.yd_virtual_keyboard_hit() != 0 }
 func nativeTitlebarPopupOpen() bool          { return false }

@@ -57,6 +57,9 @@ func Start(ctx context.Context) {
 	})
 }
 
+// Finished 在啟動時的偵測結束（完成、失敗或取消）後關閉；結果由 Policy 或 Snapshot 取得。
+func Finished() <-chan struct{} { return done }
+
 // StartDeep 重新執行完整平台清單，不覆寫啟動策略，也不允許重複執行。
 func StartDeep() bool {
 	mu.Lock()

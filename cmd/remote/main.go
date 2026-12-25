@@ -31,7 +31,6 @@ import (
 	"yourdesk/internal/rawkey"
 	"yourdesk/internal/signaling"
 	"yourdesk/internal/streamconfig"
-	"yourdesk/internal/superres"
 )
 
 type game struct {
@@ -69,9 +68,13 @@ type game struct {
 	streamRevision                            uint64
 	ml                                        *mlWorker
 	superResolution                           int32
-	mlApplied                                 bool
-	remoteEnhancement                         atomic.Pointer[p2p.EnhancementReport]
-	lastEnhancementStatus                     enhancementDisplayStatus
+	mlApplied, mlNeeded                       bool
+	// 每次詢問引擎都要往返主執行緒。系統事件只在每一輪開頭處理，同一輪共用一次結果。
+	focused               bool
+	deviceScale           float64
+	pointer               pointerReport
+	remoteEnhancement     atomic.Pointer[p2p.EnhancementReport]
+	lastEnhancementStatus enhancementDisplayStatus
 
 	disableKeyMapping               bool
 	preferences                     *viewerPreferenceStore
@@ -151,6 +154,7 @@ func (g *game) toggleFullscreen() {
 }
 
 func (g *game) Update() (err error) {
+	g.focused = ebiten.IsFocused()
 	pollNativePointer()
 	defer func() {
 		connected := g.peer != nil && !g.disconnected && g.peer.Connected()
@@ -240,7 +244,7 @@ func (g *game) Update() (err error) {
 	}
 	// 此組合鍵由本機處理，不把切換組合鍵傳到遠端。
 	fullscreenKey := ebiten.IsKeyPressed(ebiten.KeyF)
-	if !rawInput && ebiten.IsFocused() && fullscreenKey && ebiten.IsKeyPressed(ebiten.KeyShift) && (ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyMeta)) {
+	if !rawInput && g.focused && fullscreenKey && ebiten.IsKeyPressed(ebiten.KeyShift) && (ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyMeta)) {
 		if !g.suppressFullscreenKey {
 			g.toggleFullscreen()
 		}
@@ -264,7 +268,7 @@ func (g *game) Update() (err error) {
 	}
 	// 持續套用本機游標可見狀態，避免輸入文字或焦點切換後被系統隱藏。
 	// 即使 F12 暫停遠端控制，本機游標仍須保持可見。
-	if ebiten.IsFocused() {
+	if g.focused {
 		ebiten.SetCursorMode(ebiten.CursorModeVisible)
 		showNativeCursor()
 	}
@@ -273,7 +277,7 @@ func (g *game) Update() (err error) {
 	}
 	// Only the focused Remote window may control the Host. This prevents a
 	// same-machine smoke test from continuously fighting the local cursor.
-	if !ebiten.IsFocused() || nativeTitlebarPopupOpen() || (virtualKeyboard && nativeVirtualKeyboardPointerOver()) {
+	if !g.focused || nativeTitlebarPopupOpen() || (virtualKeyboard && nativeVirtualKeyboardPointerOver()) {
 		mouseHeld := false
 		for _, down := range g.lastButtons {
 			mouseHeld = mouseHeld || down
@@ -340,12 +344,18 @@ func (g *game) Update() (err error) {
 	px, py := g.pointerPosition()
 	ox, oy, vw, vh := g.viewport(iw, ih)
 	fx, fy := (px-ox)/vw, (py-oy)/vh
-	inside := ebiten.IsFocused() && !toolbarHandled && iw > 0 && ih > 0 && vw > 0 && vh > 0 && px >= ox && px <= ox+vw && py >= oy && py <= oy+vh && py >= float64(g.toolbarHeight()) && fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1
+	inside := g.focused && !toolbarHandled && iw > 0 && ih > 0 && vw > 0 && vh > 0 && px >= ox && px <= ox+vw && py >= oy && py <= oy+vh && py >= float64(g.toolbarHeight()) && fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1
 	fx, fy = math.Max(0, math.Min(1, fx)), math.Max(0, math.Min(1, fy))
-	if inside {
+	_, wheel := ebiten.Wheel()
+	mouseButtons := []ebiten.MouseButton{ebiten.MouseButton0, ebiten.MouseButton1, ebiten.MouseButton2}
+	acting := wheel != 0 // 滾輪不帶位置；按住與放開的同一輪也先送目前位置。
+	for _, b := range mouseButtons {
+		acting = acting || g.lastButtons[b] || ebiten.IsMouseButtonPressed(b)
+	}
+	if inside && g.pointer.due(time.Now(), g.pointerTarget(fx, fy), acting) {
 		_ = g.sendControl(p2p.Control{Type: "move", X: fx, Y: fy})
 	}
-	for _, b := range []ebiten.MouseButton{ebiten.MouseButton0, ebiten.MouseButton1, ebiten.MouseButton2} {
+	for _, b := range mouseButtons {
 		down := ebiten.IsMouseButtonPressed(b)
 		if g.lastButtons[b] != down && (!down || inside) {
 			n := 1 // YourDesk protocol: 1=left, 2=right, 3=middle
@@ -360,8 +370,8 @@ func (g *game) Update() (err error) {
 		}
 	}
 
-	if _, delta := ebiten.Wheel(); delta != 0 && inside {
-		_ = g.sendControl(p2p.Control{Type: "wheel", Delta: delta})
+	if wheel != 0 && inside {
+		_ = g.sendControl(p2p.Control{Type: "wheel", Delta: wheel})
 	}
 	return nil
 }
@@ -415,11 +425,20 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	screen.Fill(color.Black)
 	g.mu.Lock()
 	dirty := g.dirty
-	if g.frame != nil && g.enhancementEnabled && g.superResolution > 0 && (dirty || !g.ml.initialized) {
-		g.ml.submit(g.frame, g.frameDisplay, int(g.superResolution)-1)
+	iw, ih := 0, 0
+	g.mlNeeded = false
+	if g.frame != nil {
+		iw, ih = g.frame.Bounds().Dx(), g.frame.Bounds().Dy()
+		_, _, vw, vh := g.viewport(iw, ih)
+		g.mlNeeded = g.enhancementEnabled && g.superResolution > 0 && (int(vw) > iw || int(vh) > ih)
 	}
-	mlImage := g.ml.current()
-	useML := g.enhancementEnabled && g.superResolution > 0 && mlImage != nil && g.ml.frame != nil && !nativeFullscreenTransitioning()
+	if g.mlNeeded && (dirty || !g.ml.initialized) {
+		g.ml.submit(g.frame, g.frameDisplay, int(g.superResolution)-1)
+	} else if !g.mlNeeded && g.ml.initialized {
+		g.ml.reset() // 放大兩倍再縮小沒有益處；釋放放大後的影格。
+	}
+	mlReady := g.ml.current()
+	useML := g.mlNeeded && mlReady && !nativeFullscreenTransitioning()
 	baseFrame, baseDirty := g.frame, dirty
 	if useML {
 		baseFrame = g.ml.frame
@@ -431,10 +450,6 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	}
 	g.interpolationUsesML = useML
 	g.lastInputMLRevision = g.ml.revision
-	iw, ih := 0, 0
-	if g.frame != nil {
-		iw, ih = g.frame.Bounds().Dx(), g.frame.Bounds().Dy()
-	}
 	// Core ML 只放大真實影格，再交給所選補幀方式；生成幀不再被另一個非同步佇列覆蓋。
 	renderFrame, visualDirty := g.interpolation.frame(baseFrame, g.frameDisplay, baseDirty, viewerInterpolation.Load())
 	if visualDirty && renderFrame != nil {
@@ -504,6 +519,8 @@ func (g *game) drawFrame(screen viewerCanvas) {
 // 尚未開啟或等待重連。介面在 2 秒後會強制終止。
 func (g *game) exitWhenAsked(quit <-chan struct{}) {
 	<-quit
+	// 與通知被控端同時進行；兩者依序執行，最壞會超過介面的時限而來不及卸載。
+	go clipboard.ReleaseOffers()
 	g.mu.RLock()
 	connection := g.connection
 	g.mu.RUnlock()
@@ -512,6 +529,7 @@ func (g *game) exitWhenAsked(quit <-chan struct{}) {
 	if connection != nil {
 		_ = connection.CloseAndWait(ctx)
 	}
+	clipboard.ReleaseOffers()
 	os.Exit(0)
 }
 
@@ -523,13 +541,6 @@ func (g *game) announceFirstFrame() {
 	}
 }
 
-// 繪圖與輸入共用同一個等比例區域，黑邊不傳送遠端點擊。
-func imageViewport(w, h, iw, ih int) (float64, float64, float64, float64) {
-	// 最多以來源像素 1:1 顯示；較大的視窗保留黑邊，不放大影像。
-	scale := math.Min(1, math.Min(float64(max(1, w))/float64(max(1, iw)), float64(max(1, h))/float64(max(1, ih))))
-	vw, vh := math.Max(1, math.Floor(float64(max(1, iw))*scale)), math.Max(1, math.Floor(float64(max(1, ih))*scale))
-	return math.Floor((float64(w) - vw) / 2), math.Floor((float64(h) - vh) / 2), vw, vh
-}
 func (g *game) Layout(outW, outH int) (int, int) {
 	w, h := g.LayoutF(float64(outW), float64(outH))
 	return int(w), int(h)
@@ -635,7 +646,6 @@ func main() {
 		fatal(fmt.Errorf("縮圖著色器初始化失敗：%w", err))
 	}
 	defer scaler.Close()
-	superres.StartProbe()
 	ml := newMLWorker()
 	defer ml.Close()
 	enhancer, enhanceErr := newFSRScaler()
@@ -673,6 +683,7 @@ func main() {
 		g.mu.RLock()
 		connection := g.connection
 		g.mu.RUnlock()
+		go clipboard.ReleaseOffers()
 		if connection != nil {
 			shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -681,6 +692,7 @@ func main() {
 				slog.Warn("遠端顯示 結束清理逾時，停止等待背景工作", "error", err)
 			}
 		}
+		clipboard.ReleaseOffers() // 等候上面的卸載，包含期間才掛載的清單；清理逾時也一樣。
 	}()
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -739,6 +751,7 @@ func max(a, b int) int {
 }
 func fatal(err error) {
 	if quitRequested.Load() {
+		clipboard.ReleaseOffers()
 		os.Exit(0)
 	}
 	message := "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。"
@@ -757,6 +770,7 @@ func fatal(err error) {
 	}
 	emitUIEvent("error", message)
 	fmt.Fprintln(os.Stderr, "yourdesk-remote:", err)
+	clipboard.ReleaseOffers()
 	os.Exit(1)
 }
 
@@ -781,6 +795,7 @@ var commonKeys = map[ebiten.Key]string{
 // Ebitengine 同時將游標座標轉換至此座標空間，維持點擊與黑邊一致。
 func (g *game) LayoutF(outW, outH float64) (float64, float64) {
 	scale := ebiten.Monitor().DeviceScaleFactor()
+	g.deviceScale = scale
 	g.viewWidth = max(1, int(math.Ceil(outW*scale)))
 	g.viewHeight = max(1, int(math.Ceil(outH*scale)))
 	return float64(g.viewWidth), float64(g.viewHeight)

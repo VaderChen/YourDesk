@@ -48,6 +48,8 @@ type windowsTitlebarState struct {
 	Title            string                   `json:"title"`
 	Strings          map[string]string        `json:"strings"`
 	Language         string                   `json:"language"`
+	HideHints        bool                     `json:"hideHints"`
+	Theme            string                   `json:"theme"`
 	Crop             int                      `json:"crop"`
 	CropMessage      string                   `json:"cropMessage"`
 	Mode             int                      `json:"mode"`
@@ -330,6 +332,16 @@ func nativeSetAudioStatus(status audioDisplayStatus) {
 	winChrome.state.Audio = status
 	winChrome.mu.Unlock()
 }
+func nativeSetHintsHidden(hidden bool) {
+	winChrome.mu.Lock()
+	winChrome.state.HideHints = hidden
+	winChrome.mu.Unlock()
+}
+func nativeSetTheme(theme string) {
+	winChrome.mu.Lock()
+	winChrome.state.Theme = theme
+	winChrome.mu.Unlock()
+}
 func nativeSetLanguage(dictionary, language string) {
 	if language == "auto" {
 		var locale [128]C.char
@@ -364,9 +376,6 @@ func nativeSetLanguage(dictionary, language string) {
 	winChrome.state.Strings = values
 	winChrome.state.Language = language
 	winChrome.mu.Unlock()
-}
-func nativeShowCloseConfirmation() {
-	windowsDispatch(func(w webview.WebView) { w.Eval("window.showCloseConfirmation()") })
 }
 
 func nativeShowVirtualKeyboard(payload string) bool {

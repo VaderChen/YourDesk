@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"yourdeskandroid/core/internal/peertransport"
 	"yourdeskandroid/core/internal/signaling"
@@ -26,6 +27,12 @@ type transportOffer struct {
 	Secret  string             `json:"secret,omitempty"`
 }
 
+// 畫面、聲音與檔案都走資料通道，不使用 RTP。不指定時 pion 會為每條連線啟動 RTP 的重傳與報告工作，
+// 即使沒有媒體也每秒喚醒 12 次；桌面版與 Android 都不需要。
+func newAPI(settings webrtc.SettingEngine) *webrtc.API {
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithInterceptorRegistry(&interceptor.Registry{}))
+}
+
 func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
 	link, err := peertransport.Open(ctx, mode, host, offer)
 	if err != nil {
@@ -36,7 +43,7 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 	// ICE 啟動 mDNS 失敗後不會關閉已開啟的 socket。
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	if link == nil {
-		pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(connectionConfig(signal))
+		pc, err := newAPI(settings).NewPeerConnection(connectionConfig(signal))
 		return pc, nil, err
 	}
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -45,7 +52,7 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 	settings.SetReceiveMTU(65535)
 	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: link})
 	settings.SetICEUDPMux(mux)
-	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	pc, err := newAPI(settings).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		mux.Close()
 		return nil, nil, err

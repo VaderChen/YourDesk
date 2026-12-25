@@ -16,6 +16,7 @@ func TestSharedSourcesMatchDesktop(t *testing.T) {
 	}
 	for _, name := range []string{
 		"p2p/command_deadline.go",
+		"p2p/gather.go",
 		"security/local_secret.go",
 		"security/pairing.go",
 		"security/signal_http.go",

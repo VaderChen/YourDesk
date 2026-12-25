@@ -28,7 +28,7 @@ type redrawState struct {
 	view, frame     image.Point
 	enhancement     bool
 	superResolution int32
-	animated        bool // 補幀、Core ML、裁切與全螢幕動畫自行隨時間變化。
+	animated        bool // 補幀、裁切與全螢幕動畫自行隨時間變化。
 }
 
 type redrawGate struct {
@@ -62,8 +62,8 @@ func (g *game) redrawNeeded(now time.Time) bool {
 		visible: nativeWindowVisible(), mode: g.mode, fit: viewerFitWindow.Load(), fullscreen: g.isFullscreen(), toolbar: g.toolbarHeight(),
 		view: image.Pt(g.viewWidth, g.viewHeight), frame: frame,
 		enhancement: g.enhancementEnabled, superResolution: g.superResolution,
-		animated: viewerInterpolation.Load() || g.enhancementEnabled && g.superResolution > 0 || g.crop.visible() || nativeFullscreenTransitioning(),
-	}, dirty)
+		animated: viewerInterpolation.Load() || g.crop.visible() || nativeFullscreenTransitioning(),
+	}, dirty || g.ml != nil && g.ml.busy())
 }
 
 // followWhileHidden 回報本輪是否因看不到視窗而不繪製。

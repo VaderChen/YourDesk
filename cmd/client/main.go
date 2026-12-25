@@ -14,15 +14,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"yourdesk/internal/applaunch"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/autostart"
 	"yourdesk/internal/clientui"
+	"yourdesk/internal/clipboard"
 	"yourdesk/internal/deviceid"
 	"yourdesk/internal/filetransfer"
 	"yourdesk/internal/hardwareprobe"
 	"yourdesk/internal/hostguard"
 	"yourdesk/internal/hostsession"
 	"yourdesk/internal/optimization"
+	"yourdesk/internal/p2p"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/prelogin"
 	"yourdesk/internal/runtimeenv"
@@ -32,6 +35,7 @@ import (
 )
 
 func main() {
+	os.Args = applaunch.Resolve(os.Args)
 	if len(os.Args) > 1 && os.Args[1] == "--files-window" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -229,6 +233,7 @@ func main() {
 			}
 			authlog.Event("parent-pipe-closed", nil)
 			stop()
+			go clipboard.ReleaseOffers() // 其他清理卡住時也先卸載，避免貼上中的檔案被截斷。
 			// 擷取驅動若無法配合取消，也不允許 Host 永久殘留。
 			time.Sleep(5 * time.Second)
 			os.Exit(0)
@@ -263,6 +268,7 @@ func main() {
 	defer releaseHost()
 	fmt.Println(`YOURDESK_UI_EVENT {"event":"host-ready"}`)
 	defer filetransfer.DiscardUploads()
+	defer clipboard.ReleaseOffers()
 	filesAvailable := filetransfer.Available()
 	ctx = signaling.WithHostCapabilities(ctx, signaling.HostCapabilities{Schema: 1, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: clientui.ApplicationVersion(), Desktop: !headless, Terminal: terminal.Available(), Files: &filesAvailable, Clipboard: !headless})
 	options := hostsession.Options{Headless: headless, Version: clientui.ApplicationVersion(), Transport: peertransport.Mode(*transport), Display: *display, FPS: *fps, Quality: *quality, Codec: *codec, CodecGoal: optimization.Goal(*codecGoal)}
@@ -321,7 +327,8 @@ func main() {
 		}
 		// 剛服務完一次連線就立即重新註冊，對方關閉視窗後馬上再連不必等待；
 		// 其他情況維持間隔，避免伺服器異常時持續重試。
-		if served.Swap(false) {
+		// 換網路已經過連續兩次確認，也不必再等；新網路若連不上，會改回原本的間隔。
+		if served.Swap(false) || errors.Is(err, p2p.ErrNetworkChanged) {
 			continue
 		}
 		select {

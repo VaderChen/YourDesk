@@ -9,6 +9,19 @@
   const locale = /^zh/i.test(requested || '') ? 'zh-Hant' : /^ja/i.test(requested || '') ? 'ja' : /^ko/i.test(requested || '') ? 'ko' : 'en';
   const t = (key,values={}) => Object.entries(values).reduce((text,[name,value]) => text.replaceAll('{' + name + '}',String(value)),dictionaries[locale][key] || dictionaries.en[key] || key);
   document.documentElement.lang = locale;
+  // 「介面風格」指定明亮或暗調時，樣式表的系統外觀條件改依設定判斷；其他值跟隨系統。
+  const schemeRules=new Map(),applyTheme=theme=>{
+   for(const sheet of document.styleSheets)for(const rule of sheet.cssRules)if(rule.media?.mediaText.includes('prefers-color-scheme'))schemeRules.set(rule,rule.media.mediaText);
+   for(const [rule,text] of schemeRules)rule.media.mediaText=theme==='dark'?'all':theme==='light'?'not all':text;
+   document.documentElement.style.colorScheme=theme==='dark'||theme==='light'?theme:'';
+  };
+  if(settings.get('theme'))applyTheme(settings.get('theme'));
+  // 關閉「顯示使用提示」後不顯示說明泡泡；只有名稱被截斷時才保留，否則無從看到完整名稱。
+  const hints = settings.get('hints') !== '0';
+  const setHint = (button,text,full='',label=button) => {
+    if(hints){button.title=text;return;}
+    if(full)button.addEventListener('pointerenter',()=>{button.title=label.scrollWidth>label.clientWidth?full:'';});
+  };
   for (const element of document.querySelectorAll('[data-text]')) element.textContent = t(element.dataset.text);
   document.title = (settings.get('name') || 'YourDesk') + ' · ' + t('title'); $('files-title').textContent = document.title;
   const state = {closed:false,closing:false,initializing:true,connected:true,reconnected:false,path:'',selected:new Set(),anchor:null,entries:[],next:-1,listing:false,generation:0,queue:[],batch:0,running:false,cancelPassInstance:'',scanning:false,mutating:false,deleteTarget:null,download:{state:'idle',pending:false,generation:0,path:'',received:0,total:0}};
@@ -125,14 +138,14 @@
   function renderList() {
     const body=$('files-list'); body.replaceChildren();
     const parentRow=document.createElement('tr'),parentCell=document.createElement('td'),parentButton=document.createElement('button');
-    parentRow.dataset.parent='true';parentCell.colSpan=3;parentButton.type='button';parentButton.className='entry-button';parentButton.textContent='..';parentButton.title=t('up');parentButton.setAttribute('aria-label','.. · '+t('up'));
+    parentRow.dataset.parent='true';parentCell.colSpan=3;parentButton.type='button';parentButton.className='entry-button';parentButton.textContent='..';setHint(parentButton,t('up'));parentButton.setAttribute('aria-label','.. · '+t('up'));
     parentButton.addEventListener('click',()=>{if(parentPath!==null)void list(parentPath);});
     parentCell.append(parentButton);parentRow.append(parentCell);body.append(parentRow);
     for(const entry of state.entries) {
       const displayName=entry.root===true&&entry.displayName?entry.displayName:entry.name;
       const row=document.createElement('tr'), cell=document.createElement('td'), wrap=document.createElement('div'),check=document.createElement('input'), button=document.createElement('button'), icon=document.createElement('span'), label=document.createElement('bdi');
       row.dataset.path=entry.path;wrap.className='entry-cell';check.type='checkbox';check.className='entry-check';check.checked=state.selected.has(entry.path);check.setAttribute('aria-label',t('selectEntry',{name:displayName}));
-      button.type='button';button.className='entry-button';button.title=displayName+(entry.directory?' · '+t('folderHint'):'');
+      button.type='button';button.className='entry-button';setHint(button,displayName+(entry.directory?' · '+t('folderHint'):''),displayName,label);
       icon.className='entry-icon '+(entry.directory?'entry-icon-folder':'entry-icon-file');icon.setAttribute('aria-hidden','true');label.className='entry-name';label.textContent=displayName;
       button.append(icon,label);wrap.append(check,button);cell.append(wrap);row.append(cell);
       const size=document.createElement('td'),modified=document.createElement('td'),date=new Date(entry.modified);
@@ -367,11 +380,11 @@
       if(!out||typeof out.path!=='string'||!out.path||typeof out.parent!=='string'||!Array.isArray(out.entries)||out.entries.length>256||!Number.isSafeInteger(out.nextOffset))throw new F.FileError('invalidReply');
       destination.path=out.path;destination.parent=out.parent;destination.next=out.nextOffset;$('destination-path').value=out.path;
       const list=$('destination-list');if(!append){
-        list.replaceChildren();const up=document.createElement('button');up.type='button';up.textContent='..';up.title=t('up');up.disabled=!out.parent;up.addEventListener('click',()=>void loadDestination(out.parent));list.append(up);
+        list.replaceChildren();const up=document.createElement('button');up.type='button';up.textContent='..';setHint(up,t('up'));up.disabled=!out.parent;up.addEventListener('click',()=>void loadDestination(out.parent));list.append(up);
       }
       for(const entry of out.entries){
         if(typeof entry.name!=='string'||typeof entry.path!=='string')throw new F.FileError('invalidReply');
-        const button=document.createElement('button');button.type='button';button.textContent=entry.name;button.title=entry.path;button.addEventListener('click',()=>void loadDestination(entry.path));list.append(button);
+        const button=document.createElement('button');button.type='button';button.textContent=entry.name;setHint(button,entry.path,entry.path);button.addEventListener('click',()=>void loadDestination(entry.path));list.append(button);
       }
       $('destination-more').hidden=out.nextOffset<0;
     }catch(error){if(generation===destination.generation)$('destination-error').textContent=t('destinationFailed');}

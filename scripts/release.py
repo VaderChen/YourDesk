@@ -263,7 +263,9 @@ def mac_bundle(folder, version):
         shutil.copy2(folder / name, frameworks / name)
     numeric = version.split(' build ')[0]
     info = dict(CFBundleIdentifier='com.yourdesk.desktop', CFBundleName='YourDesk',
-                CFBundleDisplayName='YourDesk', CFBundleExecutable='YourDesk', CFBundlePackageType='APPL',
+                CFBundleDisplayName='YourDesk', CFBundlePackageType='APPL',
+                # 直接啟動 Client。先開啟動器再以 exec 換成 Client，選單列會認不得這個程序，圖示永遠不出現。
+                CFBundleExecutable='yourdesk-client', LSEnvironment={'YOURDESK_APP_LAUNCH': '1'},
                 LSUIElement=True,  # 主視窗安裝選單後才登記到 Dock，避免子程序啟動時閃現。
                 CFBundleShortVersionString=numeric, CFBundleVersion=numeric + '.' + version[-4:],
                 CFBundleGetInfoString=version, NSHighResolutionCapable=True, LSMinimumSystemVersion=macos_build.MINIMUM_VERSION,

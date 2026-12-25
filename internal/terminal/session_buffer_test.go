@@ -20,22 +20,22 @@ func TestOutputAcknowledgementAndResponseOwnership(t *testing.T) {
 	s := testOutputSession()
 	initial := bytes.Repeat([]byte{'a'}, 8192)
 	s.appendOutput(initial)
-	first, err := s.readOutput(0)
+	first, err := s.readOutput(0, outputChunk)
 	if err != nil || first.Sequence != 1 || !bytes.Equal(first.Data, initial[:4096]) {
 		t.Fatal("invalid first output", err)
 	}
-	retry, err := s.readOutput(0)
+	retry, err := s.readOutput(0, outputChunk)
 	if err != nil || retry.Sequence != first.Sequence || !bytes.Equal(retry.Data, first.Data) || s.bufferedOutput() != 4096 {
 		t.Fatal("retry consumed unacknowledged output", err)
 	}
-	if _, err := s.readOutput(2); err == nil || s.bufferedOutput() != 4096 {
+	if _, err := s.readOutput(2, outputChunk); err == nil || s.bufferedOutput() != 4096 {
 		t.Fatal("future acknowledgement changed output")
 	}
 	s.appendOutput(bytes.Repeat([]byte{'b'}, 8192))
 	s.ended = true
 	s.failure = "closed"
 	for s.bufferedOutput() > 0 {
-		out, err := s.readOutput(s.sequence)
+		out, err := s.readOutput(s.sequence, outputChunk)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +45,7 @@ func TestOutputAcknowledgementAndResponseOwnership(t *testing.T) {
 			t.Fatalf("wire response changed: %s / %s", got, want)
 		}
 	}
-	final, err := s.readOutput(s.sequence)
+	final, err := s.readOutput(s.sequence, outputChunk)
 	if err != nil || final.Data != nil || !final.Ended || !bytes.Equal(first.Data, initial[:4096]) {
 		t.Fatal("drain or retained response ownership changed", err)
 	}
@@ -64,7 +64,7 @@ func TestOutputInterleavedWritesRemainBoundedAndOrdered(t *testing.T) {
 			expected = append(expected, data...)
 		}
 		if i%3 != 0 || len(expected) > 250*1024 {
-			out, err := s.readOutput(s.sequence)
+			out, err := s.readOutput(s.sequence, outputChunk)
 			n := min(len(expected), 4096)
 			if err != nil || !bytes.Equal(out.Data, expected[:n]) {
 				t.Fatalf("output reordered at %d: %v", i, err)

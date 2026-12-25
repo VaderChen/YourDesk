@@ -21,7 +21,7 @@ const (
 	maxLogBytes    = 5 << 20
 	maxEventBytes  = 64 << 10
 	maxQueuedBytes = 4 << 20
-	gateInterval   = 250 * time.Millisecond
+	gateInterval   = time.Second // 每個程序都持續檢查，不宜過密；切換開關的程序本身立即生效。
 )
 
 type gateState struct{ enabled bool }
@@ -274,13 +274,16 @@ func (l *logger) run() {
 			_ = l.sink.Close()
 		}
 	}()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	var flush <-chan time.Time // 有尚未落盤的紀錄才計時，未開啟除錯時不喚醒。
 	for {
+		if l.dirty && flush == nil {
+			flush = time.After(time.Second)
+		}
 		select {
 		case <-l.stop:
 			return
-		case <-ticker.C:
+		case <-flush:
+			flush = nil
 			l.sync()
 		case r := <-l.queue:
 			l.queuedBytes.Add(-int64(len(r.data)))

@@ -27,6 +27,7 @@ func TestFilesWindowRebindsOnlyAuthenticatedSameTarget(t *testing.T) {
 	t.Cleanup(func() { input.Close(); waitProcessInput(t, input.stopped) })
 	window := &process{kind: "files-window", fileOwner: old, stdin: input, done: make(chan struct{})}
 	s := &server{children: map[string]*process{"viewer:one": remote, "files-window:one:old": window}, token: "local-test-token", origin: "http://127.0.0.1:1234", library: Library{Sites: []Site{{ID: "one", Name: "測試 <站台>"}}}}
+	s.preferences.DisableHints, s.preferences.Theme = true, "dark"
 	w := httptest.NewRecorder()
 	s.openFilesWindow(w, httptest.NewRequest("POST", "/api/files/window", strings.NewReader(`{"session":"viewer:one"}`)))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"reused":true`) {
@@ -41,6 +42,10 @@ func TestFilesWindowRebindsOnlyAuthenticatedSameTarget(t *testing.T) {
 		if err := json.Unmarshal(data, &message); err != nil {
 			t.Fatal(err)
 		}
+		// 視窗端會再檢查一次網址；新增欄位時兩邊必須一致，否則視窗打不開。
+		if _, _, err := parseFilesAddress(message.URL); err != nil {
+			t.Fatalf("視窗端拒絕主程式產生的網址：%v", err)
+		}
 		u, err := url.Parse(message.URL)
 		if err != nil {
 			t.Fatal(err)
@@ -51,6 +56,9 @@ func TestFilesWindowRebindsOnlyAuthenticatedSameTarget(t *testing.T) {
 		}
 		if message.Event != "files-session" || fragment.Get("instance") != "new" || fragment.Get("session") != "viewer:one" || fragment.Get("token") != s.token {
 			t.Fatal("wrong session message")
+		}
+		if fragment.Get("hints") != "0" || fragment.Get("theme") != "dark" {
+			t.Fatal("檔案視窗沒有收到使用提示與介面風格的設定")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no rebind message")

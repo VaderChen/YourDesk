@@ -50,26 +50,29 @@ func commandSession(ctx context.Context, sig *signaling.Client, options Options)
 	}()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	for {
+	for !peer.Connected() {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-peer.Done():
 			return nil
 		case <-ticker.C:
-			if peer.Connected() {
-				if !connected {
-					connected = true
-					if options.OnState != nil {
-						options.OnState("connected")
-					}
-					fmt.Printf("YOURDESK_UI_EVENT {\"event\":\"host-connected\",\"session\":%d}\n", generation)
-				}
-				// 桌面 Viewer 即使跳過 Server 查詢，仍會從已驗證的 P2P 通道收到能力限制。
-				if !peer.FilesOnly() {
-					_ = peer.SendControl(p2p.Control{Type: "desktop-unavailable"})
-				}
-			}
 		}
 	}
+	ticker.Stop()
+	connected = true
+	if options.OnState != nil {
+		options.OnState("connected")
+	}
+	fmt.Printf("YOURDESK_UI_EVENT {\"event\":\"host-connected\",\"session\":%d}\n", generation)
+	// 桌面 Viewer 即使跳過 Server 查詢，仍會從已驗證的 P2P 通道收到能力限制。
+	// 控制通道可靠且依序；尚未開啟時會先排隊，因此只需送出一次。
+	if !peer.FilesOnly() {
+		_ = peer.SendControl(p2p.Control{Type: "desktop-unavailable"})
+	}
+	select {
+	case <-ctx.Done():
+	case <-peer.Done():
+	}
+	return nil
 }

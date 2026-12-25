@@ -28,8 +28,15 @@ async function startShell(){
   }
  }catch(e){if(!closed)fail(e);}
 }
-let writes=Promise.resolve();
-function send(bytes){writes=writes.then(async()=>{for(let i=0;i<bytes.length;i+=2048){if(!active)return;await call('write',{data:btoa(String.fromCharCode(...bytes.slice(i,i+2048)))});}}).catch(fail);}
+// 等待前一次往返時累積的輸入合併送出；逐鍵往返會讓延遲高的行動網路愈打愈慢。
+let typed=[],writing=false;
+async function send(bytes){
+ for(const byte of bytes)typed.push(byte);
+ if(writing)return;
+ writing=true;
+ try{while(typed.length&&active)await call('write',{data:btoa(String.fromCharCode(...typed.splice(0,2048)))});}
+ catch(e){fail(e);}finally{writing=false;}
+}
 term.onData(data=>{if(active)send(new TextEncoder().encode(data));});term.onBinary(data=>{if(active)send(Uint8Array.from(data,c=>c.charCodeAt(0)&255));});
 // 原生 WebView 因鍵盤改變高度時，也必須更新先前設定的 body 高度。
 const resizeViewport=()=>{const h=Math.min(window.visualViewport?.height||window.innerHeight,window.innerHeight);document.body.style.height=h+'px';fit.fit();if(active)call('resize',size()).catch(fail);};

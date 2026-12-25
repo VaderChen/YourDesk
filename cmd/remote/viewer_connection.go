@@ -201,8 +201,11 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 			recovery.request()
 			return
 		}
-		if g.displayKnown && (f.Display != g.display || (g.displayPending && !f.Keyframe)) {
+		if skip, missed := g.skipDisplayFrame(f.Frame); skip {
 			g.mu.Unlock()
+			if missed {
+				recovery.request()
+			}
 			return
 		}
 		if f.Keyframe {

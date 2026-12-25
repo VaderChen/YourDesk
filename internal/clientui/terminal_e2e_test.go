@@ -103,12 +103,13 @@ func TestTerminalBrowserEndToEnd(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", app.api)
 	mux.Handle("/", http.FileServer(http.FS(web)))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'")
 		mux.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
-	app.origin = srv.URL
+	app.origin = "http://" + srv.Listener.Addr().String() // 須在接受要求前設定，與正式啟動順序相同。
+	srv.Start()
 	script, _ := filepath.Abs("../../scripts/smoke-terminal-e2e.cjs")
 	cmd := exec.CommandContext(ctx, "node", script)
 	cmd.Env = append(os.Environ(), "YOURDESK_TERMINAL_TEST_URL="+srv.URL)

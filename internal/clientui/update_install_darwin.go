@@ -181,6 +181,7 @@ agent="com.yourdesk.prelogin.agent"
 service_stopped=0
 app_changed=0
 service_changed=0
+can_watch=0
 start_service() {
  /bin/launchctl print "system/$daemon" >/dev/null 2>&1 || /bin/launchctl bootstrap system "/Library/LaunchDaemons/$daemon.plist" || return 1
  if [ "$uid" -ne 0 ]; then
@@ -204,6 +205,22 @@ open_app() {
  else
   /usr/bin/open "$target"
  fi
+}
+# open 成功只代表系統接受啟動要求；新版可能立即結束。持續執行 5 秒才算更新完成，之前保留舊版備份。
+# 以開啟中的檔案判斷，不比對程序清單的文字；ps 會改寫中文路徑。
+app_running() { [ -n "$(/usr/sbin/lsof -t -- "$target"/Contents/MacOS/* 2>/dev/null)" ]; }
+wait_app() {
+ [ "$can_watch" = 1 ] || return 0
+ attempts=0
+ healthy=0
+ while [ "$attempts" -lt 30 ]; do
+  if app_running; then
+   healthy=$((healthy+1)); [ "$healthy" -le 5 ] || return 0
+  elif [ "$healthy" -gt 0 ]; then return 1
+  fi
+  attempts=$((attempts+1)); sleep 1
+ done
+ return 1
 }
 stop_service() {
  if /bin/launchctl print "system/$daemon" >/dev/null 2>&1; then /bin/launchctl bootout "system/$daemon" || return 1; fi
@@ -241,6 +258,8 @@ if [ "$service" = 1 ]; then
  [ -d "$service_app" ] && [ ! -L "$service_root" ] && [ ! -L "$service_app" ] || fail "Invalid service installation"
  [ ! -e "$service_backup" ] || fail "Previous service recovery is pending"
 fi
+# 查得到仍在執行的舊版，才用同一方法檢查新版；避免查詢失效時把正常的更新還原。
+if app_running; then can_watch=1; fi
 : > "$stage/ready"
 i=0
 while kill -0 "$parent" 2>/dev/null; do
@@ -266,9 +285,11 @@ if [ "$service" = 1 ]; then
  start_service || fail "Cannot restart service"
  wait_service || fail "Service health check failed"
  open_app || fail "Cannot launch new app"
+ wait_app || fail "New app did not keep running"
  /bin/rm -rf "$service_backup"
 else
  open_app || fail "Cannot launch new app"
+ wait_app || fail "New app did not keep running"
 fi
 /bin/rm -rf "$stage"
 `

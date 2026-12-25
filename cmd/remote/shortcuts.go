@@ -32,7 +32,7 @@ func (g *game) windowShortcut(raw bool) int {
 		g.localShortcut = 0
 		return action
 	}
-	if (raw && g.rawActive) || !ebiten.IsFocused() {
+	if (raw && g.rawActive) || !g.focused {
 		return 0
 	}
 	var mods uint64

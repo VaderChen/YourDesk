@@ -57,31 +57,3 @@ func ProbeHardwareJPEG() JPEGCapabilities {
 	jpegCached = &result
 	return result
 }
-
-func SelectJPEGEncoder(requested Codec) Selection {
-	if requested == CodecHardwareJPEG {
-		c := ProbeHardwareJPEG()
-		if c.Encode {
-			return Selection{Requested: requested, Selected: CodecHardwareJPEG, Backend: c.Backend, Hardware: true, Detail: c.Detail}
-		}
-		return Selection{Requested: requested, Selected: CodecSoftwareJPEG, Backend: preferredSoftwareJPEGBackend, Detail: "硬體 JPEG probe 失敗，退回軟體 JPEG"}
-	}
-	if requested == CodecAuto {
-		c := ProbeHardwareJPEG()
-		if c.Encode {
-			return Selection{Requested: requested, Selected: CodecHardwareJPEG, Backend: c.Backend, Hardware: true, Detail: c.Detail}
-		}
-	}
-	return Selection{Requested: requested, Selected: CodecSoftwareJPEG, Backend: preferredSoftwareJPEGBackend, Detail: "使用軟體 JPEG"}
-}
-
-func SelectJPEGDecoder(requested string) DecoderSelection {
-	if requested == "software" {
-		return DecoderSelection{Hardware: false, Backend: "software", Codec: CodecSoftwareJPEG, Probed: true, Detail: "明確指定軟體 JPEG 解碼"}
-	}
-	c := ProbeHardwareJPEG()
-	if c.Decode {
-		return DecoderSelection{Hardware: true, Backend: c.Backend, Codec: CodecHardwareJPEG, Probed: true, Detail: c.Detail}
-	}
-	return DecoderSelection{Hardware: false, Backend: "software", Codec: CodecSoftwareJPEG, Probed: true, Detail: "硬體 JPEG decoder probe 失敗，退回軟體"}
-}

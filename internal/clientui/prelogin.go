@@ -160,6 +160,7 @@ func (s *server) handlePrelogin(w http.ResponseWriter, r *http.Request) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.preloginBusy = false
+		s.trayChange()
 		if err != nil {
 			s.preloginMessage = err.Error()
 		} else {

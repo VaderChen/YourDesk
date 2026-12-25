@@ -1,7 +1,6 @@
 package clipboard
 
 import (
-	"archive/tar"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -21,10 +20,11 @@ const pullReadSize = 256 * 1024
 
 // 項目資訊與內容分開傳送；offset 只在來源端使用，不接受遠端提供路徑。
 type pullEntry struct {
-	Name      string `json:"name"`
-	Size      int64  `json:"size"`
-	Directory bool   `json:"directory,omitempty"`
-	offset    int64
+	Name      string   `json:"name"`
+	Size      int64    `json:"size"`
+	Directory bool     `json:"directory,omitempty"`
+	offset    int64    // 在快照檔中的位置；clone 有值時不使用。
+	clone     *os.File // 檔案系統的瞬間副本。
 }
 type pullSnapshot struct {
 	id       string
@@ -33,6 +33,23 @@ type pullSnapshot struct {
 	entries  []pullEntry
 	last     time.Time
 }
+
+func (s *pullSnapshot) readAt(entry pullEntry, p []byte, offset int64) (int, error) {
+	if entry.clone != nil {
+		return entry.clone.ReadAt(p, offset)
+	}
+	return s.file.ReadAt(p, entry.offset+offset)
+}
+
+func (s *pullSnapshot) close() {
+	closeTemporary(s.file)
+	for _, entry := range s.entries {
+		if entry.clone != nil {
+			closeTemporary(entry.clone)
+		}
+	}
+}
+
 type pullResult struct {
 	data []byte
 	err  error
@@ -85,8 +102,7 @@ func (s *Sync) closePull() {
 	}
 	p.Lock()
 	for _, v := range p.snapshots {
-		v.file.Close()
-		os.Remove(v.file.Name())
+		v.close()
 	}
 }
 func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) error {
@@ -108,8 +124,7 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	// 舊快照仍供正在貼上的讀取使用；閒置十分鐘後回收，不因截圖取消傳輸。
 	for id, v := range p.snapshots {
 		if v != snap && time.Since(v.last) > 10*time.Minute {
-			v.file.Close()
-			os.Remove(v.file.Name())
+			v.close()
 			delete(p.snapshots, id)
 		}
 	}
@@ -120,33 +135,18 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	p.Unlock()
 	var err error
 	if snap == nil {
-		file, _, err := prepareTree(ctx, paths, func() { s.sendProgress.Add(1) })
+		created, err := prepareTree(ctx, paths, func() { s.sendProgress.Add(1) })
 		if err != nil {
 			return err
 		}
 		keep := false
 		defer func() {
 			if !keep {
-				file.Close()
-				os.Remove(file.Name())
+				created.close()
 			}
 		}()
-		snap = &pullSnapshot{id: pullID(), revision: revision, file: file, last: time.Now()}
-		r := tar.NewReader(file)
-		for {
-			h, e := r.Next()
-			if e == io.EOF {
-				break
-			}
-			if e != nil {
-				return e
-			}
-			off, e := file.Seek(0, io.SeekCurrent)
-			if e != nil {
-				return e
-			}
-			snap.entries = append(snap.entries, pullEntry{Name: h.Name, Size: h.Size, Directory: h.Typeflag == tar.TypeDir, offset: off})
-		}
+		snap = created
+		snap.id, snap.revision, snap.last = pullID(), revision, time.Now()
 		if err := validatePullEntries(snap.entries); err != nil {
 			return err
 		}
@@ -202,12 +202,18 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	return nil
 }
 func (o *pullOffer) read(index int, offset int64, out []byte) (int, error) {
+	n, _, err := o.fetch(index, offset, out)
+	return n, err
+}
+
+// fetch 另外回傳第一個與最後一個分塊的抵達間隔，供呼叫端估計網路餘裕。
+func (o *pullOffer) fetch(index int, offset int64, out []byte) (int, time.Duration, error) {
 	o.last.Store(time.Now().UnixNano())
 	if index < 0 || index >= len(o.entries) || o.entries[index].Directory || offset < 0 {
-		return 0, os.ErrInvalid
+		return 0, 0, os.ErrInvalid
 	}
 	if offset >= o.entries[index].Size {
-		return 0, io.EOF
+		return 0, 0, io.EOF
 	}
 	n := len(out)
 	if n > pullReadSize {
@@ -217,7 +223,7 @@ func (o *pullOffer) read(index int, offset int64, out []byte) (int, error) {
 		n = int(o.entries[index].Size - offset)
 	}
 	if n == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	s := o.s
 	id := pullID()
@@ -229,24 +235,28 @@ func (o *pullOffer) read(index int, offset int64, out []byte) (int, error) {
 	ctx, cancel := context.WithTimeout(s.clipCtx, 45*time.Second)
 	defer cancel()
 	if err := s.sendPacket(ctx, packet{Type: "pull-read", ID: id, Offer: o.id, Index: index, Offset: offset, Length: n}); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	total := 0
+	var first, last time.Time
 	for total < n {
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
 		case v := <-ch:
 			if v.err != nil {
-				return 0, v.err
+				return 0, 0, v.err
 			}
 			if len(v.data) == 0 || len(v.data) > n-total {
-				return 0, io.ErrUnexpectedEOF
+				return 0, 0, io.ErrUnexpectedEOF
+			}
+			if last = time.Now(); total == 0 {
+				first = last
 			}
 			total += copy(out[total:n], v.data)
 		}
 	}
-	return total, nil
+	return total, last.Sub(first), nil
 }
 func (s *Sync) handlePullData(data []byte) bool {
 	if len(data) == 0 || data[0] != 2 {
@@ -380,7 +390,7 @@ func (s *Sync) servePull(parent context.Context, m packet) {
 			}
 			v.last = time.Now()
 			data = make([]byte, m.Length)
-			_, err = v.file.ReadAt(data, e.offset+m.Offset)
+			_, err = v.readAt(e, data, m.Offset)
 		}
 	}
 	s.pull.Unlock()
@@ -451,8 +461,7 @@ func (s *Sync) reapPull() {
 	p.reaped = time.Now()
 	for id, v := range p.snapshots {
 		if id != p.current && time.Since(v.last) > 10*time.Minute {
-			v.file.Close()
-			os.Remove(v.file.Name())
+			v.close()
 			delete(p.snapshots, id)
 		}
 	}

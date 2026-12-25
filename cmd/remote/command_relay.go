@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 
 // 舊版對端所有指令共用 4 個名額；讀取最多用 3 個，保留一個給其他操作。
 const legacyReadWindow = 3
+
+const terminalRead = "terminal.read"
 
 type commandPeer interface {
 	CallCommandParams(context.Context, string, json.RawMessage) (p2p.CommandResponse, error)
@@ -38,6 +41,9 @@ func newCommandRelay(ctx context.Context, peer commandPeer, prefix string, files
 		if window := peer.CommandWindow("xfer.write"); window > 0 {
 			r.open("xfer.write", window)
 		}
+	} else if peer.CommandWindow(terminalRead) > 0 {
+		// 被控端會等到有輸出才回覆；另走一條佇列，等待期間仍可輸入。舊版立即回覆，沿用原本順序。
+		r.open(terminalRead, 1)
 	}
 	return r
 }
@@ -78,6 +84,12 @@ func (r *commandRelay) call(req agentremote.Request) agentremote.Response {
 	}
 	ctx, stop := context.WithDeadline(r.ctx, time.UnixMilli(req.Expires))
 	defer stop()
-	res, err := r.peer.CallCommandParams(ctx, req.Action, req.Params)
-	return commandAgentResponse(req.ID, res, err)
+	for {
+		res, err := r.peer.CallCommandParams(ctx, req.Action, req.Params)
+		// 輸出以序號確認，重讀不會遺失或重複；網路短暫停頓時在期限內再試，不結束命令列。
+		if req.Action == terminalRead && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			continue
+		}
+		return commandAgentResponse(req.ID, res, err)
+	}
 }

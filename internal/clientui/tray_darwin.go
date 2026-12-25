@@ -11,7 +11,6 @@ void *yd_tray_install(void *window, uintptr_t handle);
 void yd_tray_remove(void *tray);
 void yd_connection_notice(void *window);
 void yd_update_window(void *window);
-void yd_transfer_window(void *window);
 void yd_close_interface(void *window);
 void yd_incoming_tray(void *window, int connected);
 void yd_mcp_tray(void *window, int count, int notify, int visible);
@@ -52,8 +51,6 @@ func installTray(window unsafe.Pointer, quit func(), showMCP func(), disconnectI
 func showConnectionNotice(window unsafe.Pointer) { C.yd_connection_notice(window) }
 
 func showUpdateWindow(window unsafe.Pointer) { C.yd_update_window(window) }
-
-func showTransferWindow(window unsafe.Pointer) { C.yd_transfer_window(window) }
 
 func closeInterfaceWindow(window unsafe.Pointer) { C.yd_close_interface(window) }
 

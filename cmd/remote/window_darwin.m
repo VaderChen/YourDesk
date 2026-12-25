@@ -71,6 +71,7 @@ static NSPopover *titlebarTooltip;
 static BOOL titlebarMenuOpen = NO;
 static NSDictionary *titlebarStrings;
 static NSString *titlebarLanguage = @"zh-Hant";
+static atomic_bool titlebarHintsHidden = false;
 static NSString *ydText(NSString *source) { return titlebarStrings[source] ?: source; }
 
 
@@ -95,6 +96,7 @@ static void ydUpdateTitlebar(void) {
     if (!titlebarLoaded || !titlebarWeb.window) return;
     NSDictionary *state = @{@"title": titlebarWeb.window.title ?: @"YourDesk",
         @"strings": titlebarStrings ?: @{}, @"language": titlebarLanguage,
+        @"hideHints": @((BOOL)atomic_load(&titlebarHintsHidden)),
         @"crop":@(cropState), @"cropMessage":cropMessage,
         @"enhancement":enhancementStatus ?: @{},
         @"audio":audioStatus ?: @{},
@@ -611,6 +613,22 @@ void yd_set_language(const char *dictionary, const char *language) {
     [json release]; [requested release];
 }
 
+// 每秒讀取偏好時呼叫；只有變更才更新標題列。
+void yd_set_hints_hidden(int hidden) {
+    if (atomic_exchange(&titlebarHintsHidden, hidden != 0) == (hidden != 0)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ ydUpdateTitlebar(); });
+}
+
+// 「介面風格」為明亮（1）或暗調（2）時覆寫 App 外觀；工具列網頁、選單、泡泡與面板一併跟隨。
+void yd_set_theme(int theme) {
+    static atomic_int current = 0;
+    if (atomic_exchange(&current, theme) == theme) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSApplication.sharedApplication.appearance = theme == 1 ? [NSAppearance appearanceNamed:NSAppearanceNameAqua]
+            : theme == 2 ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
+    });
+}
+
 void yd_set_codec_status(const char *codec,const char *source,const char *receiver){
  NSString *c=[[NSString alloc] initWithUTF8String:codec],*s=[[NSString alloc] initWithUTF8String:source],*r=[[NSString alloc] initWithUTF8String:receiver];
  dispatch_async(dispatch_get_main_queue(), ^{
@@ -630,13 +648,6 @@ void yd_set_audio_status(const char *json) {
   }
  });
  [text release];
-}
-
-void yd_show_close_confirmation(void) {
- dispatch_async(dispatch_get_main_queue(), ^{
-  if (titlebarLoaded && titlebarWeb.window.visible)
-   [titlebarWeb evaluateJavaScript:@"window.showCloseConfirmation()" completionHandler:nil];
- });
 }
 
 static NSAlert *systemShortcutAlert;

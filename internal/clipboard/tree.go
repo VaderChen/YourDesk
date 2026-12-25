@@ -13,7 +13,12 @@ import (
 	"strings"
 )
 
-const maxTreeEntries = 4096
+const (
+	maxTreeEntries = 4096
+	// 夠大的檔案才值得各占一個檔案描述子；其餘合併存入單一快照檔。
+	cloneMinimum = 4 << 20
+	cloneLimit   = 128
+)
 
 func validateTreeRoots(roots []fileEntry) error {
 	if len(roots) == 0 || len(roots) > MaxFiles {
@@ -45,6 +50,8 @@ func safeTreePath(name string) bool {
 	return true
 }
 
+var errTreeTooLarge = errors.New("傳輸總量超過 2 GiB")
+
 type treeWriter struct {
 	file      *os.File
 	remaining int64
@@ -53,7 +60,7 @@ type treeWriter struct {
 
 func (w *treeWriter) Write(data []byte) (int, error) {
 	if int64(len(data)) > w.remaining {
-		return 0, errors.New("目錄傳輸總量超過 2 GiB（含目錄資訊）")
+		return 0, errTreeTooLarge
 	}
 	n, err := w.file.Write(data)
 	w.remaining -= int64(n)
@@ -76,12 +83,14 @@ func (r treeReader) Read(data []byte) (int, error) {
 }
 
 // 先建立不可變的傳輸快照，不持續開啟所有子檔案，也不將整個目錄載入記憶體。
-func prepareTree(ctx context.Context, paths []string, progress func()) (archive *os.File, roots []fileEntry, err error) {
+// 大型檔案優先使用檔案系統的瞬間副本，其餘內容依序存入 snapshot.file。
+func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot *pullSnapshot, err error) {
 	var sourceInfos []os.FileInfo
+	var roots []fileEntry
 	for _, source := range paths {
 		info, e := os.Lstat(source)
 		if e != nil {
-			return nil, nil, e
+			return nil, e
 		}
 		size := info.Size()
 		if info.IsDir() {
@@ -91,20 +100,21 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (archive 
 		roots = append(roots, fileEntry{Name: filepath.Base(filepath.Clean(source)), Size: size, Directory: info.IsDir()})
 	}
 	if err = validateTreeRoots(roots); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	archive, err = os.CreateTemp("", "yourdesk-clipboard-tree-*")
+	archive, err := openTemporary("", snapshotPrefix+"*")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	snapshot = &pullSnapshot{file: archive}
 	defer func() {
 		if err != nil {
-			_ = archive.Close()
-			_ = os.Remove(archive.Name())
+			snapshot.close()
+			snapshot = nil
 		}
 	}()
-	writer := tar.NewWriter(&treeWriter{file: archive, remaining: MaxFileBytes, progress: progress})
-	count := 0
+	writer := &treeWriter{file: archive, remaining: MaxFileBytes, progress: progress}
+	offset, clones := int64(0), 0
 	names := map[string]bool{}
 	for i, source := range paths {
 		// OpenRoot 約束所有子項目的存取範圍，避免掃描期間目錄被換成外部連結。
@@ -116,12 +126,12 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (archive 
 		}
 		root, e := os.OpenRoot(base)
 		if e != nil {
-			return archive, nil, e
+			return snapshot, e
 		}
 		actual, statErr := root.Stat(walkStart)
 		if statErr != nil || !os.SameFile(sourceInfos[i], actual) {
 			root.Close()
-			return archive, nil, errors.New("複製來源已變更")
+			return snapshot, errors.New("複製來源已變更")
 		}
 		e = fs.WalkDir(root.FS(), walkStart, func(local string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -148,25 +158,17 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (archive 
 				return fmt.Errorf("目錄含不相容或重複路徑：%s", name)
 			}
 			names[strings.ToLower(name)] = true
-			count++
-			if count > maxTreeEntries {
+			if len(snapshot.entries) == maxTreeEntries {
 				return errors.New("目錄項目超過 4096 筆")
-			}
-			header := &tar.Header{Name: name, Mode: 0600, Size: info.Size(), ModTime: info.ModTime(), Typeflag: tar.TypeReg}
-			if info.IsDir() {
-				header.Mode = 0700
-				header.Size = 0
-				header.Typeflag = tar.TypeDir
 			}
 			if local == walkStart && (info.IsDir() != roots[i].Directory || !info.IsDir() && info.Size() != roots[i].Size) {
 				return errors.New("複製來源已變更")
 			}
-			if e := writer.WriteHeader(header); e != nil {
-				return e
-			}
 			if info.IsDir() {
+				snapshot.entries = append(snapshot.entries, pullEntry{Name: name, Directory: true})
 				return nil
 			}
+			added := pullEntry{Name: name, Size: info.Size(), offset: offset}
 			f, e := root.Open(filepath.FromSlash(local))
 			if e != nil {
 				return e
@@ -179,12 +181,35 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (archive 
 			if !os.SameFile(info, actual) {
 				return errors.New("複製來源已變更")
 			}
-			if _, e = io.CopyN(writer, treeReader{ctx: ctx, reader: f}, info.Size()); e != nil {
-				return e
+			if info.Size() >= cloneMinimum && clones < cloneLimit {
+				if info.Size() > writer.remaining {
+					return errTreeTooLarge
+				}
+				if clone, cloneErr := cloneFile(f); cloneErr == nil {
+					added.clone = clone
+				}
 			}
+			if added.clone == nil {
+				if _, e = io.CopyN(writer, treeReader{ctx: ctx, reader: f}, info.Size()); e != nil {
+					return e
+				}
+				offset += info.Size()
+			} else {
+				clones++
+				writer.remaining -= info.Size()
+				if progress != nil {
+					progress()
+				}
+			}
+			snapshot.entries = append(snapshot.entries, added) // 之後失敗時由 snapshot.close 一併釋放。
 			actual, e = f.Stat()
 			if e != nil {
 				return e
+			}
+			if added.clone != nil {
+				if copied, e := added.clone.Stat(); e != nil || copied.Size() != info.Size() {
+					return errors.New("檔案在建立傳輸快照時已修改")
+				}
 			}
 			if actual.Size() != info.Size() || !actual.ModTime().Equal(info.ModTime()) {
 				return errors.New("檔案在建立傳輸快照時已修改")
@@ -193,14 +218,10 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (archive 
 		})
 		root.Close()
 		if e != nil {
-			return archive, nil, e
+			return snapshot, e
 		}
 	}
-	if err = writer.Close(); err != nil {
-		return archive, nil, err
-	}
-	_, err = archive.Seek(0, io.SeekStart)
-	return archive, roots, err
+	return snapshot, nil
 }
 
 func extractTree(reader io.Reader, destination string, roots []fileEntry) error {

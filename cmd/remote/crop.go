@@ -201,7 +201,7 @@ func (g *game) updateCrop(toolbar bool) bool {
 		}
 		return true
 	}
-	if !ebiten.IsFocused() {
+	if !g.focused {
 		c.down = false
 		return true
 	}

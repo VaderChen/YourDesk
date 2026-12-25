@@ -20,65 +20,59 @@ type agentVideoResult struct {
 	frame image.Image
 }
 
-func (g *game) applyAgentVideo() {
-	if g.agentVideoResults == nil {
+func (g *game) applyAgentVideo(result agentVideoResult) {
+	g.agentVideoBusy = false
+	if result.out.Error != "" {
+		g.mu.Lock()
+		g.agentViewChanging = false
+		g.mu.Unlock()
+	}
+	if result.out.Error == "" {
+		g.mu.Lock()
+		g.agentViewID = result.state.ViewID
+		g.agentRegion = result.state.Region
+		g.agentPaused = result.state.Mode == "paused"
+		g.agentViewChanging = false
+		if result.frame != nil {
+			bounds := result.frame.Bounds()
+			g.frame = agentvideo.Full().Crop(result.frame)
+			g.width, g.height = bounds.Dx(), bounds.Dy()
+			g.frameViewID = result.state.ViewID
+			if g.agentHeadless {
+				g.displayedViewID = result.state.ViewID
+			}
+			g.display, g.frameDisplay, g.displayedDisplay = result.state.Display, result.state.Display, result.state.Display
+			g.displayCount = result.state.DisplayCount
+			g.displayKnown = true
+			g.displayPending = false
+			g.dirty = true
+		}
+		g.mu.Unlock()
+		if result.state.Mode == "streaming" {
+			peer := g.peer
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = peer.CallCommand(ctx, "video.keyframe")
+			}()
+		}
+	}
+	if !result.local && result.out.Error == "" {
+		g.crop.active = result.state.Region != agentvideo.Full()
+		if g.crop.active {
+			g.crop.message = "復原：恢復全畫面串流"
+		} else {
+			g.crop.message = "裁切：拖曳調整，再按一次套用"
+		}
+	}
+	if result.local {
+		g.finishCrop(result)
 		return
 	}
-	select {
-	case result := <-g.agentVideoResults:
-		g.agentVideoBusy = false
-		if result.out.Error != "" {
-			g.mu.Lock()
-			g.agentViewChanging = false
-			g.mu.Unlock()
-		}
-		if result.out.Error == "" {
-			g.mu.Lock()
-			g.agentViewID = result.state.ViewID
-			g.agentRegion = result.state.Region
-			g.agentPaused = result.state.Mode == "paused"
-			g.agentViewChanging = false
-			if result.frame != nil {
-				bounds := result.frame.Bounds()
-				g.frame = agentvideo.Full().Crop(result.frame)
-				g.width, g.height = bounds.Dx(), bounds.Dy()
-				g.frameViewID = result.state.ViewID
-				if g.agentHeadless {
-					g.displayedViewID = result.state.ViewID
-				}
-				g.display, g.frameDisplay, g.displayedDisplay = result.state.Display, result.state.Display, result.state.Display
-				g.displayCount = result.state.DisplayCount
-				g.displayKnown = true
-				g.displayPending = false
-				g.dirty = true
-			}
-			g.mu.Unlock()
-			if result.state.Mode == "streaming" {
-				peer := g.peer
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					defer cancel()
-					_, _ = peer.CallCommand(ctx, "video.keyframe")
-				}()
-			}
-		}
-		if !result.local && result.out.Error == "" {
-			g.crop.active = result.state.Region != agentvideo.Full()
-			if g.crop.active {
-				g.crop.message = "復原：恢復全畫面串流"
-			} else {
-				g.crop.message = "裁切：拖曳調整，再按一次套用"
-			}
-		}
-		if result.local {
-			g.finishCrop(result)
-			return
-		}
-		data, _ := json.Marshal(result.out)
-		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
-	default:
-	}
+	data, _ := json.Marshal(result.out)
+	fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
 }
+
 func (g *game) dispatchAgentVideo(r agentremote.Request) bool {
 	return g.dispatchVideo(r, false)
 }

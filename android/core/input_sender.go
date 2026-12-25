@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 	"yourdeskandroid/core/internal/p2p"
 )
 
@@ -11,14 +12,22 @@ import (
 // 相鄰移動，可靠事件維持順序，重設先清除舊工作再釋放實際送出的按鍵。
 type inputSender struct {
 	ctx         context.Context
+	congested   func() bool
 	mu          sync.Mutex
 	items       [4096]p2p.Control
 	head, count int
 	ready       chan struct{}
 }
 
-func newInputSender(ctx context.Context, send func(p2p.Control) error) *inputSender {
-	s := &inputSender{ctx: ctx, ready: make(chan struct{}, 1)}
+// 移動一旦交給可靠通道就無法合併，網路緩慢時點擊須等待先前所有過時的位置送完。
+// 通道壅塞時將最後一筆移動留在佇列，由較新的位置取代；最久 moveHoldLimit 仍送出一次。
+const (
+	moveHoldLimit = 100 * time.Millisecond
+	moveHoldCheck = 5 * time.Millisecond
+)
+
+func newInputSender(ctx context.Context, send func(p2p.Control) error, congested func() bool) *inputSender {
+	s := &inputSender{ctx: ctx, congested: congested, ready: make(chan struct{}, 1)}
 	go s.run(send)
 	return s
 }
@@ -56,8 +65,24 @@ func (s *inputSender) enqueue(c p2p.Control) error {
 	return nil
 }
 func (s *inputSender) pop() (p2p.Control, bool) {
+	var held time.Time
 	for s.ctx.Err() == nil {
 		s.mu.Lock()
+		// 後面已有點擊或按鍵時立即依序送出，不延後可靠事件。
+		if s.count == 1 && s.items[s.head].Type == "move" && s.congested() && (held.IsZero() || time.Since(held) < moveHoldLimit) {
+			s.mu.Unlock()
+			if held.IsZero() {
+				held = time.Now()
+			}
+			timer := time.NewTimer(moveHoldCheck)
+			select {
+			case <-s.ctx.Done():
+			case <-s.ready:
+			case <-timer.C:
+			}
+			timer.Stop()
+			continue
+		}
 		if s.count > 0 {
 			c := s.items[s.head]
 			s.items[s.head] = p2p.Control{}

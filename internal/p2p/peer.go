@@ -92,6 +92,8 @@ type Control struct {
 
 type Peer struct {
 	transportSamples    transportSampler
+	transportFlushed    chan struct{} // 只有虛擬傳輸使用；結束通知送出後關閉。
+	transportClosing    atomic.Bool
 	clipboardFlow       clipboardFlowState
 	controlDispatchOnce sync.Once
 	controlInbox        *eventqueue.Queue[Control]
@@ -152,11 +154,6 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	p := &Peer{pc: pc, done: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.bindTransport(link, mode)
 	p.bindConnectionStates()
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil && strings.Contains(c.ToJSON().Candidate, " typ relay ") {
-			_ = pc.Close()
-		}
-	})
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
@@ -218,11 +215,12 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		_ = pc.Close()
 		return nil, err
 	}
+	gathered := watchGather(pc)
 	if err = pc.SetLocalDescription(offer); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
-	if err = waitGather(ctx, pc); err != nil {
+	if err = gathered.wait(ctx, hostGatherLimit); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
@@ -386,11 +384,12 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 		_ = pc.Close()
 		return nil, err
 	}
+	gathered := watchGather(pc)
 	if err = pc.SetLocalDescription(answer); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
-	if err = waitGather(ctx, pc); err != nil {
+	if err = gathered.wait(ctx, viewerGatherLimit); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
@@ -566,25 +565,7 @@ func (p *Peer) flushControl() {
 // Done 在 P2P 工作階段失敗或結束時關閉，供上層統一處理生命週期。
 func (p *Peer) Done() <-chan struct{} { return p.done }
 func (p *Peer) markClosed()           { p.markClosedReason("") }
-func (p *Peer) Close() error          { p.markClosed(); return p.pc.Close() }
-
-func waitGather(ctx context.Context, pc *webrtc.PeerConnection) error {
-	if pc.ICEGatheringState() == webrtc.ICEGatheringStateComplete {
-		return nil
-	}
-	t := time.NewTicker(50 * time.Millisecond)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-			if pc.ICEGatheringState() == webrtc.ICEGatheringStateComplete {
-				return nil
-			}
-		}
-	}
-}
+func (p *Peer) Close() error          { p.markClosed(); return p.closeConnection() }
 
 func rejectRelay(sdp string) error {
 	for _, line := range strings.Split(sdp, "\n") {

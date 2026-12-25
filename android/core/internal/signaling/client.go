@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,6 +28,10 @@ type Client struct {
 	secret  []byte
 	// 驗證失敗時由呼叫端取得密碼，保留同一份 offer 與 WebSocket。
 	ResolveSecret func(context.Context) ([]byte, error)
+
+	closeOnce sync.Once
+	closed    chan struct{}
+	closeErr  error
 }
 
 type clientConnection interface {
@@ -158,8 +163,36 @@ func (c *Client) receiveOne(ctx context.Context) (Envelope, error) {
 	}
 }
 
+// closeLimit 是等待對端確認關閉的時間。關閉訊息一開始就已送出，等待只是確認；
+// 網路已中斷時函式庫會等 5 秒，拖慢重連與重新註冊。
+const closeLimit = time.Second
+
+// Close 可重複呼叫；未完成的確認留在背景，由函式庫自己的期限結束。
 func (c *Client) Close() error {
-	return c.conn.Close(websocket.StatusNormalClosure, "done")
+	c.closeOnce.Do(func() {
+		c.closed = make(chan struct{})
+		go func() {
+			c.closeErr = c.conn.Close(websocket.StatusNormalClosure, "done")
+			close(c.closed)
+		}()
+		// HTTPS 備援關閉時才送出釋放名額的要求，須等它完成；本身已有 3 秒期限。
+		if _, polling := c.conn.(*httpConnection); polling {
+			<-c.closed
+			return
+		}
+		limit := time.NewTimer(closeLimit)
+		defer limit.Stop()
+		select {
+		case <-c.closed:
+		case <-limit.C:
+		}
+	})
+	select {
+	case <-c.closed:
+		return c.closeErr
+	default:
+		return nil
+	}
 }
 
 func (c *Client) write(ctx context.Context, e Envelope) error {

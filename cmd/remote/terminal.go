@@ -67,7 +67,7 @@ func runCommandSession(address, room string, mode peertransport.Mode, files bool
 	}
 	defer peer.Close()
 	emitUIEvent("authenticated", "")
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在連線建立期間執行。
 	defer tick.Stop()
 	var connectedAt time.Time
 	for !peer.SupportsCommand(method) {

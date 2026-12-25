@@ -10,7 +10,7 @@ func TestMobileClipboard(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sent := make(chan p2p.Control, 3)
-	v := &Viewer{generation: 2, input: newInputSender(ctx, func(c p2p.Control) error { sent <- c; return nil })}
+	v := &Viewer{generation: 2, input: newInputSender(ctx, func(c p2p.Control) error { sent <- c; return nil }, func() bool { return false })}
 	v.receiveStreamControl(p2p.Control{Type: "clipboard-capabilities"}, 1)
 	if s := v.PollClipboardJSON(); s != "" || v.clipActive {
 		t.Fatal("過期公告")

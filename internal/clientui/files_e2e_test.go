@@ -20,25 +20,24 @@ import (
 	"yourdesk/internal/signaling"
 )
 
-// 正式 UI API → 真實 Remote 執行檔（標準輸入輸出管線）→ TLS/P2P → 被控端檔案系統。
-// 使用暫存家目錄；下載途中強制結束檢視端，重新連線後續傳。
-func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
-	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
-	if binary == "" {
-		t.Skip("需指定 Remote binary")
-	}
+// filesEndToEnd 串接正式 UI API、真實 Remote 執行檔（標準輸入輸出管線）、TLS/P2P 與被控端檔案系統。
+type filesEndToEnd struct {
+	ctx     context.Context
+	app     *server
+	home    string
+	wait    func(what string, ready func() bool)
+	connect func(instance string) *process
+}
+
+// YOURDESK_FILES_HOST_BINARY 可指定以舊版程式碼建置的被控端；它以 HOME 為家目錄，
+// 從環境變數讀取監聽位址與密鑰。未指定時使用目前的程式碼。
+func newFilesEndToEnd(t *testing.T, binary string, limit time.Duration) *filesEndToEnd {
+	t.Helper()
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	t.Setenv("HOME", home)
 	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
-	data := make([]byte, 48<<20+321)
-	for i := range data {
-		data[i] = byte(i*13 + i>>12)
-	}
-	if err := os.WriteFile(filepath.Join(home, "source.bin"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	t.Cleanup(cancel)
 	app := &server{children: map[string]*process{}, token: "local-e2e-token", viewerClosed: make(chan struct{}, 8), connected: make(chan struct{}, 8)}
 	t.Cleanup(func() {
 		app.mu.Lock()
@@ -55,9 +54,18 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	l.Close()
 	secretText, _ := security.NewSecret()
 	secret, _ := security.DecodeSecret(secretText)
-	go signaling.ListenDirect(ctx, address, secret, func(c context.Context, s *signaling.Client) {
-		_ = hostsession.Stream(c, s, hostsession.Options{Headless: true})
-	})
+	if host := os.Getenv("YOURDESK_FILES_HOST_BINARY"); host != "" {
+		cmd := exec.CommandContext(ctx, host)
+		cmd.Env = append(os.Environ(), "YOURDESK_TEST_LISTEN="+address, "YOURDESK_TEST_SECRET="+secretText)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	} else {
+		go signaling.ListenDirect(ctx, address, secret, func(c context.Context, s *signaling.Client) {
+			_ = hostsession.Stream(c, s, hostsession.Options{Headless: true})
+		})
+	}
 	wait := func(what string, ready func() bool) {
 		t.Helper()
 		for !ready() {
@@ -76,21 +84,51 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	})
 	connect := func(instance string) *process {
 		t.Helper()
-		app.mu.Lock()
-		err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", "-file-transfer"})
-		if err != nil {
+		// 舊版被控端在發現前一條連線已斷之前會回覆忙碌；比照使用者操作再連一次。
+		for {
+			app.mu.Lock()
+			err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", "-file-transfer"})
+			if err != nil {
+				app.mu.Unlock()
+				t.Fatal(err)
+			}
+			p := app.children["viewer:one"]
+			p.fileConnection, p.terminalInstance = true, instance
+			err = json.NewEncoder(p.stdin).Encode(map[string]string{"secret": secretText})
 			app.mu.Unlock()
-			t.Fatal(err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			connected := false
+			wait("檢視端連線 "+instance, func() bool {
+				app.mu.Lock()
+				defer app.mu.Unlock()
+				connected = p.stage == "connected"
+				return connected || app.children["viewer:one"] != p
+			})
+			if connected {
+				return p
+			}
+			time.Sleep(time.Second)
 		}
-		p := app.children["viewer:one"]
-		p.fileConnection, p.terminalInstance = true, instance
-		err = json.NewEncoder(p.stdin).Encode(map[string]string{"secret": secretText})
-		app.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		wait("檢視端連線 "+instance, func() bool { app.mu.Lock(); defer app.mu.Unlock(); return p.stage == "connected" })
-		return p
+	}
+	return &filesEndToEnd{ctx: ctx, app: app, home: home, wait: wait, connect: connect}
+}
+
+// 下載途中強制結束檢視端，重新連線後續傳；再以頁面的上傳核心傳回同一份內容。
+func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
+	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
+	if binary == "" {
+		t.Skip("需指定 Remote binary")
+	}
+	e := newFilesEndToEnd(t, binary, 90*time.Second)
+	ctx, app, home, wait, connect := e.ctx, e.app, e.home, e.wait, e.connect
+	data := make([]byte, 48<<20+321)
+	for i := range data {
+		data[i] = byte(i*13 + i>>12)
+	}
+	if err := os.WriteFile(filepath.Join(home, "source.bin"), data, 0600); err != nil {
+		t.Fatal(err)
 	}
 	first := connect("first")
 	web := httptest.NewServer(http.HandlerFunc(app.api))

@@ -159,23 +159,6 @@ func ReceiverHardwareCodecs(available []byte) []byte {
 	return hardware
 }
 
-// 同時具備硬編／硬解的候選先行，其餘硬編可搭配軟解；同級優先 HEVC。
-func PreferredHardwareEncoders(remoteHardware uint32) []Codec {
-	result := make([]Codec, 0, 2)
-	for _, hardware := range []bool{true, false} {
-		candidates := []Codec{CodecHardwareHEVC, CodecHardwareH264}
-		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-			candidates = append(candidates, CodecHardwareAV1)
-		}
-		for _, codec := range candidates {
-			if (remoteHardware&(1<<WireForCodec(codec)) != 0) == hardware {
-				result = append(result, codec)
-			}
-		}
-	}
-	return result
-}
-
 func receiverWireCodecs() []WireCodec {
 	codecs := []WireCodec{WireH264, WireHEVC}
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {

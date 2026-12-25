@@ -110,13 +110,20 @@
    position({right:message.x+message.width});
   }
  };
+ // 「介面風格」指定明亮或暗調時，樣式表的系統外觀條件改依設定判斷；其他值跟隨系統。
+ const schemeRules=new Map(),applyTheme=theme=>{
+  for(const sheet of document.styleSheets)for(const rule of sheet.cssRules)if(rule.media?.mediaText.includes('prefers-color-scheme'))schemeRules.set(rule,rule.media.mediaText);
+  for(const [rule,text] of schemeRules)rule.media.mediaText=theme==='dark'?'all':theme==='light'?'not all':text;
+  document.documentElement.style.colorScheme=theme==='dark'||theme==='light'?theme:'';
+ };
  window.updateWindowsTitlebar=value=>{
+  if(value.theme!==state.theme)applyTheme(value.theme);
   state=value;
   maximize.innerHTML=state.maximized?'<svg viewBox="0 0 20 20"><path d="M7 4h9v9M4 7h9v9H4z"/></svg>':'<svg viewBox="0 0 20 20"><rect x="4" y="4" width="12" height="12"/></svg>';
   maximize.setAttribute('aria-disabled',String(!!state.fullscreen));
  };
  document.addEventListener('pointerdown',event=>{
-  if(event.button===0&&event.target.closest('header')&&!event.target.closest('button')){window.closeWindowsPopup();send({action:9});event.preventDefault()}
+  if(event.button===0&&event.target.closest('header')&&!event.target.closest('button,.fps')){window.closeWindowsPopup();send({action:9});event.preventDefault()}
  });
  document.querySelector('.title').addEventListener('dblclick',()=>send({action:8}));
  document.addEventListener('keydown',event=>{if(event.key==='Escape')window.closeWindowsPopup()});

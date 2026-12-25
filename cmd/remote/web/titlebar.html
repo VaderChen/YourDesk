@@ -44,7 +44,10 @@ const localizedAttributes = [...document.querySelectorAll('[data-tip],[aria-labe
  ['data-tip','aria-label'].filter(name => element.hasAttribute(name)).map(name => ({element,name,source:element.getAttribute(name)})));
 
 const hideTip=()=>{clearTimeout(tipTimer);bridge({tooltip:''});};
-const showTip=button=>{clearTimeout(tipTimer);const rect=button.getBoundingClientRect();bridge({tooltip:button.dataset.tip,rows:button.tooltipRows||null,x:rect.x,y:rect.y,width:rect.width,height:rect.height});};
+let hideHints=false;
+// 關閉「顯示使用提示」後，滑過與聚焦都不出現泡泡；狀態內容改由點擊查看。
+// 輸入通知不是使用提示，不受影響。
+const showTip=(button,asked=false)=>{if(hideHints&&!asked)return;clearTimeout(tipTimer);const rect=button.getBoundingClientRect();bridge({tooltip:button.dataset.tip,rows:button.tooltipRows||null,x:rect.x,y:rect.y,width:rect.width,height:rect.height});};
 document.querySelectorAll('[data-tip]').forEach(button=>{button.addEventListener('mouseenter',()=>showTip(button));button.addEventListener('mouseleave',hideTip);button.addEventListener('focus',()=>showTip(button));button.addEventListener('blur',hideTip);});
 window.addEventListener('blur',hideTip);window.addEventListener('resize',hideTip);
 document.addEventListener('keydown',event=>{if(event.key==='Escape')hideTip();});
@@ -57,18 +60,12 @@ document.addEventListener('keydown',event=>{
  if(!mac&&event.altKey&&!event.ctrlKey&&!event.metaKey&&event.key==='F4')action=5;
  if(action){event.preventDefault();if(!window.systemShortcutOpen)bridge(action===13?51:(!mac&&event.altKey?52:50));}
 },true);
-document.addEventListener('click',event=>{const button=event.target.closest('button');hideTip();if(!button||button.getAttribute('aria-disabled')==='true')return;if(button.dataset.menu){const r=button.getBoundingClientRect();bridge({menu:button.dataset.menu,x:r.x,y:r.bottom});}else if(button.dataset.action){bridge(Number(button.dataset.action));}});
+document.addEventListener('click',event=>{const button=event.target.closest('button'),status=event.target.closest('#codec-status,.fps');hideTip();if(hideHints&&status){showTip(status,true);return;}if(!button||button.getAttribute('aria-disabled')==='true')return;if(button.dataset.menu){const r=button.getBoundingClientRect();bridge({menu:button.dataset.menu,x:r.x,y:r.bottom});}else if(button.dataset.action){bridge(Number(button.dataset.action));}});
 window.showInputNotice=message=>{
  if(window.virtualKeyboardStatus){window.virtualKeyboardStatus(message);return}
  clearTimeout(tipTimer);
  const rect=document.querySelector('[data-menu="shortcuts"]').getBoundingClientRect();
  bridge({tooltip:message,x:rect.x,y:rect.y,width:rect.width,height:rect.height});
-};
-window.showCloseConfirmation=()=>{
- clearTimeout(tipTimer);
- const rect=document.querySelector('[data-action="5"]').getBoundingClientRect();
- bridge({tooltip:t('再按一次即可關閉 遠端顯示'),confirmation:true,x:rect.x,y:rect.y,width:rect.width,height:rect.height});
- tipTimer=setTimeout(hideTip,3000);
 };
 const formatRate=bytes=>{const value=Number.isFinite(bytes)?Math.max(0,bytes):0;return value>=1024*1024?(value/(1024*1024)).toFixed(1)+' MB/s':(value/1024).toFixed(1)+' KB/s';};
 let lastInteractiveRects='';
@@ -118,6 +115,7 @@ window.systemShortcutDocument=request=>{
  doc.body.append(script);return '<!doctype html>'+doc.documentElement.outerHTML;
 };
 window.setTitlebarState=state=>{
+ const hidden=state.hideHints===true;if(hidden&&!hideHints)hideTip();hideHints=hidden;
  const crop=document.getElementById("crop");
  crop.classList.toggle("active",state.crop>0);crop.disabled=state.crop===2;crop.setAttribute("aria-pressed",String(state.crop>0));
  crop.setAttribute("aria-label",state.crop===3?t("復原"):t("裁切"));

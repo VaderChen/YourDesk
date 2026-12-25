@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 	"yourdesk/internal/framepool"
 	"yourdesk/internal/nativeframe"
@@ -32,10 +33,9 @@ type nativeIntraEncoder struct {
 	pixels                     *image.RGBA
 	converted                  *nativeframe.Frame // 僅在來源不是原生影格時使用。
 	sequence                   int64
-	sinceKeyframe              int // 已輸出的 GOP 影格數；0 表示下一張必須是關鍵影格。
+	keyframes                  keyframeSchedule
 	closed                     bool
 	bitrate, fps               int
-	gop                        int
 	appliedBitrate, appliedFPS int
 	appliedQuality             int
 }
@@ -58,25 +58,25 @@ func NewIntraEncoder(codec Codec) (IntraEncoder, error) {
 		return nil, ErrVideoUnavailable
 	}
 	return boundEncoder(&macEncoderStalled[WireForCodec(codec)], func() (IntraEncoder, error) {
-		return &nativeIntraEncoder{codec: kind, gop: 1}, nil
+		return &nativeIntraEncoder{codec: kind, keyframes: keyframeSchedule{interval: 1}}, nil
 	})
 }
 func (e *nativeIntraEncoder) SetKeyframeInterval(n int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n = max(1, min(300, n))
-	if e.gop != n {
-		e.gop = n
-		if e.session != 0 {
-			C.yd_intra_close(e.session)
-			e.session = 0
-		}
+	before := e.keyframes.nativeInterval()
+	e.keyframes.interval = n
+	// 間隔由 keyframes 控制，只有切換逐張關鍵影格時才需要不同的原生工作階段。
+	if before != e.keyframes.nativeInterval() && e.session != 0 {
+		C.yd_intra_close(e.session)
+		e.session = 0
 	}
 }
 func (e *nativeIntraEncoder) RequestKeyframe() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.sinceKeyframe = 0
+	e.keyframes.restart(time.Now())
 	return true
 }
 func (e *nativeIntraEncoder) SetRate(bitsPerSecond, fps int) {
@@ -115,11 +115,12 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 			C.yd_intra_close(e.session)
 			e.session = 0
 		}
-		status := C.yd_intra_create(C.int(pw), C.int(ph), e.codec, C.int(e.gop), &e.session)
+		status := C.yd_intra_create(C.int(pw), C.int(ph), e.codec, C.int(e.keyframes.nativeInterval()), &e.session)
 		if status != 0 {
 			return nil, fmt.Errorf("VideoToolbox 建立硬體編碼器失敗：%d", status)
 		}
-		e.sequence, e.sinceKeyframe = 0, 0
+		e.sequence = 0
+		e.keyframes.restart(time.Now())
 		e.width, e.height = pw, ph
 		e.appliedBitrate, e.appliedFPS, e.appliedQuality = 0, 0, 0
 	}
@@ -145,13 +146,14 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	var output *C.uchar
 	var size C.size_t
 	e.sequence++
-	keyframe := C.int(0)
-	if e.sinceKeyframe%e.gop == 0 {
-		keyframe, e.sinceKeyframe = 1, 0
+	now := time.Now()
+	keyframe, force := e.keyframes.due(now), C.int(0)
+	if keyframe {
+		force = 1
 	}
-	status := C.yd_intra_encode(e.session, C.uintptr_t(frame.Handle()), C.int64_t(e.sequence), C.int(fps), keyframe, &output, &size)
+	status := C.yd_intra_encode(e.session, C.uintptr_t(frame.Handle()), C.int64_t(e.sequence), C.int(fps), force, &output, &size)
 	runtime.KeepAlive(frame)
-	e.sinceKeyframe++
+	e.keyframes.encoded(now, keyframe, int(size))
 	if output != nil {
 		defer C.free(unsafe.Pointer(output))
 	}
