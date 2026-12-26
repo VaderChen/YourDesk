@@ -43,7 +43,7 @@ IP 白名單預設開啟且只允許 `127.0.0.1`；名單內免 Token、名單�
 
 ## 下載與開始使用
 
-操作 macOS 被控端時的流量與延遲大幅降低，命令列視窗與檔案傳輸也更快；macOS 使用更少記憶體與背景 CPU。本次更新與驗證範圍見 [1.26.1225 build 1900 發行說明](docs/RELEASE-1.26.1225-build-1900.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
+網路不穩時畫面停頓大幅減少，短暫中斷後會自動繼續；傳送許多小檔案與複製圖片更快，並修正 Mac 觸控板捲動與貼上檔案的問題。本次更新與驗證範圍見 [1.26.1226 build 0900 發行說明](docs/RELEASE-1.26.1226-build-0900.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
 
 桌面版從 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) 下載；手機版請使用 [Android 1.26.1110 build 1451 發行頁](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)。
 
