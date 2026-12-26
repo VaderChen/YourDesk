@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"yourdesk/internal/runtimeenv"
 )
 
 func openRegular(root *os.Root, name string) (*os.File, error) {
@@ -16,6 +18,7 @@ func openRegular(root *os.Root, name string) (*os.File, error) {
 func runShell(ctx context.Context, in Shell) (any, error) {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", in.Command)
 	cmd.Dir = in.Directory
+	cmd.Env = runtimeenv.WithUTF8(cmd.Environ()) // 先設定目錄，PWD 才會一致。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 200 * time.Millisecond
 	var out outputBuffer
