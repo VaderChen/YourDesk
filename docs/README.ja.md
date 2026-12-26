@@ -40,7 +40,7 @@ IP 許可リストは初期状態で有効、許可先は `127.0.0.1` のみで�
 
 ## ダウンロードと使い方
 
-不安定なネットワークでの画面の停止が大幅に減り、短い切断の後は自動的に再開します。多数の小さなファイルや画像のコピーも速くなり、Mac のトラックパッドスクロールとファイルの貼り付けの問題を修正しました。変更内容と検証範囲は [1.26.1226 build 0900 リリースノート](RELEASE-1.26.1226-build-0900.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
+不安定なネットワークでの画面の停止が大幅に減り、短い切断の後は自動的に再開します。多数の小さなファイルや画像のコピーも速くなり、Mac のトラックパッドスクロールとファイルの貼り付けの問題を修正しました。変更内容と検証範囲は [1.26.1226 build 0945 リリースノート](RELEASE-1.26.1226-build-0945.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) から、macOS Apple Silicon 用 DMG、Windows x64 または Windows ARM64 用 Portable ZIPをダウンロードしてください。macOS 版は署名・Apple 公証済みです。スマートフォン向け Viewer は [Android リリース](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)からダウンロードしてください。
 
