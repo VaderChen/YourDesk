@@ -85,3 +85,50 @@ func TestOpusProbe(t *testing.T) {
 	}
 	t.Fatal("能力未包含 Opus")
 }
+
+func TestOpusConcealsLostPacket(t *testing.T) {
+	enc, err := openDevice(1, 3, 96000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.close()
+	dec, err := openDevice(2, 3, 96000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.close()
+	level := func(pcm []byte) (sum float64) {
+		for i := 0; i < len(pcm); i += 2 {
+			sum += math.Abs(float64(int16(binary.LittleEndian.Uint16(pcm[i:]))))
+		}
+		return sum / float64(len(pcm)/2)
+	}
+	var normal float64
+	for packet := range 10 {
+		pcm := make([]byte, OpusFrameSamples*Channels*2)
+		for i := range OpusFrameSamples {
+			v := uint16(int16(8000 * math.Sin(float64(packet*OpusFrameSamples+i)*2*math.Pi*440/SampleRate)))
+			binary.LittleEndian.PutUint16(pcm[i*4:], v)
+			binary.LittleEndian.PutUint16(pcm[i*4+2:], v)
+		}
+		data, err := enc.process(pcm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := dec.process(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		normal = level(out)
+	}
+	lost, err := dec.(concealer).conceal()
+	if err != nil || len(lost) != OpusFrameSamples*Channels*2 {
+		t.Fatal(len(lost), err)
+	}
+	if got := level(lost); got < normal/2 || got > normal*1.5 {
+		t.Fatalf("補償音量 %.0f，前一包 %.0f", got, normal)
+	}
+	if _, err := enc.(concealer).conceal(); err == nil {
+		t.Fatal("編碼器不可補償")
+	}
+}

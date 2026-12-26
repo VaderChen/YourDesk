@@ -21,6 +21,14 @@ func runTerminal(address, room string, mode peertransport.Mode) error {
 	return runCommandSession(address, room, mode, false)
 }
 
+// setupError 說明連線為何沒有建立完成；沒有記錄原因時請使用者確認網路。
+func setupError(reason string) error {
+	if reason == "" {
+		reason = "遠端連線已結束，請確認網路與遠端裝置後重試。"
+	}
+	return userError(reason)
+}
+
 // 傳檔與終端機共用認證與生命週期，但不開 Shell、桌面或剪貼簿。
 func runCommandSession(address, room string, mode peertransport.Mode, files bool) error {
 	method, prefix := "terminal.open", "terminal."
@@ -69,23 +77,26 @@ func runCommandSession(address, room string, mode peertransport.Mode, files bool
 	emitUIEvent("authenticated", "")
 	tick := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在連線建立期間執行。
 	defer tick.Stop()
-	var connectedAt time.Time
+	// 收到對端的資料後才開始等能力公告；封包被擋或嚴重遺失時，不可誤報為對方版本過舊。
+	var answeredAt time.Time
 	for !peer.SupportsCommand(method) {
-		if peer.Connected() {
-			if connectedAt.IsZero() {
-				connectedAt = time.Now()
+		if answeredAt.IsZero() {
+			if peer.Answered() {
+				answeredAt = time.Now()
 			}
-			if time.Since(connectedAt) > 8*time.Second {
-				return fmt.Errorf("%s", unsupported)
-			}
+		} else if time.Since(answeredAt) > 8*time.Second {
+			return userError(unsupported)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-peer.Done():
-			return fmt.Errorf("遠端連線已結束")
+			return setupError(peer.DisconnectReason())
 		case <-setup.Done():
-			return fmt.Errorf("%s", unsupported)
+			if answeredAt.IsZero() {
+				return setupError("")
+			}
+			return userError(unsupported)
 		case <-tick.C:
 		}
 	}

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"yourdesk/internal/settingsfile"
 )
 
 type streamAutoProposal struct {
@@ -95,7 +97,7 @@ func (s *server) autoStream(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		if err := saveJSON(filepath.Join(filepath.Dir(s.configPath), "preferences.json"), prefs); err != nil {
+		if err := settingsfile.Save(filepath.Join(filepath.Dir(s.configPath), "preferences.json"), prefs); err != nil {
 			fail(w, err)
 			return
 		}

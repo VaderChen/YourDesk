@@ -1,7 +1,9 @@
 package p2p
 
 import (
+	"maps"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,8 +60,62 @@ type diagnosticUDP struct {
 	number uint64
 	mu     sync.Mutex
 	tx, rx packetCounts
-	done   chan struct{}
 	once   sync.Once
+}
+
+// 被控端待機時約有 15 個 socket，共用一個計時器取樣；沒有 socket 時不執行。
+var diagnosticSockets struct {
+	mu   sync.Mutex
+	open map[*diagnosticUDP]struct{}
+	stop chan struct{}
+}
+
+const diagnosticInterval = 5 * time.Second
+
+func trackDiagnosticUDP(d *diagnosticUDP) {
+	s := &diagnosticSockets
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.open == nil {
+		s.open = make(map[*diagnosticUDP]struct{})
+	}
+	s.open[d] = struct{}{}
+	if s.stop == nil {
+		s.stop = make(chan struct{})
+		go sampleDiagnosticUDP(s.stop)
+	}
+}
+
+func untrackDiagnosticUDP(d *diagnosticUDP) {
+	s := &diagnosticSockets
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.open, d)
+	if len(s.open) == 0 && s.stop != nil {
+		close(s.stop)
+		s.stop = nil
+	}
+}
+
+func sampleDiagnosticUDP(stop <-chan struct{}) {
+	ticker := time.NewTicker(diagnosticInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		if !authlog.IsEnabled() {
+			continue
+		}
+		diagnosticSockets.mu.Lock()
+		sockets := slices.Collect(maps.Keys(diagnosticSockets.open))
+		diagnosticSockets.mu.Unlock()
+		for _, d := range sockets {
+			d.report(false)
+		}
+	}
 }
 
 func newDiagnosticNet() (transport.Net, error) {
@@ -84,20 +140,8 @@ func (n *diagnosticNet) DialUDP(network string, l, r *net.UDPAddr) (transport.UD
 	return wrapDiagnosticUDP(c), nil
 }
 func wrapDiagnosticUDP(c transport.UDPConn) *diagnosticUDP {
-	d := &diagnosticUDP{UDPConn: c, number: diagnosticSocketSequence.Add(1), done: make(chan struct{})}
-	go func() {
-		t := time.NewTicker(5 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-d.done:
-				d.report(true)
-				return
-			case <-t.C:
-				d.report(false)
-			}
-		}
-	}()
+	d := &diagnosticUDP{UDPConn: c, number: diagnosticSocketSequence.Add(1)}
+	trackDiagnosticUDP(d)
 	return d
 }
 func (d *diagnosticUDP) report(closed bool) {
@@ -129,6 +173,9 @@ func (d *diagnosticUDP) WriteTo(b []byte, a net.Addr) (int, error) {
 }
 func (d *diagnosticUDP) Close() error {
 	e := d.UDPConn.Close()
-	d.once.Do(func() { close(d.done) })
+	d.once.Do(func() {
+		untrackDiagnosticUDP(d)
+		d.report(true)
+	})
 	return e
 }

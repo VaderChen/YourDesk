@@ -26,6 +26,7 @@ const (
 	chunkSize        = 28 * 1024
 	frameHeaderSize  = 44
 	maxScreenBuffer  = 2 * 1024 * 1024
+	tailProbes       = 1 // 傳輸層收到一次較晚資料的確認即可判定遺失。
 )
 
 type Frame struct {
@@ -88,6 +89,9 @@ type Control struct {
 	Down                      bool                       `json:"down,omitempty"`
 	Key                       string                     `json:"key,omitempty"`
 	Delta                     float64                    `json:"delta,omitempty"`
+	DeltaX                    float64                    `json:"deltaX,omitempty"`
+	Pixels                    bool                       `json:"pixels,omitempty"`      // Delta、DeltaX 為像素而非行數
+	PixelScroll               bool                       `json:"pixelScroll,omitempty"` // 被控端支援 Pixels 與 DeltaX
 }
 
 type Peer struct {
@@ -95,6 +99,7 @@ type Peer struct {
 	transportFlushed    chan struct{} // 只有虛擬傳輸使用；結束通知送出後關閉。
 	transportClosing    atomic.Bool
 	clipboardFlow       clipboardFlowState
+	clipboardPacer      clipboardPacer // 由 clipboardWriteMu 保護
 	controlDispatchOnce sync.Once
 	controlInbox        *eventqueue.Queue[Control]
 	controlStarted      atomic.Pointer[time.Time]
@@ -113,6 +118,14 @@ type Peer struct {
 	pc                  *webrtc.PeerConnection
 	screen              *webrtc.DataChannel
 	screenQueue         screenQueue
+	lossPause           lossPause // 只由影像的傳送工作者使用。
+	audioQueue          screenQueue
+	audioSent           time.Time // 最近一次送出聲音；以下三項由 audioWriteMu 保護。
+	audioResume         time.Time // 在此之前先保留聲音。
+	audioHeld           [][]byte
+	pathDelay           networkDelay
+	paths               *pathFailover // 建立連線時設定，之後不變。
+	tail                tailProbe
 	control             *webrtc.DataChannel
 	audio               *webrtc.DataChannel
 	audioInbox          chan []byte
@@ -126,6 +139,7 @@ type Peer struct {
 	disconnectReason    string
 	done                chan struct{}
 	doneOnce            sync.Once
+	setupOnce           sync.Once
 	controlSender       orderedControlSender
 	controlCongested    atomic.Bool
 	lastBusyMove        atomic.Int64
@@ -147,12 +161,14 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	waiting, stopWaiting := context.WithCancelCause(ctx)
 	defer stopWaiting(nil)
 	offered, addressErr := readLocalAddresses()
-	pc, link, err := newTransportPC(ctx, waiting, signal, mode, true, "")
+	paths := newPathFailover()
+	pc, link, err := newTransportPC(ctx, waiting, signal, mode, true, "", paths)
 	if err != nil {
 		return nil, err
 	}
 	p := &Peer{pc: pc, done: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.bindTransport(link, mode)
+	p.watchPath(paths)
 	p.bindConnectionStates()
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
@@ -195,7 +211,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		return nil, err
 	}
 	p.bindClipboard(dc)
-	audio, err := pc.CreateDataChannel(AudioChannel, &webrtc.DataChannelInit{Ordered: boolPtr(true), MaxRetransmits: uint16Ptr(0)})
+	audio, err := pc.CreateDataChannel(AudioChannel, audioChannelOptions())
 	if err != nil {
 		_ = pc.Close()
 		return nil, err
@@ -244,7 +260,9 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	if link == nil && !signal.IsDirect() && addressErr == nil {
 		go watchNetwork(waiting, offered, readLocalAddresses, networkWatchInterval, func() { stopWaiting(ErrNetworkChanged) })
 	}
-	e, err := signal.OfferAndReceive(waiting, description)
+	reply, replied := directReply(waiting, signal, link != nil)
+	e, err := signal.OfferAndReceive(reply, description)
+	replied()
 	stopWaiting(nil)
 	if err != nil {
 		_ = pc.Close()
@@ -323,13 +341,15 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			return nil, err
 		}
 	}
-	pc, link, err := newTransportPC(ctx, nil, signal, mode, false, transportAddress)
+	paths := newPathFailover()
+	pc, link, err := newTransportPC(ctx, nil, signal, mode, false, transportAddress, paths)
 	if err != nil {
 		return nil, err
 	}
 	p := &Peer{pc: pc, done: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.filesOnly.Store(filesOnly)
 	p.bindTransport(link, mode)
+	p.watchPath(paths)
 	p.bindConnectionStates()
 
 	var assembler frameAssembler
@@ -456,6 +476,9 @@ func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int)
 		case <-p.Done():
 			return errors.New("連線已結束")
 		case <-timer.C:
+			if err := p.waitLossRecovery(ctx, dc); err != nil {
+				return err
+			}
 			return p.waitScreenWritable(ctx, dc)
 		}
 	})
@@ -593,6 +616,8 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 		return err
 	}
 	p.sentBytes.Add(uint64(len(data)))
+	now := time.Now()
+	p.tail.sent(dc.Label() == AudioChannel, now, p.tailProbeDelay(now), p.sendTailProbe)
 	return nil
 }
 

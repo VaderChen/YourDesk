@@ -28,7 +28,7 @@ type relayPeer struct {
 }
 
 func (p *relayPeer) CommandWindow(method string) int { return p.windows[method] }
-func (p *relayPeer) CallCommandParams(_ context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
+func (p *relayPeer) CallCommandPatient(_ context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
 	lane, limit := "shared", 4
 	if window := p.windows[method]; window > 0 {
 		lane, limit = method, window
@@ -153,7 +153,7 @@ type waitingPeer struct {
 func (p *waitingPeer) CommandWindow(method string) int {
 	return map[string]int{terminalRead: 2}[method]
 }
-func (p *waitingPeer) CallCommandParams(ctx context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
+func (p *waitingPeer) CallCommandPatient(ctx context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
 	if method != terminalRead {
 		p.writes <- string(params)
 		return p2p.CommandResponse{Result: params}, nil
@@ -202,5 +202,52 @@ func TestCommandRelayTypesWhileReadWaits(t *testing.T) {
 	}
 	if peer.reads != 2 {
 		t.Fatalf("讀取 %d 次", peer.reads)
+	}
+}
+
+type expiringPeer struct {
+	calls  map[string]int
+	expire int
+}
+
+func (p *expiringPeer) CommandWindow(string) int { return 0 }
+func (p *expiringPeer) CallCommandPatient(_ context.Context, method string, params json.RawMessage) (p2p.CommandResponse, error) {
+	if p.calls[method]++; p.calls[method] <= p.expire {
+		return p2p.CommandResponse{Code: "expired"}, fmt.Errorf("%w：expired", p2p.ErrCommandInterrupted)
+	}
+	return p2p.CommandResponse{Result: params}, nil
+}
+
+// 被控端回報逾期時尚未執行；可重複的操作只重試一次，建立目錄等操作不重試。
+func TestCommandRelayRetriesExpiredBlocksOnce(t *testing.T) {
+	for _, test := range []struct {
+		action        string
+		expire, calls int
+		fails         bool
+	}{
+		{"xfer.read", 1, 2, false}, {"xfer.write", 1, 2, false}, {"xfer.read", 5, 2, true}, {"xfer.mkdir", 1, 1, true}, {"xfer.commit", 1, 1, true},
+	} {
+		peer := &expiringPeer{calls: map[string]int{}, expire: test.expire}
+		relay := &commandRelay{ctx: t.Context(), peer: peer, prefix: "xfer."}
+		out := relay.call(relayRequests(test.action)[0])
+		if peer.calls[test.action] != test.calls || (out.Error != "") != test.fails {
+			t.Errorf("%s 逾期 %d 次：呼叫 %d 次，回覆 %+v", test.action, test.expire, peer.calls[test.action], out)
+		}
+	}
+}
+
+type refusingPeer struct{ code string }
+
+func (p refusingPeer) CommandWindow(string) int { return 0 }
+func (p refusingPeer) CallCommandPatient(context.Context, string, json.RawMessage) (p2p.CommandResponse, error) {
+	return p2p.CommandResponse{Code: p.code, Error: "輸入過快，請重新連線。"}, fmt.Errorf("%s：輸入過快，請重新連線。", p.code)
+}
+
+// 命令列視窗以整句文字查詢翻譯並直接顯示，不可帶有內部代碼。
+func TestTerminalErrorIsShownWithoutInternalCode(t *testing.T) {
+	relay := &commandRelay{ctx: t.Context(), peer: refusingPeer{"failed"}, prefix: "terminal."}
+	out := relay.call(agentremote.Request{ID: "1", Action: "terminal.write", Expires: time.Now().Add(time.Minute).UnixMilli()})
+	if out.Error != "輸入過快，請重新連線。" || out.Code != "failed" {
+		t.Fatalf("%+v", out)
 	}
 }

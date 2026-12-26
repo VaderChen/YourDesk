@@ -25,6 +25,7 @@ const (
 	chunkSize        = 28 * 1024
 	frameHeaderSize  = 44
 	maxScreenBuffer  = 2 * 1024 * 1024
+	tailProbes       = 3 // 此版本的 pion/sctp 須收到三次缺口回報才會提早重送。
 )
 
 type Frame struct {
@@ -105,7 +106,10 @@ type Peer struct {
 	disconnectReason string
 	done             chan struct{}
 	doneOnce         sync.Once
+	setupOnce        sync.Once
 	controlSender    orderedControlSender
+	pathDelay        networkDelay
+	tail             tailProbe
 }
 
 func config() webrtc.Configuration {
@@ -472,6 +476,8 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 		return err
 	}
 	p.sentBytes.Add(uint64(len(data)))
+	now := time.Now()
+	p.tail.sent(dc.Label() == AudioChannel, now, p.tailProbeDelay(now), p.sendTailProbe)
 	return nil
 }
 

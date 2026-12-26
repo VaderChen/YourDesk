@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"image"
 	"log/slog"
 	"sync"
@@ -257,7 +256,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		}
 		if c.Type == "desktop-unavailable" {
 			if !silent {
-				fatal(fmt.Errorf("此裝置沒有桌面環境，請改用命令列連線。"))
+				fatal(userError("此裝置沒有桌面環境，請改用命令列連線。"))
 			}
 			cancel()
 			return
@@ -288,6 +287,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 			}
 			g.rawSupported.Store(true)
 			g.enhancementSupported.Store(c.EnhancementSupported)
+			g.pixelScroll.Store(c.PixelScroll)
 			return
 		}
 	})
@@ -322,6 +322,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		_, diagnostic.bytes = peer.TrafficBytes()
 		lastFrames := g.presentedFrames.Load()
 		lastRendered := g.renderedFrames.Load()
+		probed := video.DecodeCapabilitiesReady()
 		for {
 
 			diagnostic.report(&stats, g, peer)
@@ -366,6 +367,8 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 				return
 			case <-ticker.C:
 			case <-codecRefresh:
+			case <-probed: // 剛確認可解碼的格式，不等下一秒才公告。
+				probed = nil
 			}
 		}
 	}()

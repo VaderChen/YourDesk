@@ -2945,20 +2945,40 @@
     "再度検出してから適用してください。",
     "다시 감지한 후 적용하세요."
   ],
+  "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。": [
+    "Connection failed. Check the remote app and network.",
+    "接続できません。接続先のアプリとネットワークを確認してください。",
+    "연결하지 못했습니다. 상대 앱과 네트워크를 확인하세요."
+  ],
   "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。": [
     "Connection failed. Check the remote app and network. The remote computer may not support Tailcat. Update its YourDesk, or turn off Tailcat and retry.",
     "接続できません。接続先のアプリとネットワークを確認してください。 接続先が Tailcat に未対応の可能性があります。YourDesk を更新するか、Tailcat をオフにして再試行してください。",
     "연결하지 못했습니다. 상대 앱과 네트워크를 확인하세요. 상대 컴퓨터가 Tailcat을 지원하지 않을 수 있습니다. YourDesk를 업데이트하거나 Tailcat을 끄고 다시 시도하세요."
+  ],
+  "遠端握手資料已過期，請重新啟動遠端 Client，並確認雙方系統時間正確。": [
+    "Connection data expired. Restart the remote app and check both computers’ clocks.",
+    "接続情報の期限が切れました。接続先のアプリを再起動し、両方の時計を確認してください。",
+    "연결 정보가 만료되었습니다. 상대 앱을 재시작하고 양쪽 시간을 확인하세요."
   ],
   "遠端握手資料已過期，請重新啟動遠端 Client，並確認雙方系統時間正確。 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。": [
     "Connection data expired. Restart the remote app and check both computers’ clocks. The remote computer may not support Tailcat. Update its YourDesk, or turn off Tailcat and retry.",
     "接続情報の期限が切れました。接続先のアプリを再起動し、両方の時計を確認してください。 接続先が Tailcat に未対応の可能性があります。YourDesk を更新するか、Tailcat をオフにして再試行してください。",
     "연결 정보가 만료되었습니다. 상대 앱을 재시작하고 양쪽 시간을 확인하세요. 상대 컴퓨터가 Tailcat을 지원하지 않을 수 있습니다. YourDesk를 업데이트하거나 Tailcat을 끄고 다시 시도하세요."
   ],
+  "等待遠端握手逾時；Client 已註冊，但尚未完成連線。請更新或重新啟動遠端 Client 後再試。": [
+    "Connection timed out. Update or restart the remote app and retry.",
+    "接続がタイムアウトしました。接続先のアプリを更新または再起動してください。",
+    "연결 시간이 초과되었습니다. 상대 앱을 업데이트하거나 다시 시작하세요."
+  ],
   "等待遠端握手逾時；Client 已註冊，但尚未完成連線。請更新或重新啟動遠端 Client 後再試。 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。": [
     "Connection timed out. Update or restart the remote app and retry. The remote computer may not support Tailcat. Update its YourDesk, or turn off Tailcat and retry.",
     "接続がタイムアウトしました。接続先のアプリを更新または再起動してください。 接続先が Tailcat に未対応の可能性があります。YourDesk を更新するか、Tailcat をオフにして再試行してください。",
     "연결 시간이 초과되었습니다. 상대 앱을 업데이트하거나 다시 시작하세요. 상대 컴퓨터가 Tailcat을 지원하지 않을 수 있습니다. YourDesk를 업데이트하거나 Tailcat을 끄고 다시 시도하세요."
+  ],
+  "無法完成連線服務握手，請檢查網路與遠端 Client 狀態。": [
+    "Could not establish a connection. Check the network and remote app.",
+    "接続を確立できません。ネットワークと接続先のアプリを確認してください。",
+    "연결을 설정하지 못했습니다. 네트워크와 상대 앱을 확인하세요."
   ],
   "無法完成連線服務握手，請檢查網路與遠端 Client 狀態。 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。": [
     "Could not establish a connection. Check the network and remote app. The remote computer may not support Tailcat. Update its YourDesk, or turn off Tailcat and retry.",
@@ -3010,10 +3030,25 @@
     "シェルが終了しました。",
     "셸이 종료되었습니다."
   ],
-  "輸入過多，請重新連線。": [
-    "Too much input. Please reconnect.",
-    "入力が多すぎます。再接続してください。",
-    "입력이 너무 많습니다. 다시 연결하세요."
+  "站台設定無法讀取，已從空白開始；原檔保留為 {0}": [
+    "Saved sites could not be read, so the list starts empty. The original file is kept at {0}",
+    "保存済みの接続先を読み取れないため、空の状態で開始しました。元のファイルは {0} に残しています",
+    "저장된 사이트를 읽을 수 없어 빈 목록으로 시작합니다. 원본 파일은 {0}에 보관했습니다"
+  ],
+  "偏好設定無法讀取，已改用預設值；原檔保留為 {0}": [
+    "Preferences could not be read, so defaults are used. The original file is kept at {0}",
+    "環境設定を読み取れないため、既定値を使用しています。元のファイルは {0} に残しています",
+    "환경설정을 읽을 수 없어 기본값을 사용합니다. 원본 파일은 {0}에 보관했습니다"
+  ],
+  "輸入超過 256 KB，這次沒有送出。": [
+    "The input is over 256 KB and was not sent.",
+    "入力が 256 KB を超えたため、今回は送信しませんでした。",
+    "입력이 256 KB를 초과하여 이번에는 보내지 않았습니다."
+  ],
+  "遠端程式尚未讀取輸入，會在可以接收時繼續送出。": [
+    "The remote program is not reading input yet. Sending continues when it does.",
+    "リモートのプログラムがまだ入力を読み取っていません。受け取れるようになると送信を続けます。",
+    "원격 프로그램이 아직 입력을 읽지 않고 있습니다. 받을 수 있게 되면 계속 보냅니다."
   ],
   "終端機輸入已中斷。": [
     "Terminal input was interrupted.",
@@ -3094,6 +3129,11 @@
     "Waiting for remote shell output…",
     "リモートシェルの出力を待機中…",
     "원격 셸 출력을 기다리는 중…"
+  ],
+  "網路暫時中斷，恢復後會自動繼續。": [
+    "The network is interrupted. The shell continues when it returns.",
+    "ネットワークが一時的に途切れています。復旧すると自動的に続行します。",
+    "네트워크가 일시적으로 끊겼습니다. 복구되면 자동으로 계속합니다."
   ],
   "尚未收到命令列輸出，請確認遠端 Shell 狀態。": [
     "No shell output yet. Check the remote shell.",
@@ -3419,6 +3459,11 @@
     "Remote network recovery timed out. Please reconnect.",
     "リモートネットワークの復帰がタイムアウトしました。再接続してください。",
     "원격 네트워크 복구 시간이 초과되었습니다. 다시 연결하세요."
+  ],
+  "已找到遠端裝置，但加密連線未能建立。請確認防火牆設定後重試。": [
+    "The remote device was found, but the encrypted connection could not be set up. Check your firewall settings and try again.",
+    "リモートデバイスは見つかりましたが、暗号化接続を確立できませんでした。ファイアウォールの設定を確認して、もう一度お試しください。",
+    "원격 장치를 찾았지만 암호화된 연결을 설정하지 못했습니다. 방화벽 설정을 확인한 후 다시 시도하세요."
   ],
   "遠端控制通道持續無回應，連線已結束。": [
     "The remote control channel stopped responding. The connection ended.",

@@ -38,6 +38,14 @@ func (p *Peer) setClipboardWindow(window uint32) {
 	p.notifyClipboardCredit()
 }
 
+// ClipboardFlowControlled 回報對端是否公告接收額度；沒有額度的舊版須由傳送端限制速度。
+func (p *Peer) ClipboardFlowControlled() bool {
+	f := &p.clipboardFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.window != 0
+}
+
 func (p *Peer) reserveClipboardSlot(lane int) bool {
 	f := &p.clipboardFlow
 	f.mu.Lock()

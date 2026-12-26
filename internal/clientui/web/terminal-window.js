@@ -9,32 +9,58 @@
  const term=new Terminal({cursorBlink:true,scrollback:5000,fontSize:14,fontFamily:'Menlo, Consolas, monospace',theme:{background:'#142019',foreground:'#e0ece3'}});
  const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open($('#terminal-screen'));
  const state={closed:false,opened:false,failed:false,ack:0,sequence:0,queue:[],sending:false,received:false};
- const status=text=>$('#terminal-status').textContent=i18n.t(text);
- const api=async(path,body)=>{
-  const response=await fetch(`/api/${path}`,{method:'POST',headers:{'X-YourDesk-Token':token,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
+ // 暫時的提示蓋在原本的狀態上，各自清除後還原。
+ let current=$('#terminal-status').textContent;const notices={};
+ const paint=()=>{$('#terminal-status').textContent=notices.refused||notices.stalled||notices.waiting||current;};
+ const status=text=>{current=i18n.t(text);paint();};
+ const notice=(kind,text)=>{notices[kind]=text&&!state.closed&&!state.failed?i18n.t(text):'';paint();};
+ // 讀取最多等待 2 秒就會回覆；久未回覆表示網路中斷，恢復後還原原本的訊息。
+ async function noticeStall(request){
+  const timer=setTimeout(()=>notice('stalled','網路暫時中斷，恢復後會自動繼續。'),7000);
+  try{return await request;}finally{clearTimeout(timer);notice('stalled','');}
+ }
+ // 網路中斷約 30 秒內恢復時可繼續，期限由本機伺服器決定；關閉視窗不等待。
+ const api=async(path,body,limit=40000)=>{
+  const response=await fetch(`/api/${path}`,{method:'POST',headers:{'X-YourDesk-Token':token,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(limit)});
   const out=await response.json();if(!response.ok)throw new Error(out.error||'操作未完成，請稍後重試。');return out;
  };
- const call=(action,params={})=>api('terminal',{session:key,instance,action,params});
+ const call=(action,params={})=>api('terminal',{session:key,instance,action,params},action==='close'?10000:undefined);
  async function closeAfterDisconnect(){
   try{
    const response=await fetch('/api/terminal/preferences',{headers:{'X-YourDesk-Token':token},signal:AbortSignal.timeout(3000)});
    if(response.ok&&(await response.json()).closeWindowOnDisconnect)await close();
   }catch{}
  }
- const fail=error=>{if(state.closed)return;state.failed=true;term.options.disableStdin=true;status(error.message);};
+ const fail=error=>{if(state.closed)return;state.failed=true;term.options.disableStdin=true;for(const kind in notices)notices[kind]='';status(error.message);};
+ // 遠端程式沒有讀取輸入時，被控端會拒收並回覆固定文字，且沒有寫入任何內容；保留原序號再送，直到收下為止。
+ async function write(data,sequence){
+  try{
+   for(;;){
+    try{await call('write',{data,sequence});return;}
+    catch(error){if(!error.message.includes('輸入過快'))throw error;}
+    notice('waiting','遠端程式尚未讀取輸入，會在可以接收時繼續送出。');
+    await new Promise(resolve=>setTimeout(resolve,250));
+    if(state.closed||state.failed)return;
+   }
+  }finally{notice('waiting','');}
+ }
  async function send(){
   if(state.sending||!state.opened||state.closed||state.failed)return;
   state.sending=true;
   // 等待前一次往返時累積的輸入合併送出；逐鍵往返會讓延遲高的網路愈打愈慢。
   try{while(state.queue.length&&!state.closed&&!state.failed){
    const bytes=state.queue.splice(0,2048);
-   await call('write',{data:btoa(String.fromCharCode(...bytes)),sequence:++state.sequence});
+   await write(btoa(String.fromCharCode(...bytes)),++state.sequence);
   }}
   catch(e){fail(e)}finally{state.sending=false}
  }
+ const MAX_QUEUE=256*1024;let refusal;
  const enqueue=bytes=>{
   if(state.closed||state.failed)return;
-  if(state.queue.length+bytes.length>49152){fail(new Error('輸入過多，請重新連線。'));return;}
+  // 只略過這一次輸入；視窗與執行中的工作不受影響。
+  if(state.queue.length+bytes.length>MAX_QUEUE){
+   notice('refused','輸入超過 256 KB，這次沒有送出。');clearTimeout(refusal);refusal=setTimeout(()=>notice('refused',''),6000);return;
+  }
   for(const byte of bytes)state.queue.push(byte);
   void send();
  };
@@ -60,7 +86,7 @@
   status('等待遠端命令列輸出…');
   waiting=setTimeout(()=>{if(!state.received&&!state.closed)status('尚未收到命令列輸出，請確認遠端 Shell 狀態。');},10000);
   while(!state.closed&&!state.failed){
-   const out=await call('read',{ack:state.ack,wait:2000,limit:11264});if(state.closed)break;
+   const out=await noticeStall(call('read',{ack:state.ack,wait:2000,limit:11264}));if(state.closed)break;
    if(out.data&&out.sequence>state.ack){
     const bytes=Uint8Array.from(atob(out.data),c=>c.charCodeAt(0));
     await new Promise(resolve=>term.write(bytes,resolve));state.ack=out.sequence;

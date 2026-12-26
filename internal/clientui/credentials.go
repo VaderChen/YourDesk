@@ -3,9 +3,10 @@ package clientui
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"os"
+	"log/slog"
 	"path/filepath"
+
+	"yourdesk/internal/settingsfile"
 )
 
 // 密碼獨立保存於本機私有設定檔，不回傳給 HTML 或寫入站台匯出資料。
@@ -14,16 +15,11 @@ func credentialID(signal, room string) string {
 	return hex.EncodeToString(sum[:])
 }
 func (s *server) credentials() (map[string]string, error) {
-	values := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.configPath), "credentials.json"))
-	if os.IsNotExist(err) {
-		return values, nil
+	values, kept, err := settingsfile.Load(filepath.Join(filepath.Dir(s.configPath), "credentials.json"), func() map[string]string { return map[string]string{} }, nil)
+	if kept != "" {
+		slog.Error("已記住的連線密碼無法讀取，須重新輸入", "kept", kept)
 	}
-	if err != nil {
-		return nil, err
-	}
-	err = json.Unmarshal(data, &values)
-	if values == nil {
+	if values == nil { // 內容為 null。
 		values = map[string]string{}
 	}
 	return values, err
@@ -49,5 +45,5 @@ func (s *server) remember(p *process) error {
 		delete(values, p.credentialKey)
 	}
 	p.pendingSecret = ""
-	return saveJSON(filepath.Join(filepath.Dir(s.configPath), "credentials.json"), values)
+	return settingsfile.Save(filepath.Join(filepath.Dir(s.configPath), "credentials.json"), values)
 }

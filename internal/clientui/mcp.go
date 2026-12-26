@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 	"yourdesk/internal/agentremote"
+	"yourdesk/internal/settingsfile"
 )
 
 // MCP 僅公開具名操作，不轉送任意 API，也不回傳 APP 密碼或完整程序參數。
@@ -58,6 +59,7 @@ type mcpDiagnostic struct {
 }
 type mcpAction struct {
 	expectedProcess *process
+	patient         bool            // 等到連線本身判定中斷，供檔案與命令列視窗使用。
 	Params          json.RawMessage `json:"-"`
 	Session         string          `json:"session"`
 	Action          string          `json:"action" jsonschema:"show、hide（不等待影格）；screenshot、move、button、key、scroll、text、display"`
@@ -172,12 +174,38 @@ func (s *server) mcpServer() *mcp.Server {
 const (
 	agentPendingLimit = 8
 	filePendingLimit  = 40 // 上傳與下載各自同時保有多個區塊，另留給目錄操作。
+
+	// 網路中斷約 30 秒後才判定斷線，之前恢復即可繼續。檔案與命令列視窗的操作都等到那時，
+	// 由連線本身決定是否中斷；本機各層的期限必須更長。
+	stallTimeout  = 35 * time.Second
+	stallResponse = stallTimeout + 5*time.Second
+	// 對端執行單一操作最多 5 秒；再久沒有回覆就提示網路可能中斷。
+	stallNotice = 7 * time.Second
 )
+
+// stalled 由持有 server.mu 的呼叫端使用。
+func (p *process) stalled(now time.Time) bool {
+	for _, since := range p.patientSince {
+		if now.Sub(since) >= stallNotice {
+			return true
+		}
+	}
+	return false
+}
+
+// awaitStall 放寬單一本機要求的期限；讀取期限也會取消處理中的要求，須一併放寬。
+func awaitStall(w http.ResponseWriter) {
+	control, deadline := http.NewResponseController(w), time.Now().Add(stallResponse)
+	_ = control.SetReadDeadline(deadline)
+	_ = control.SetWriteDeadline(deadline)
+}
 
 func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote.Response, error) {
 	timeout := 10 * time.Second
 	if in.Action == "video.snapshot" || in.Action == "screenshot" {
 		timeout = 35 * time.Second
+	} else if in.patient {
+		timeout = stallTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -224,13 +252,19 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 		s.trayChange()
 	}
 	p.agentPending[id] = ch
+	if in.patient {
+		if p.patientSince == nil {
+			p.patientSince = make(map[string]time.Time)
+		}
+		p.patientSince[id] = time.Now()
+	}
 	input, ok := p.stdin.(*processInput)
 	if !ok {
 		input = newProcessInput(p.stdin)
 		p.stdin = input
 	}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(p.agentPending, id); s.mu.Unlock() }()
+	defer func() { s.mu.Lock(); delete(p.agentPending, id); delete(p.patientSince, id); s.mu.Unlock() }()
 	err = input.Send(ctx, append(data, '\n'))
 	if err != nil {
 		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("無法傳送操作：%w；請確認遠端狀態，勿直接重送", err)
@@ -257,23 +291,15 @@ func (s *server) startMCP(ctx context.Context) (func(), error) {
 	tokenPath := filepath.Join(filepath.Dir(s.configPath), "mcp-token")
 	if token == "" {
 		data, err := os.ReadFile(tokenPath)
-		if os.IsNotExist(err) {
+		// 空檔是先前建立時中斷留下的，沒有可保留的內容。
+		if os.IsNotExist(err) || err == nil && len(bytes.TrimSpace(data)) == 0 {
 			b := make([]byte, 32)
 			if _, err = rand.Read(b); err != nil {
 				return nil, err
 			}
 			data = []byte(hex.EncodeToString(b))
-			f, e := os.OpenFile(tokenPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			if e != nil {
-				return nil, e
-			}
-			_, err = f.Write(data)
-			closeErr := f.Close()
-			if err != nil {
+			if err = settingsfile.Write(tokenPath, data); err != nil {
 				return nil, err
-			}
-			if closeErr != nil {
-				return nil, closeErr
 			}
 		} else if err != nil {
 			return nil, err

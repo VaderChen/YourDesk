@@ -161,3 +161,46 @@ func TestExplicitRawResetIsQueuedEvenWithoutHeldKeys(t *testing.T) {
 		}
 	}
 }
+
+// 工作者取出按下事件、尚未送出時失焦，本機之後不會再送出放開；重設不可因佇列已空而略過。
+func TestFocusLossReleasesKeyTakenByWorker(t *testing.T) {
+	s := &Sync{ctx: t.Context(), peer: &p2p.Peer{}, keys: newInputQueue(), held: map[string]p2p.Control{}}
+	sent := make(chan p2p.Control, 8)
+	finished := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.SendControl(p2p.Control{Type: "key", Key: "a", Down: true}); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := s.keys.Pop(ctx.Done()) // 工作者剛取出，還沒取得鎖。
+	s.CancelKeys("失焦")
+	if job.generation == s.generation || s.keys.Len() != 1 {
+		t.Fatal("取出中的按下事件沒有被取消，遠端會留下卡住的按鍵")
+	}
+	go func() {
+		defer close(finished)
+		s.keyboardWithSender(ctx, func(c p2p.Control) error { sent <- c; return nil })
+	}()
+	if c := <-sent; c.Type != "raw-key-reset" {
+		t.Fatalf("重設屏障送出 %+v", c)
+	}
+	// 處理完後沒有輸入時，失焦期間每一幀的取消都不再送出封包。
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		active := s.inputActive
+		s.mu.Unlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("輸入處理完後仍視為進行中")
+		}
+	}
+	for range 10 {
+		s.CancelKeys("失焦")
+	}
+	if s.keys.Len() != 0 {
+		t.Fatal("閒置時仍持續送出重設")
+	}
+	cancel()
+	<-finished
+}

@@ -16,6 +16,8 @@ const CommandVersion = 1
 const (
 	maxActiveCommands = 4  // 未另行公告額度的指令共用；舊版對端對所有指令都是此值。
 	maxCommandWindow  = 16 // 單一指令可公告的同時處理數量上限。
+	// 上傳與下載可各自用滿額度，仍須留給存活確認與其他操作。
+	maxPendingCommands = 2*maxCommandWindow + 32
 )
 
 var ErrCommandUnsupported = errors.New("對端未提供此 P2P 指令")
@@ -27,6 +29,8 @@ type CommandCapabilities struct {
 	Methods         []string `json:"methods"`
 	// Windows 是各指令可同時處理的數量，不佔用其他指令的共用額度。
 	Windows map[string]int `json:"windows,omitempty"`
+	// PathFailover 表示此端會在使用中的路徑中斷時改走另一條。
+	PathFailover bool `json:"pathFailover,omitempty"`
 }
 type CommandRequest struct {
 	TimeoutMS *int64          `json:"timeoutMs,omitempty"`
@@ -75,7 +79,7 @@ func (p *Peer) localCommands() CommandCapabilities {
 		methods = append(methods, name)
 	}
 	sort.Strings(methods)
-	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true, ClipboardWindow: clipboardReceiveWindow, Windows: maps.Clone(p.commands.windows)}
+	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true, ClipboardWindow: clipboardReceiveWindow, Windows: maps.Clone(p.commands.windows), PathFailover: p.paths != nil}
 }
 func (p *Peer) announceCommands() {
 	// 取得清單與送出須為同一步；通道開啟與註冊同時發生時，較舊的清單不可最後送達。
@@ -164,20 +168,31 @@ func (p *Peer) CallCommand(ctx context.Context, method string) (CommandResponse,
 	return p.CallCommandParams(ctx, method, nil)
 }
 func (p *Peer) CallCommandParams(ctx context.Context, method string, params json.RawMessage) (CommandResponse, error) {
+	return p.callCommand(ctx, method, params, false)
+}
+
+// CallCommandPatient 等到 ctx 期限為止，可撐過短暫的網路中斷。請求與回覆都走可靠通道，
+// 網路恢復後各送達一次，不需重送；對端的執行期限由收到時起算，不受影響。
+// 舊版對端以絕對時間判斷期限，仍只等待 commandTimeout。
+func (p *Peer) CallCommandPatient(ctx context.Context, method string, params json.RawMessage) (CommandResponse, error) {
+	return p.callCommand(ctx, method, params, true)
+}
+
+func (p *Peer) callCommand(parent context.Context, method string, params json.RawMessage, patient bool) (CommandResponse, error) {
 	if len(params) > 8192 || (len(params) > 0 && !json.Valid(params)) {
 		return CommandResponse{}, errors.New("指令參數無效或過大")
 	}
 	if !p.SupportsCommand(method) {
 		return CommandResponse{}, ErrCommandUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	ctx, cancel := context.WithTimeout(parent, commandTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return CommandResponse{}, interruptedCommand(err)
 	}
 	p.commandsInit()
 	p.commands.mu.Lock()
-	if len(p.commands.pending) >= 32 {
+	if len(p.commands.pending) >= maxPendingCommands {
 		p.commands.mu.Unlock()
 		return CommandResponse{}, interruptedCommand(errors.New("P2P 指令等待佇列已滿"))
 	}
@@ -195,6 +210,9 @@ func (p *Peer) CallCommandParams(ctx context.Context, method string, params json
 	}
 	if err := p.SendControl(Control{Type: "command-request", CommandRequest: &request}); err != nil {
 		return CommandResponse{}, interruptedCommand(err)
+	}
+	if patient && relativeTimeout {
+		ctx = parent
 	}
 	select {
 	case out := <-ch:
@@ -220,8 +238,11 @@ func (p *Peer) handleCommand(c Control) bool {
 				}
 			}
 			p.commands.mu.Lock()
-			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout, ClipboardWindow: v.ClipboardWindow, Windows: maps.Clone(v.Windows)}
+			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout, ClipboardWindow: v.ClipboardWindow, Windows: maps.Clone(v.Windows), PathFailover: v.PathFailover}
 			p.commands.mu.Unlock()
+			if v.PathFailover && p.paths != nil {
+				p.paths.allowSwitch()
+			}
 			p.setClipboardWindow(v.ClipboardWindow)
 		}
 		return true

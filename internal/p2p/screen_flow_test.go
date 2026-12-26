@@ -30,6 +30,13 @@ func TestScreenQueueDelayTracksOldestUnacknowledged(t *testing.T) {
 	if d := q.delay(150, at(50)); d != 40*time.Millisecond {
 		t.Fatal("部分確認計算錯誤", d)
 	}
+	// 剛收齊的分片與尚未收齊的分片，都算接收端可能還沒取走的資料。
+	for buffered, want := range map[uint64]uint64{200: 100, 150: 50, 100: 100} {
+		c := screenQueue{sent: q.sent, marks: []screenMark{{100, at(0)}, {200, at(10)}, {300, at(20)}}}
+		if got := c.partial(buffered); got != want {
+			t.Fatalf("未確認 %d 時，未取走的分片為 %d，應為 %d", buffered, got, want)
+		}
+	}
 	if q.delay(0, at(50)) != 0 || len(q.marks) != 0 {
 		t.Fatal("全部確認後仍有延遲或保留紀錄")
 	}
@@ -45,13 +52,24 @@ func TestScreenQueueDelayTracksOldestUnacknowledged(t *testing.T) {
 // screenFlowPeers 以正式通道設定連接兩端；drop 返回 true 時遺失該 UDP 封包。
 func screenFlowPeers(t *testing.T, drop func(size int, fromHost bool) bool, receive func(Frame)) (*Peer, *webrtc.DataChannel) {
 	t.Helper()
+	var assembler frameAssembler
+	return delayedPeers(t, 0, drop, func(label string, data []byte) {
+		if f, ok := assembler.add(data); ok {
+			receive(f)
+		}
+	})
+}
+
+// delayedPeers 另加上單向延遲，並把收到的資料連同通道名稱交給 receive。
+func delayedPeers(t *testing.T, delay time.Duration, drop func(size int, fromHost bool) bool, receive func(label string, data []byte)) (*Peer, *webrtc.DataChannel) {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", MinDelay: delay, LoggerFactory: logging.NewDefaultLoggerFactory()})
 	check(err)
 	const hostIP = "10.0.0.1"
 	connect := func(ip string) *webrtc.PeerConnection {
@@ -76,13 +94,8 @@ func screenFlowPeers(t *testing.T, drop func(size int, fromHost bool) bool, rece
 	dc, err := host.CreateDataChannel(ScreenChannel, screenChannelOptions())
 	check(err)
 	p.screen = dc
-	var assembler frameAssembler
 	viewer.OnDataChannel(func(dc *webrtc.DataChannel) {
-		dc.OnMessage(func(m webrtc.DataChannelMessage) {
-			if f, ok := assembler.add(m.Data); ok {
-				receive(f)
-			}
-		})
+		dc.OnMessage(func(m webrtc.DataChannelMessage) { receive(dc.Label(), m.Data) })
 	})
 	open := make(chan struct{})
 	dc.OnOpen(func() { close(open) })

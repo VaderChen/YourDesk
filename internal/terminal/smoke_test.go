@@ -93,7 +93,7 @@ func TestLocalP2PTerminalSmoke(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		for !v.SupportsCommand("terminal.close") {
+		for !v.SupportsCommand("terminal.open") { // 最後才公告，看到它表示其他指令都已可用。
 			select {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
@@ -175,11 +175,23 @@ func TestLocalP2PTerminalSmoke(t *testing.T) {
 	until("37 101")
 	t.Log("PASS: PTY resize 101×37")
 	output = ""
-	write("sleep 30\r")
-	time.Sleep(150 * time.Millisecond)
-	write("\x03")
-	write("printf 'INTERRUPT_%s\\n' OK\r")
-	until("INTERRUPT_OK")
+	write("printf 'SLEEPING_%s\\n' OK; sleep 30\r")
+	until("SLEEPING_OK")
+	// Shell 正在啟動前景程式或處理中斷時，中斷鍵與緊接著的輸入可能被 Shell 丟棄（不經 P2P 也一樣），
+	// 因此沒有成功就再按一次。始終沒有中斷時，30 秒內都不會執行到 printf。
+	for deadline := time.Now().Add(12 * time.Second); !strings.Contains(output, "INTERRUPT_OK"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("前景程序未中斷，輸出末段 %q", output[max(0, len(output)-400):])
+		}
+		time.Sleep(150 * time.Millisecond)
+		write("\x03")
+		time.Sleep(150 * time.Millisecond)
+		write("printf 'INTERRUPT_%s\\n' OK\r")
+		for wait := time.Now().Add(time.Second); time.Now().Before(wait) && !strings.Contains(output, "INTERRUPT_OK"); {
+			read()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	t.Log("PASS: Ctrl+C 中斷前景程序")
 	output = ""
 	write("awk 'BEGIN { for(i=0;i<12000;i++) print \"abcdefghijklmnopqrstuvwxyz0123456789\"; print \"BULK_END\" }'\r")

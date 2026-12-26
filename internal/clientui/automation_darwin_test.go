@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 	"yourdesk/internal/security"
+	"yourdesk/internal/settingsfile"
 )
 
 func TestSiriBridgeSmoke(t *testing.T) {
@@ -78,7 +79,7 @@ func TestSiriBridgeSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saveJSON(filepath.Join(dir, "credentials.json"), map[string]string{credentialID("", "123"): secret}); err != nil {
+	if err := settingsfile.Save(filepath.Join(dir, "credentials.json"), map[string]string{credentialID("", "123"): secret}); err != nil {
 		t.Fatal(err)
 	}
 	if w := call("connect", "one", auth, ""); w.Code != 200 {

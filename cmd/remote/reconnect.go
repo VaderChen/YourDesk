@@ -108,6 +108,7 @@ func (g *game) updateReconnect() error {
 		g.streamResult.Store(nil)
 		g.rawSupported.Store(false)
 		g.enhancementSupported.Store(false)
+		g.pixelScroll.Store(false)
 		r.begin(g.connection)
 		emitUIEvent("reconnecting", "")
 	}

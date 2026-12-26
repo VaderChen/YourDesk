@@ -35,6 +35,7 @@ type fileDownloadClient struct {
 	mu                                            sync.RWMutex
 	endpoint, token, session, instance, downloads string
 	client                                        *http.Client
+	ahead                                         map[string]*aheadFile
 }
 
 type fileDownloadCallError struct {
@@ -228,10 +229,13 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 			err = errors.New("無法儲存下載：請確認下載目錄權限與剩餘空間")
 		}
 	}()
+	ahead := c.takeAhead(ctx, path)
 	meta, validatedEpoch, err := c.downloadCheckpoint(ctx, control, path, nil, nil)
 	if err != nil {
 		return
 	}
+	// 內容在這次查詢之前已讀完，版本仍相同即為目前的內容，不必再讀取與查詢。
+	verified := ahead != nil && sameDownloadMetadata(ahead.meta, meta)
 	if meta.Directory || !safeDownloadName(meta.Name) || meta.Size < 0 || meta.Size > 2<<30 || meta.Modified == "" {
 		return out, errors.New("只能下載名稱有效且不超過 2 GiB 的一般檔案")
 	}
@@ -306,6 +310,13 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 	}
 	emitProgress(0)
 	var offset int64
+	if verified {
+		if _, err = f.Write(ahead.data); err != nil {
+			return out, err
+		}
+		offset = int64(len(ahead.data))
+		emitProgress(offset)
+	}
 	for offset < meta.Size {
 		if err = ctx.Err(); err != nil {
 			return out, err
@@ -340,8 +351,10 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 		}
 	}
 	// 包含零位元檔，提交前再驗證快照，以免完成後才發現遠端來源已變更。
-	if _, _, err = c.downloadCheckpoint(ctx, control, path, &meta, nil); err != nil {
-		return out, err
+	if !verified {
+		if _, _, err = c.downloadCheckpoint(ctx, control, path, &meta, nil); err != nil {
+			return out, err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return out, err

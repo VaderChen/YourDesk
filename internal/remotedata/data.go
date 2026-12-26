@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 	"yourdesk/internal/p2p"
@@ -209,118 +211,198 @@ func search(ctx context.Context, home string, in Search) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	select {
+	case searchSlots <- struct{}{}:
+	default:
+		return nil, errors.New("先前的搜尋仍在等待遠端檔案系統回應，請稍後再試")
+	}
 	root, err := os.OpenRoot(home)
 	if err != nil {
+		<-searchSlots
 		return nil, err
 	}
-	defer root.Close()
-	ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	s := &searcher{root: root, home: home, in: in, query: strings.ToLower(in.Query), content: []byte(in.Content), entries: []Entry{}}
+	limited, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
-	entries := []Entry{}
-	visited, skipped, budget := 0, 0, 0
-	truncated := false
-	stopped := false
-	query := strings.ToLower(in.Query)
-	content := []byte(in.Content)
-	var contentBuffer []byte // One request owns the scratch space across the entire walk.
-	var walk func(string, int) error
-	walk = func(dir string, depth int) error {
-		if stopped {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			truncated = true
-			return err
-		}
-		info, err := root.Lstat(dir)
-		if err != nil || !info.IsDir() {
-			if err == nil {
-				err = errors.New("搜尋路徑不是一般目錄")
+	// 開啟資料夾可能停住，例如 macOS 正在等待使用者允許存取；期限到時先回傳已找到的結果。
+	done := make(chan error, 1)
+	go func() {
+		defer func() { root.Close(); <-searchSlots }()
+		done <- s.run(limited, name)
+	}()
+	select {
+	case err = <-done:
+	case <-limited.Done():
+		s.note(false, true)
+	}
+	if e := ctx.Err(); e != nil {
+		err = e
+	}
+	return s.result(err)
+}
+
+const searchResponse = 11000
+
+var (
+	searchTimeout = 2500 * time.Millisecond
+	searchVisits  = 50000
+	// 停住的搜尋會留在背景直到系統回應；限制數量，重試時不會持續累積。
+	searchSlots         = make(chan struct{}, 4)
+	openSearchDirectory = openDirectory
+)
+
+// searcher 逐層搜尋：淺層的項目先看，單一龐大的資料夾不會用完額度而遺漏其他位置。
+type searcher struct {
+	root      *os.Root
+	home      string
+	in        Search
+	query     string
+	content   []byte
+	buffer    []byte // One request owns the scratch space across the entire walk.
+	mu        sync.Mutex
+	entries   []Entry
+	size      int
+	visited   int
+	skipped   int
+	truncated bool
+}
+
+func (s *searcher) result(err error) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil && len(s.entries) == 0 {
+		return nil, err
+	}
+	return map[string]any{"entries": slices.Clone(s.entries), "visited": s.visited, "skipped": s.skipped, "truncated": s.truncated, "contentBytesPerFile": 65536}, nil
+}
+
+func (s *searcher) note(skipped, truncated bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if skipped {
+		s.skipped++
+	}
+	s.truncated = s.truncated || truncated
+}
+
+func (s *searcher) run(ctx context.Context, start string) error {
+	level := []string{start}
+	for depth := 1; len(level) > 0; depth++ {
+		var next []string
+		for _, dir := range level {
+			children, more, err := s.directory(ctx, dir)
+			if err != nil {
+				if depth == 1 {
+					return err
+				}
+				s.note(true, false)
 			}
-			return err
-		}
-		f, err := openDirectory(root, dir)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		for {
-			items, readErr := f.ReadDir(64)
-			for _, item := range items {
-				if stopped || ctx.Err() != nil || visited >= 5000 || len(entries) >= in.Limit {
-					stopped = true
-					truncated = true
-					return nil
-				}
-				visited++
-				path := filepath.Join(dir, item.Name())
-				if item.Type()&os.ModeSymlink != 0 {
-					skipped++
-					continue
-				}
-				info, e := item.Info()
-				if e != nil {
-					skipped++
-					continue
-				}
-				match := strings.Contains(strings.ToLower(item.Name()), query)
-				if match && in.Content != "" {
-					match = false
-					if info.Mode().IsRegular() {
-						file, e := openRegular(root, path)
-						if e == nil {
-							contentBuffer, e = readSearchContent(file, contentBuffer, info.Size())
-							file.Close()
-							if e == nil && utf8.Valid(contentBuffer) && !bytes.ContainsRune(contentBuffer, 0) {
-								match = bytes.Contains(contentBuffer, content)
-							}
-							if info.Size() > 65536 {
-								truncated = true
-							}
-						} else {
-							skipped++
-						}
-					}
-				}
-				if match {
-					entry := Entry{filepath.Join(home, path), info.IsDir(), info.Size(), info.ModTime().UTC().Format(time.RFC3339Nano)}
-					b, _ := json.Marshal(entry)
-					if budget+len(b) > 11000 {
-						stopped = true
-						truncated = true
-						return nil
-					}
-					budget += len(b) + 1
-					entries = append(entries, entry)
-				}
-				if info.IsDir() {
-					if depth < in.Depth {
-						if e = walk(path, depth+1); e != nil {
-							skipped++
-						}
-					} else {
-						truncated = true
-					}
-				}
-				if stopped || ctx.Err() != nil || visited >= 5000 || len(entries) >= in.Limit {
-					stopped = true
-					truncated = true
-					return nil
-				}
-			}
-			if readErr == io.EOF {
+			if !more {
+				s.note(false, true)
 				return nil
 			}
-			if readErr != nil {
-				return readErr
+			next = append(next, children...)
+		}
+		if depth == s.in.Depth && len(next) > 0 {
+			s.note(false, true)
+			return nil
+		}
+		level = next
+	}
+	return nil
+}
+
+// directory 比對一個資料夾並回傳其子資料夾；more 為 false 表示已達期限、額度或筆數上限。
+func (s *searcher) directory(ctx context.Context, dir string) (children []string, more bool, err error) {
+	if ctx.Err() != nil {
+		return nil, false, nil
+	}
+	info, err := s.root.Lstat(dir)
+	if err != nil {
+		return nil, true, err
+	}
+	if !info.IsDir() {
+		return nil, true, errors.New("搜尋路徑不是一般目錄")
+	}
+	f, err := openSearchDirectory(s.root, dir)
+	if err != nil {
+		return nil, true, err
+	}
+	defer f.Close()
+	for {
+		items, readErr := f.ReadDir(256)
+		for _, item := range items {
+			if ctx.Err() != nil || !s.visit() {
+				return children, false, nil
+			}
+			if item.Type()&os.ModeSymlink != 0 {
+				s.note(true, false)
+				continue
+			}
+			path := filepath.Join(dir, item.Name())
+			if item.IsDir() {
+				children = append(children, path)
+			}
+			if strings.Contains(strings.ToLower(item.Name()), s.query) && !s.match(path, item) {
+				return children, false, nil
 			}
 		}
+		if readErr == io.EOF {
+			return children, true, nil
+		}
+		if readErr != nil {
+			return children, true, readErr
+		}
 	}
-	err = walk(name, 1)
-	if err != nil && len(entries) == 0 {
-		return nil, err
+}
+
+func (s *searcher) visit() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.visited >= searchVisits || len(s.entries) >= s.in.Limit {
+		return false
 	}
-	return map[string]any{"entries": entries, "visited": visited, "skipped": skipped, "truncated": truncated, "contentBytesPerFile": 65536}, nil
+	s.visited++
+	return true
+}
+
+// match 處理檔名相符的項目；回傳 false 表示回應已滿。只有這些項目需要查詢檔案資訊。
+func (s *searcher) match(path string, item os.DirEntry) bool {
+	info, err := item.Info()
+	if err != nil {
+		s.note(true, false)
+		return true
+	}
+	if s.in.Content != "" && !s.contains(path, info) {
+		return true
+	}
+	entry := Entry{filepath.Join(s.home, path), info.IsDir(), info.Size(), info.ModTime().UTC().Format(time.RFC3339Nano)}
+	b, _ := json.Marshal(entry)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.size+len(b) > searchResponse {
+		return false
+	}
+	s.size += len(b) + 1
+	s.entries = append(s.entries, entry)
+	return true
+}
+
+func (s *searcher) contains(path string, info os.FileInfo) bool {
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := openRegular(s.root, path)
+	if err != nil {
+		s.note(true, false)
+		return false
+	}
+	defer file.Close()
+	if info.Size() > 65536 {
+		s.note(false, true)
+	}
+	s.buffer, err = readSearchContent(file, s.buffer, info.Size())
+	return err == nil && utf8.Valid(s.buffer) && !bytes.ContainsRune(s.buffer, 0) && bytes.Contains(s.buffer, s.content)
 }
 
 // The size is only an allocation hint: a file may grow after Stat. Read at most

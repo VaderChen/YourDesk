@@ -16,8 +16,12 @@ const legacyReadWindow = 3
 
 const terminalRead = "terminal.read"
 
+// 對端暫時停住（例如系統忙碌或剛喚醒）時，操作可能在執行前就逾期。
+// 這些操作只讀取，或以檔案位置確認寫入，重試不會重複執行。
+var repeatable = map[string]bool{terminalRead: true, "xfer.read": true, "xfer.write": true, "xfer.stat": true, "xfer.list": true}
+
 type commandPeer interface {
-	CallCommandParams(context.Context, string, json.RawMessage) (p2p.CommandResponse, error)
+	CallCommandPatient(context.Context, string, json.RawMessage) (p2p.CommandResponse, error)
 	CommandWindow(string) int
 }
 
@@ -84,12 +88,23 @@ func (r *commandRelay) call(req agentremote.Request) agentremote.Response {
 	}
 	ctx, stop := context.WithDeadline(r.ctx, time.UnixMilli(req.Expires))
 	defer stop()
-	for {
-		res, err := r.peer.CallCommandParams(ctx, req.Action, req.Params)
-		// 輸出以序號確認，重讀不會遺失或重複；網路短暫停頓時在期限內再試，不結束命令列。
-		if req.Action == terminalRead && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			continue
+	for retried := false; ; {
+		res, err := r.peer.CallCommandPatient(ctx, req.Action, req.Params)
+		if err != nil && ctx.Err() == nil {
+			// 舊版對端只等待固定時間；輸出以序號確認，重讀不會遺失或重複，在期限內再試，不結束命令列。
+			if req.Action == terminalRead && errors.Is(err, context.DeadlineExceeded) {
+				continue
+			}
+			if !retried && res.Code == "expired" && repeatable[req.Action] {
+				retried = true
+				continue
+			}
 		}
-		return commandAgentResponse(req.ID, res, err)
+		out := commandAgentResponse(req.ID, res, err)
+		// 命令列視窗直接顯示對端的說明；去掉前面的代碼才找得到翻譯。
+		if r.prefix == "terminal." && res.Error != "" && out.Code == res.Code {
+			out.Error = res.Error
+		}
+		return out
 	}
 }

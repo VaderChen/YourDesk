@@ -21,7 +21,9 @@ const (
 	maxLogBytes    = 5 << 20
 	maxEventBytes  = 64 << 10
 	maxQueuedBytes = 4 << 20
-	gateInterval   = time.Second // 每個程序都持續檢查，不宜過密；切換開關的程序本身立即生效。
+	// 其他程序切換開關後，多久以內跟著生效；切換的程序本身立即生效。
+	gateInterval = time.Second      // 記錄期間，關閉後須盡快停止。
+	idleInterval = 10 * time.Second // 平時關閉；每次檢查都會喚醒處理器，不宜過密。
 )
 
 type gateState struct{ enabled bool }
@@ -42,6 +44,8 @@ type logger struct {
 	meta          atomic.Pointer[metadata]
 	gate          atomic.Pointer[gateState]
 	gateMu        sync.Mutex // 僅開關 API 與背景輪詢使用，Event 不取得此鎖。
+	idle          time.Duration
+	switched      chan struct{} // 開關改變，重新計算下次檢查的時間。
 	queue         chan logRecord
 	queuedBytes   atomic.Int64
 	dropped       atomic.Uint64
@@ -66,7 +70,7 @@ func logDir() string {
 	return filepath.Join(cache, "YourDesk", "Logs")
 }
 func newLogger(dir string, sink logSink) *logger {
-	l := &logger{dir: dir, queue: make(chan logRecord, 128), stop: make(chan struct{}), done: make(chan struct{}), sink: sink}
+	l := &logger{dir: dir, queue: make(chan logRecord, 128), idle: idleInterval, switched: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), sink: sink}
 	l.gate.Store(&gateState{})
 	return l
 }
@@ -97,6 +101,10 @@ func (l *logger) setGate(enabled bool) {
 		}
 		// 每次切換使用新世代，避免關閉前排隊的紀錄在重新開啟後補寫。
 		if l.gate.CompareAndSwap(old, &gateState{enabled: enabled}) {
+			select {
+			case l.switched <- struct{}{}:
+			default:
+			}
 			return
 		}
 	}
@@ -109,20 +117,37 @@ func (l *logger) refreshGate() {
 }
 func (l *logger) watchGate() {
 	l.refreshGate()
-	ticker := time.NewTicker(gateInterval)
-	defer ticker.Stop()
+	interval := func() time.Duration {
+		if l.gate.Load().enabled {
+			return gateInterval
+		}
+		return l.idle
+	}
+	timer := time.NewTimer(interval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-l.stop:
 			return
-		case <-ticker.C:
+		case <-l.switched:
+		case <-timer.C:
 			l.refreshGate()
 		}
+		timer.Reset(interval())
 	}
 }
 
 // IsEnabled 僅讀取快取；跨程序開關由背景輪詢同步，不在網路回呼內 Stat。
 func IsEnabled() bool { return activeLogger().gate.Load().enabled }
+
+// CheckEnabled 在快取為關閉時直接查詢，供使用者剛開啟後就執行的操作使用；會存取檔案，不可用於網路回呼。
+func CheckEnabled() bool {
+	l := activeLogger()
+	if !l.gate.Load().enabled {
+		l.refreshGate()
+	}
+	return l.gate.Load().enabled
+}
 func SetDebug(enabled bool) error {
 	l := activeLogger()
 	l.gateMu.Lock()

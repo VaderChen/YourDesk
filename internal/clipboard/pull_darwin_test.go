@@ -85,3 +85,14 @@ func TestDAVRangesAndHeadRemainCorrect(t *testing.T) {
 		}
 	}
 }
+
+func TestDAVRefusesPartialReads(t *testing.T) {
+	request, response := httptest.NewRequest(http.MethodGet, "/file", nil), httptest.NewRecorder()
+	if refuseRange(response, request, 5) {
+		t.Fatal("拒絕了整份下載")
+	}
+	request.Header.Set("Range", "bytes=0-1048575")
+	if !refuseRange(response, request, 5) || response.Code != http.StatusRequestedRangeNotSatisfiable || response.Header().Get("Content-Range") != "bytes */5" || response.Body.Len() != 0 {
+		t.Fatalf("%d %v", response.Code, response.Header())
+	}
+}

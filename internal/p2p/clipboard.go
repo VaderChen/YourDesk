@@ -10,6 +10,7 @@ import (
 
 const MaxClipboardMessage = 20 * 1024
 
+// 舊版對端沒有接收額度，維持固定上限；其餘由 clipboardPacer 決定。
 // 影像和控制共用 SCTP。保留一個訊息的空間給 ack／pull，
 // 普通資料在持續壅塞時每次僅放行一個片段，避免等待通道完全清空。
 func clipboardWritable(lane, size int, buffered, control, screen uint64, waited time.Duration) bool {
@@ -100,13 +101,22 @@ func (p *Peer) SendClipboard(ctx context.Context, data []byte) error {
 		if control != nil {
 			controlBuffered = control.BufferedAmount()
 		}
-		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen &&
-			clipboardWritable(lane, len(data), dc.BufferedAmount(), controlBuffered, screenBuffered, time.Since(started)) {
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+			now, buffered := time.Now(), dc.BufferedAmount()
+			p.clipboardPacer.observe(buffered, now)
+			writable := false
+			if p.ClipboardFlowControlled() {
+				writable = p.clipboardPacer.writable(lane, len(data), controlBuffered, screenBuffered, now.Sub(started))
+			} else {
+				writable = clipboardWritable(lane, len(data), buffered, controlBuffered, screenBuffered, now.Sub(started))
+			}
 			// 額度僅限制傳送工作者，接收回呼不等磁碟或系統剪貼簿。
-			if p.reserveClipboardSlot(lane) {
+			if writable && p.reserveClipboardSlot(lane) {
 				err := p.sendData(dc, data)
 				if err != nil {
 					p.rollbackClipboardSlot(lane)
+				} else {
+					p.clipboardPacer.add(lane, len(data), now)
 				}
 				p.clipboardWriteMu.Unlock()
 				return err

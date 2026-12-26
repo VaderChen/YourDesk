@@ -2,8 +2,6 @@ package p2p
 
 import (
 	"context"
-	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +11,9 @@ import (
 )
 
 func openSockets() int {
-	stacks := make([]byte, 4<<20)
-	return strings.Count(string(stacks[:runtime.Stack(stacks, true)]), "p2p.wrapDiagnosticUDP.func1(")
+	diagnosticSockets.mu.Lock()
+	defer diagnosticSockets.mu.Unlock()
+	return len(diagnosticSockets.open)
 }
 
 // 被控端長期執行，每次連線與重新註冊都建立新的 PeerConnection；關閉後不得留下 socket。
@@ -24,7 +23,7 @@ func TestClosedPeerLeavesNoSockets(t *testing.T) {
 	defer cancel()
 	peak := 0
 	for range 3 {
-		pc, _, err := newTransportPC(ctx, ctx, &signaling.Client{}, peertransport.Native, true, "")
+		pc, _, err := newTransportPC(ctx, ctx, &signaling.Client{}, peertransport.Native, true, "", newPathFailover())
 		if err != nil {
 			t.Fatal(err)
 		}

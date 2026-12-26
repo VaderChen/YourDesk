@@ -37,6 +37,7 @@ import (
 	"yourdesk/internal/hostguard"
 	"yourdesk/internal/prelogin"
 	"yourdesk/internal/security"
+	"yourdesk/internal/settingsfile"
 	"yourdesk/internal/signaling"
 	"yourdesk/internal/superres"
 	"yourdesk/internal/video"
@@ -72,6 +73,7 @@ type process struct {
 	mcpOwned                     bool
 	mcpVisible                   bool
 	agentPending                 map[string]chan agentremote.Response
+	patientSince                 map[string]time.Time // 可撐過網路中斷的操作的開始時間，用來提示目前正在等待。
 	passwordProof                string
 	diagnostic                   *diagnosticRun
 	diagnosticConnection         bool
@@ -162,6 +164,7 @@ type server struct {
 	info                                  map[string]string
 	children                              map[string]*process
 	notice                                string
+	startupNotices                        []string // 啟動時設定檔損壞的說明；只在啟動時寫入。
 	hostConflict                          *hostguard.Owner
 	hostConflictPreflight                 bool
 }
@@ -196,32 +199,8 @@ func Run(ctx context.Context, options Options) error {
 	hardwareprobe.Start(probeCtx)
 	s := &server{options: options, executable: executable, configPath: filepath.Join(configDir, "sites.json"),
 		viewerClosed: make(chan struct{}, 1), children: make(map[string]*process), library: Library{Groups: []Group{}, Sites: []Site{}}}
-	if data, err := os.ReadFile(s.configPath); err == nil {
-		if err = json.Unmarshal(data, &s.library); err != nil {
-			return fmt.Errorf("站台設定無法讀取，請保留 %s：%w", s.configPath, err)
-		}
-		if err = validate(s.library); err != nil {
-			return fmt.Errorf("站台設定無效：%w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := s.loadSettings(); err != nil {
 		return err
-	}
-	s.preferences = Preferences{SelectedGroup: "*", MCPWhitelistEnabled: true, MCPWhitelist: []string{"127.0.0.1"}, ImageEnhancement: false, Interpolation: false, BitrateLimitMbps: 12, SourceFPSLimit: 20, KeyframeInterval: 10, Language: "auto", Theme: "default", DirectListen: options.DirectListen != ""}
-	if data, readErr := os.ReadFile(filepath.Join(configDir, "preferences.json")); readErr == nil {
-		if err := json.Unmarshal(data, &s.preferences); err != nil {
-			return fmt.Errorf("無法讀取介面設定：%w", err)
-		}
-		if s.preferences.BitrateLimitMbps < 1 || s.preferences.BitrateLimitMbps > 64 {
-			s.preferences.BitrateLimitMbps = 12
-		}
-		if s.preferences.SourceFPSLimit < 5 || s.preferences.SourceFPSLimit > 60 {
-			s.preferences.SourceFPSLimit = 20
-		}
-		if err := s.preferences.validate(); err != nil {
-			return err
-		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
 	}
 	if s.preferences.CodecGoal == "" {
 		s.preferences.CodecGoal = "balanced"
@@ -487,7 +466,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		if p := s.children["quick"]; p != nil {
 			quick = map[string]any{"room": p.room, "stage": p.stage, "authRequired": p.authRequired, "message": p.authMessage}
 		}
-		respond(w, 200, map[string]any{"incomingConnected": s.incomingActive, "prelogin": s.preloginState(), "info": s.info, "library": publicLibrary(s.library), "running": running, "sessions": sessions, "notice": s.notice, "hostConflict": s.hostConflict, "quick": quick, "passwordPrompt": s.passwordPrompt(), "preferences": s.preferences, "updates": s.updater.snapshot(), "hardwareJPEG": video.CachedHardwareJPEG().Encode, "superResolutionCapabilities": superres.Capabilities(), "coreMLModels": superres.Models(), "appleInterpolationSupported": frameinterp.AppleSupported(), "audioCapabilities": hardwareprobe.CachedAudioCapabilities(), "videoCapabilities": hardwareprobe.CachedVideoCapabilities(), "hardwareDetection": hardwareprobe.Snapshot()})
+		respond(w, 200, map[string]any{"incomingConnected": s.incomingActive, "prelogin": s.preloginState(), "info": s.info, "library": publicLibrary(s.library), "running": running, "sessions": sessions, "notice": s.notice, "startupNotices": s.startupNotices, "hostConflict": s.hostConflict, "quick": quick, "passwordPrompt": s.passwordPrompt(), "preferences": s.preferences, "updates": s.updater.snapshot(), "hardwareJPEG": video.CachedHardwareJPEG().Encode, "superResolutionCapabilities": superres.Capabilities(), "coreMLModels": superres.Models(), "appleInterpolationSupported": frameinterp.AppleSupported(), "audioCapabilities": hardwareprobe.CachedAudioCapabilities(), "videoCapabilities": hardwareprobe.CachedVideoCapabilities(), "hardwareDetection": hardwareprobe.Snapshot()})
 	case r.URL.Path == "/api/local-password" && r.Method == "PUT":
 		if s.preloginBusy || prelogin.Status().Managed() {
 			fail(w, errors.New("請先停用系統服務，再修改配對密碼。"))
@@ -832,31 +811,8 @@ func validate(l Library) error {
 	}
 	return nil
 }
-func (s *server) save(l Library) error { return saveJSON(s.configPath, l) }
+func (s *server) save(l Library) error { return settingsfile.Save(s.configPath, l) }
 
-func saveJSON(path string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), "yourdesk-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err != nil {
-		file.Close()
-		return err
-	}
-	if err = file.Sync(); err != nil {
-		file.Close()
-		return err
-	}
-	if err = file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
-}
 func (s *server) start(kind, siteID, binary string, args []string) error {
 	key := kind
 	if siteID != "" {

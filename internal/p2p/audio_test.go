@@ -23,6 +23,11 @@ func TestAudioBoundedAndControlResponsive(t *testing.T) {
 		defer b.mu.RUnlock()
 		return a.audio != nil && b.audio != nil && a.audio.ReadyState() == webrtc.DataChannelStateOpen
 	})
+	for side, dc := range map[string]*webrtc.DataChannel{"host": a.audio, "viewer": b.audio} {
+		if limit := dc.MaxRetransmits(); dc.Ordered() || limit == nil || *limit != 0 {
+			t.Fatalf("%s：聲音通道須不保證順序且不重傳", side)
+		}
+	}
 	for i := 1; i <= 120; i++ {
 		if err := a.SendControl(Control{Type: "move", X: float64(i) / 120, Y: 0.5}); err != nil {
 			t.Fatal(err)

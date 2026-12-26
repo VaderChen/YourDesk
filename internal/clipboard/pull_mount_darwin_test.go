@@ -3,6 +3,7 @@
 package clipboard
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -149,6 +150,55 @@ func TestMountedCopyNeverTruncatesSilently(t *testing.T) {
 			}
 		}
 	}
+}
+
+// 整份下載落後於讀取進度時，macOS 會以範圍要求提前讀取，最後一段超出檔尾；檔案不可因此變長，內容也不應傳兩次。
+func TestMountedCopyKeepsExactLength(t *testing.T) {
+	if os.Getenv("YOURDESK_CLIPBOARD_MOUNT") != "1" {
+		t.Skip("set YOURDESK_CLIPBOARD_MOUNT=1")
+	}
+	data := make([]byte, 5<<20+7)
+	_, _ = rand.NewChaCha8([32]byte{2}).Read(data)
+	s := New()
+	s.clipCtx = t.Context()
+	var delivered atomic.Int64
+	mount, release, err := mountOffer(&pullOffer{id: pullID(), s: s, entries: []pullEntry{{Name: "file.bin", Size: int64(len(data))}}}, func(int) io.ReadSeeker {
+		return io.NewSectionReader(&laggingDownload{data: data, delivered: &delivered}, 0, int64(len(data)))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	target := filepath.Join(t.TempDir(), "copy")
+	if output, err := exec.Command("/bin/cp", filepath.Join(mount, "file.bin"), target).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, output)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("內容不符：長度 %d，應為 %d：%v", len(got), len(data), err)
+	}
+	if n := delivered.Load(); n != int64(len(data)) {
+		t.Fatalf("檔案 %d 位元組，實際傳送 %d", len(data), n)
+	}
+}
+
+// 由檔頭開始的是整份下載，約 4 MB/s；其他位置開始的要求沒有延遲。
+type laggingDownload struct {
+	data      []byte
+	delivered *atomic.Int64
+	whole     bool
+}
+
+func (l *laggingDownload) ReadAt(p []byte, offset int64) (int, error) {
+	if l.whole = l.whole || offset == 0; l.whole {
+		time.Sleep(time.Duration(len(p)) * time.Second / (4 << 20))
+	}
+	n := copy(p, l.data[offset:])
+	l.delivered.Add(int64(n))
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 // 約 60 MB/s，讓中斷發生在複製途中；工作階段結束後讀取失敗。

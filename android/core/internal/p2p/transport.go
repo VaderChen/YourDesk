@@ -39,6 +39,9 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 		return nil, nil, err
 	}
 	settings := webrtc.SettingEngine{}
+	settings.SetSCTPRTOMax(retransmitTimeoutLimit)
+	settings.SetICEMaxBindingRequests(pathCheckLimit)
+	settings.SetDTLSRetransmissionInterval(handshakeRetransmitInterval)
 	// 兩端只交換實際 IP，不使用 .local 名稱。行動網路介面不支援群播時，
 	// ICE 啟動 mDNS 失敗後不會關閉已開啟的 socket。
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)

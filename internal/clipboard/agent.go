@@ -46,7 +46,7 @@ func (s *Sync) enqueueInputBatch(ctx context.Context, controls []p2p.Control) er
 	}
 	epoch, sessionDone := s.inputEpoch, s.ctx.Done()
 	result := make(chan error, 1)
-	accepted := s.keys.Push(keyJob{batch: append([]p2p.Control(nil), controls...), result: result, context: ctx, generation: s.generation}, 0)
+	accepted := s.pushLocked(keyJob{batch: append([]p2p.Control(nil), controls...), result: result, context: ctx, generation: s.generation}, 0)
 	s.mu.Unlock()
 	if !accepted {
 		return fmt.Errorf("輸入佇列已滿")

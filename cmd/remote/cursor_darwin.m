@@ -25,11 +25,21 @@ static double yd_pointer_time(void){
     return (double)t.tv_sec+(double)t.tv_nsec/1e9;
 }
 
+static atomic_bool preciseScroll=false;
+int yd_precise_scroll(void){return atomic_load(&preciseScroll);}
+
 // AppKit 主執行緒直接取系統游標，不依賴 GLFW 收到 mouseMoved。
 // 合併尚未執行的請求，UI 忙碌時不累积主執行緒工作。
 void yd_poll_native_pointer(void){
     if(atomic_exchange(&pointerPending,true))return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        static dispatch_once_t once;
+        dispatch_once(&once,^{
+            [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent *(NSEvent *event){
+                atomic_store(&preciseScroll,event.hasPreciseScrollingDeltas);
+                return event;
+            }];
+        });
         NSWindow *window=NSApp.keyWindow;
         Class viewer=NSClassFromString(@"GLFWWindow");
         int valid=NSApp.active && window && viewer && [window isKindOfClass:viewer];

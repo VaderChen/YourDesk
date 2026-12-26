@@ -19,7 +19,17 @@ const (
 	playbackIdle = 500 * time.Millisecond
 	// 封包到達時就會套用設定；此間隔只負責發現沒有封包時的變更與釋放播放裝置。
 	receiverPoll = 250 * time.Millisecond
+
+	// 開始播放前先累積這麼多包（約 60 ms），吸收網路抖動；太少會在開頭反覆中斷。
+	playbackLead = 3
+	// 連續遺失不超過這麼多包時以解碼器補償；更長的缺口補償聽起來不自然，重建解碼器。
+	maxConcealed = 5
 )
+
+// concealer 依先前的聲音推算一包遺失的內容。
+type concealer interface {
+	conceal() ([]byte, error)
+}
 
 type Status struct {
 	Generation uint64 `json:"generation"`
@@ -250,9 +260,14 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 
 // RunReceiver 只接受目前啟用世代；先開原生解碼器、後開播放裝置，不觸碰麥克風。
 func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Settings, report func(string), statusChanged ...func(Status)) {
+	runReceiver(ctx, openDevice, inbox, settings, report, statusChanged...)
+}
+
+func runReceiver(ctx context.Context, open func(int, int, int, int) (device, error), inbox <-chan []byte, settings func() Settings, report func(string), statusChanged ...func(Status)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var decoder, playback device
+	var waiting [][]byte // 播放裝置開啟前累積的聲音。
 	var current Settings
 	var sequence uint64
 	var lastPacket time.Time
@@ -278,10 +293,56 @@ func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Setti
 			playback.close()
 			playback = nil
 		}
+		waiting = nil
 		sequence = 0
 		publish(Status{Generation: current.Generation})
 	}
 	defer stop()
+	play := func(pcm []byte) error {
+		if len(pcm) == 0 {
+			return nil
+		}
+		if playback != nil {
+			_, err := playback.process(pcm)
+			return err
+		}
+		if waiting = append(waiting, pcm); len(waiting) < playbackLead {
+			return nil
+		}
+		var err error
+		if playback, err = open(4, 0, 0, 0); err != nil {
+			return err
+		}
+		for _, pcm := range waiting {
+			if _, err = playback.process(pcm); err != nil {
+				return err
+			}
+		}
+		waiting = nil
+		return nil
+	}
+	// 缺包時保留播放裝置：重開會丟棄已排入的聲音，並使後續每包都可能中斷。
+	fill := func(missing uint64) error {
+		if decoder == nil || missing == 0 {
+			return nil
+		}
+		if c, ok := decoder.(concealer); ok && missing <= maxConcealed {
+			for range missing {
+				pcm, err := c.conceal()
+				if err == nil {
+					err = play(pcm)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		// 避免 AAC 濾波歷史影響缺口後的聲音。
+		decoder.close()
+		decoder = nil
+		return nil
+	}
 	ticker := time.NewTicker(receiverPoll)
 	defer ticker.Stop()
 	for {
@@ -312,14 +373,13 @@ func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Setti
 		if err != nil || p.Generation != current.Generation || p.Codec != current.WireCodec() || p.Sequence <= sequence {
 			continue
 		}
-		// 缺包後重建解碼／播放，避免 AAC 濾波歷史或裝置佇列殘留。
-		if sequence > 0 && p.Sequence > sequence+1 {
-			stop()
+		if sequence > 0 {
+			err = fill(p.Sequence - sequence - 1)
 		}
 		sequence = p.Sequence
 		lastPacket = time.Now()
-		if decoder == nil {
-			decoder, err = openDevice(2, int(p.Codec), current.Bitrate(), 1)
+		if err == nil && decoder == nil {
+			decoder, err = open(2, int(p.Codec), current.Bitrate(), 1)
 		}
 		var pcm []byte
 		if err == nil {
@@ -327,18 +387,13 @@ func RunReceiver(ctx context.Context, inbox <-chan []byte, settings func() Setti
 		}
 		if err != nil && decoder != nil && decoder.hardware() {
 			decoder.close()
-			decoder, err = openNative(2, int(p.Codec), current.Bitrate(), 0)
+			decoder, err = open(2, int(p.Codec), current.Bitrate(), 0)
 			if err == nil {
 				pcm, err = decoder.process(p.Data)
 			}
 		}
-		if err == nil && len(pcm) > 0 {
-			if playback == nil {
-				playback, err = openNative(4, 0, 0, 0)
-			}
-			if err == nil {
-				_, err = playback.process(pcm)
-			}
+		if err == nil {
+			err = play(pcm)
 		}
 		if err != nil {
 			stop()

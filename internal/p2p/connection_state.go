@@ -26,6 +26,9 @@ func (p *Peer) bindConnectionStates() {
 			p.markClosedReason(iceFailureMessage)
 			_ = p.pc.Close()
 		}
+		if state == webrtc.ICEConnectionStateConnected {
+			p.limitSetup()
+		}
 	})
 }
 

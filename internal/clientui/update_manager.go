@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"yourdesk/internal/settingsfile"
 )
 
 const updateInterval = 12 * time.Hour
@@ -161,7 +163,7 @@ func (u *updateManager) saveLocked() {
 	if u.forceUpdate {
 		return
 	}
-	if err := saveJSON(u.path, u.state); err != nil {
+	if err := settingsfile.Save(u.path, u.state); err != nil {
 		slog.Warn("更新狀態保存失敗", "error", err)
 	}
 }

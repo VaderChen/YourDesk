@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+
+	"yourdesk/internal/settingsfile"
 )
 
 func TestPendingInstalledNotesSurviveNewReleaseCheck(t *testing.T) {
@@ -12,7 +14,7 @@ func TestPendingInstalledNotesSurviveNewReleaseCheck(t *testing.T) {
 	dir := t.TempDir()
 	// 已安裝版說明尚未確認，但背景檢查已找到下一版。
 	state := updateStatus{Version: "1.99.1231 build 2359", Available: true, NotesVersion: currentVersion(), ShowNotes: true, Notes: map[string][]string{"zh-Hant": {"本版更新"}}}
-	if err := saveJSON(filepath.Join(dir, "updates.json"), state); err != nil {
+	if err := settingsfile.Save(filepath.Join(dir, "updates.json"), state); err != nil {
 		t.Fatal(err)
 	}
 	u := newUpdateManager(context.Background(), dir)

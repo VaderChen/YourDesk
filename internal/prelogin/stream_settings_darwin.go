@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
+
+	"yourdesk/internal/settingsfile"
 )
 
 func UpdateStreamSettings(ctx context.Context, settings StreamSettings) error {
@@ -54,25 +54,4 @@ func requestStreamSettings(ctx context.Context, settings StreamSettings) error {
 	return readStreamSettingsReply(conn)
 }
 
-func saveStreamConfig(path string, config Config) error {
-	data, err := json.Marshal(config)
-	if err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".stream-config-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	if _, err = file.Write(data); err != nil {
-		return err
-	}
-	if err = file.Sync(); err != nil {
-		return err
-	}
-	if err = file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
-}
+func saveStreamConfig(path string, config Config) error { return settingsfile.Save(path, config) }

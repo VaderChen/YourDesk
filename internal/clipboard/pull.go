@@ -60,6 +60,9 @@ type pullOffer struct {
 	id       string
 	entries  []pullEntry
 	s        *Sync
+	small    smallFiles
+	// remote 由測試取代，用來模擬網路；空白時向對端讀取。
+	remote func(index int, offset int64, out []byte) (int, time.Duration, error)
 }
 type pullLease struct {
 	offer *pullOffer
@@ -225,7 +228,18 @@ func (o *pullOffer) fetch(index int, offset int64, out []byte) (int, time.Durati
 	if n == 0 {
 		return 0, 0, nil
 	}
-	s := o.s
+	if offset == 0 && n <= smallFile && int64(n) == o.entries[index].Size {
+		return o.readSmall(index, out[:n])
+	}
+	return o.request(index, offset, out[:n])
+}
+
+// request 向對端讀取一段內容，直到 out 全部填滿。
+func (o *pullOffer) request(index int, offset int64, out []byte) (int, time.Duration, error) {
+	if o.remote != nil {
+		return o.remote(index, offset, out)
+	}
+	n, s := len(out), o.s
 	id := pullID()
 	ch := make(chan pullResult, pullReadSize/dataChunk+1)
 	s.pull.Lock()

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"yourdesk/internal/security"
+	"yourdesk/internal/settingsfile"
 )
 
 const Hint = "登入系統後自動啟動 YourDesk。"
@@ -96,19 +97,7 @@ func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".yourdesk-autostart-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return settingsfile.Write(path, data)
 }
 func removeFile(path string) error {
 	err := os.Remove(path)

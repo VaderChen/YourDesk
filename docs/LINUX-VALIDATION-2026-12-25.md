@@ -24,3 +24,9 @@ Ubuntu 24.04 容器（OrbStack），一般使用者身分，與正式版相同�
 ## Android
 
 核心以 NDK 編譯通過，單元測試在 macOS 與 Linux arm64 執行通過。沒有在 Android 裝置或模擬器執行。
+
+## 2026-12-26 重跑
+
+build 1900 之後累積了許多連線、剪貼簿與檔案傳輸的修改，因此在 Debian 容器（一般使用者身分、`CGO_ENABLED=0`）重跑一次，arm64 與 x64（經轉譯執行）各 36 個有測試的套件全部通過。沒有重跑主程式的互動測試。
+
+同時修正登入後自動啟動的狀態：設定目錄本身是連結時（例如以 dotfiles 管理的 `~/.config`），沒有桌面的主機已啟用仍會顯示為關閉。`TestServiceStatusFollowsLinkedConfigDirectory` 涵蓋這個情況。

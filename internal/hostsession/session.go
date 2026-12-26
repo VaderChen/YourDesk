@@ -64,7 +64,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	var hardwareEncoder video.IntraEncoder
 	var activeCodec video.WireCodec
 	var activeEncoderCodec video.Codec
-	failedCodecs := make(map[codecAttempt]bool)
+	failedCodecs := codecFailures{}
 	defer func() {
 		if hardwareEncoder != nil {
 			hardwareEncoder.Close()
@@ -333,7 +333,10 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		return filesSession(ctx, peer)
 	}
 	switch video.Codec(options.Codec) {
-	case video.CodecSoftwareAV1, video.CodecHardwareAV1, video.CodecAuto, video.CodecHardwareH264, video.CodecHardwareHEVC, video.CodecSoftwareH264, video.CodecHardwareJPEG, video.CodecSoftwareJPEG:
+	case video.CodecSoftwareAV1, video.CodecHardwareAV1, video.CodecAuto, video.CodecHardwareH264, video.CodecHardwareHEVC:
+		// 第一張影片影格會等編碼器探測完成；沒有收到主程式策略的被控端要多等約 0.3 秒。
+		video.WarmIntraCapabilities()
+	case video.CodecSoftwareH264, video.CodecHardwareJPEG, video.CodecSoftwareJPEG:
 	default:
 		return fmt.Errorf("不支援的影像編碼：%s", options.Codec)
 	}
@@ -632,7 +635,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		epoch := captureEpoch.Load()
 		displayMu.Unlock()
 		if changed || time.Since(lastDisplayReport) >= time.Second {
-			_ = peer.SendControl(p2p.Control{Type: "keyboard-capabilities", Platform: runtime.GOOS, AppVersion: options.Version, EnhancementSupported: true, StreamCapabilities: streamconfig.Advertise(configSession)})
+			_ = peer.SendControl(p2p.Control{Type: "keyboard-capabilities", Platform: runtime.GOOS, AppVersion: options.Version, EnhancementSupported: true, PixelScroll: input.PixelScroll, StreamCapabilities: streamconfig.Advertise(configSession)})
 			_ = peer.SendControl(p2p.Control{Type: "displays", Display: &current, DisplayCount: count, DisplayRequest: displayRequest})
 			lastDisplayReport = time.Now()
 			lastCount = count
@@ -746,7 +749,12 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			activeCodec = video.WireJPEG
 		}
 		// 未收到新協定能力前維持 JPEG，避免舊版 遠端顯示 黑畫面。
-		plan := codecPlan(policy, video.Codec(options.Codec), size.X, size.Y, remoteCodecs.Load(), remoteHardwareCodecs.Load(), failedCodecs, video.SupportsIntra, options.CodecGoal)
+		attempt := func(codec video.Codec) codecAttempt {
+			return codecAttempt{codec, (size.X + 1) &^ 1, (size.Y + 1) &^ 1}
+		}
+		planned := time.Now()
+		unavailable := func(a codecAttempt) bool { return failedCodecs.unavailable(a, planned) }
+		plan := codecPlan(policy, video.Codec(options.Codec), size.X, size.Y, remoteCodecs.Load(), remoteHardwareCodecs.Load(), unavailable, video.SupportsIntra, options.CodecGoal)
 		desiredEncoder := plan[0]
 		desired := video.WireForCodec(desiredEncoder)
 
@@ -758,7 +766,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 				activeEncoderCodec = chosen
 				hardwareEncoder, err = video.NewIntraEncoder(chosen)
 				if err != nil {
-					failedCodecs[codecAttempt{activeEncoderCodec, (size.X + 1) &^ 1, (size.Y + 1) &^ 1}] = true
+					failedCodecs.failed(attempt(activeEncoderCodec), time.Now())
 					activeCodec = video.WireJPEG
 				}
 				slog.Info("影像編碼協商", "codec", activeCodec)
@@ -780,6 +788,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 				keyframe, encodeErr = video.IsKeyframe(activeCodec, payload)
 			}
 			if encodeErr == nil {
+				failedCodecs.succeeded(attempt(activeEncoderCodec))
 				delta.Release()
 				reportEncoding(activeCodec, activeEncoderCodec != video.CodecSoftwareAV1)
 				if reporter, ok := hardwareEncoder.(video.BackendReporter); ok {
@@ -795,7 +804,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			}
 			slog.Warn("此編碼配置失敗，本張退回 JPEG，後續嘗試下一候選", "error", encodeErr)
 			closeEncoder()
-			failedCodecs[codecAttempt{activeEncoderCodec, (size.X + 1) &^ 1, (size.Y + 1) &^ 1}] = true
+			failedCodecs.failed(attempt(activeEncoderCodec), time.Now())
 			activeCodec = video.WireJPEG
 			lastKeyframe = time.Time{}
 		}
@@ -883,7 +892,7 @@ func handleControl(c input.Controller, e p2p.Control) {
 	case "text":
 		err = input.SendText(c, e.Text)
 	case "wheel":
-		err = c.Wheel(e.Delta)
+		err = c.Wheel(e.DeltaX, e.Delta, e.Pixels)
 	}
 	if err != nil {
 		slog.Warn("input event failed", "type", e.Type, "error", err)

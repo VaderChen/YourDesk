@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"sync"
-	"time"
 
 	webview "github.com/webview/webview_go"
 )
@@ -39,7 +38,7 @@ func RunFilesWindow(parent context.Context) error {
 	transport := &http.Transport{Proxy: nil, MaxConnsPerHost: downloadWindow + 1, MaxIdleConnsPerHost: downloadWindow + 1}
 	defer transport.CloseIdleConnections()
 	client := &fileDownloadClient{endpoint: u.Scheme + "://" + u.Host + "/api/files", token: params.Get("token"), session: params.Get("session"), instance: params.Get("instance"),
-		client: &http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("不允許下載連線重新導向") }}}
+		client: &http.Client{Transport: transport, Timeout: stallResponse, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("不允許下載連線重新導向") }}}
 	window := newAccessoryWebView()
 	defer window.Destroy()
 	if window.Window() == nil {
@@ -126,8 +125,8 @@ func RunFilesWindow(parent context.Context) error {
 	}); err != nil {
 		return err
 	}
-	if err = window.Bind("yourdeskStartFile", func(path, directory, id string) error {
-		if len(path) > 2048 || path == "" || len(id) > 64 || id == "" {
+	if err = window.Bind("yourdeskStartFile", func(path, directory, id string, following []string) error {
+		if len(path) > 2048 || path == "" || len(id) > 64 || id == "" || len(following) > aheadFiles {
 			return errors.New("下載參數無效")
 		}
 		jobMu.Lock()
@@ -159,6 +158,7 @@ func RunFilesWindow(parent context.Context) error {
 		current = job
 		jobMu.Unlock()
 		lastProgress = 0
+		client.readAhead(ctx, path, following)
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -253,11 +253,11 @@ func RunFilesWindow(parent context.Context) error {
 	 window.addEventListener('yourdesk-directory-result',done);
 	 window.yourdeskStartDirectoryList(path,offset,id).catch(error=>{window.removeEventListener('yourdesk-directory-result',done);reject(new Error(String(error)))});
 	});
-	window.yourdeskPrepareFile = (path,directory) => new Promise((resolve,reject) => {
+	window.yourdeskPrepareFile = (path,directory,following=[]) => new Promise((resolve,reject) => {
 	 const id=crypto.randomUUID();
 	 const done=event=>{if(event.detail.id!==id)return;window.removeEventListener('yourdesk-file-result',done);event.detail.error?reject(new Error(event.detail.error)):resolve(event.detail)};
 	 window.addEventListener('yourdesk-file-result',done);
-	 window.yourdeskStartFile(path,directory,id).catch(error=>{window.removeEventListener('yourdesk-file-result',done);reject(new Error(String(error)))});
+	 window.yourdeskStartFile(path,directory,id,following).catch(error=>{window.removeEventListener('yourdesk-file-result',done);reject(new Error(String(error)))});
 	});`)
 	window.Navigate(in.URL)
 	done := make(chan struct{})

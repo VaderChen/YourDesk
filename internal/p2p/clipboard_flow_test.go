@@ -49,7 +49,7 @@ func clipboardTestPeers(t testing.TB, handle func(Control)) (*Peer, *Peer) {
 	for _, name := range []string{ControlChannel, ClipboardChannel, AudioChannel} {
 		var options *webrtc.DataChannelInit
 		if name == AudioChannel {
-			options = &webrtc.DataChannelInit{Ordered: boolPtr(true), MaxRetransmits: uint16Ptr(0)}
+			options = audioChannelOptions()
 		}
 		dc, err := a.pc.CreateDataChannel(name, options)
 		if err != nil {
@@ -226,7 +226,13 @@ func TestClipboardCreditsLegacyAndCumulative(t *testing.T) {
 			t.Fatal("舊端遭流控阻塞")
 		}
 	}
+	if p.ClipboardFlowControlled() {
+		t.Fatal("舊端被視為有接收額度")
+	}
 	p.setClipboardWindow(clipboardReceiveWindow)
+	if !p.ClipboardFlowControlled() {
+		t.Fatal("未辨識接收額度")
+	}
 	p.acceptClipboardCredit(0, 101)
 	if p.reserveClipboardSlot(0) {
 		t.Fatal("超額確認增加額度")

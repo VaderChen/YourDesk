@@ -263,19 +263,43 @@ func TestCrossProcessGateRefresh(t *testing.T) {
 	if err := os.WriteFile(flag, []byte("1"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	wait := func(want bool) {
-		t.Helper()
-		deadline := time.Now().Add(3 * gateInterval)
-		for IsEnabled() != want {
-			if time.Now().After(deadline) {
-				t.Fatal("跨程序開關未同步")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+	// 使用者開啟後立刻執行的操作不必等待背景檢查。
+	if !CheckEnabled() || !IsEnabled() {
+		t.Fatal("跨程序開關未同步")
 	}
-	wait(true)
 	if err := os.Remove(flag); err != nil {
 		t.Fatal(err)
 	}
-	wait(false)
+	waitGate(t, l, false) // 記錄期間每秒檢查，關閉後很快停止。
+}
+
+func waitGate(t *testing.T, l *logger, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * gateInterval)
+	for l.gate.Load().enabled != want {
+		if time.Now().After(deadline) {
+			t.Fatal("跨程序開關未同步")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// 平時檢查得較疏，仍須自行發現其他程序開啟，並在開啟後改為每秒檢查。
+func TestIdleGateNoticesOtherProcess(t *testing.T) {
+	l := newLogger(t.TempDir(), nil)
+	l.idle = 50 * time.Millisecond
+	stopped := make(chan struct{})
+	go func() { l.watchGate(); close(stopped) }()
+	defer func() { close(l.stop); <-stopped }()
+	flag := filepath.Join(l.dir, "network-debug.enabled")
+	for range 2 {
+		if err := os.WriteFile(flag, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitGate(t, l, true)
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+		waitGate(t, l, false)
+	}
 }

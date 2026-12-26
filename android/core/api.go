@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -419,8 +420,12 @@ func (t *TerminalSession) Write(data []byte) error {
 	if !t.open {
 		return fmt.Errorf("終端機尚未開啟")
 	}
-	t.seq++
-	return t.call("terminal.write", map[string]any{"data": data, "sequence": t.seq})
+	out, err := t.callResult("terminal.write", map[string]any{"data": data, "sequence": t.seq + 1})
+	// 被控端拒收時沒有寫入，頁面稍後再送同一筆；序號不可先往前，否則之後的輸入都會被視為跳號。
+	if err == nil || !strings.Contains(out.Error, "輸入過快") {
+		t.seq++
+	}
+	return err
 }
 func (t *TerminalSession) Resize(c, r int) error {
 	return t.call("terminal.resize", map[string]any{"columns": c, "rows": r})

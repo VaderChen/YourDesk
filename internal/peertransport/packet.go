@@ -16,6 +16,10 @@ import (
 const fragmentPayload = 1100
 const fragmentHeader = 12
 const maxDatagram = 65535
+const maxPartials = 32 // 同時等待其餘分片的封包數量。
+
+// 一張畫面約有 30～200 個封包成批抵達；佇列太短時，網路沒有遺失也會在本機丟棄。
+const inboxPackets = 256
 
 type packetLink struct {
 	mu                          sync.Mutex
@@ -37,7 +41,7 @@ func newPacketLink(host bool) *packetLink {
 	if !host {
 		a, b = b, a
 	}
-	return &packetLink{done: make(chan struct{}), inbox: make(chan []byte, 32), deadlineChanged: make(chan struct{}),
+	return &packetLink{done: make(chan struct{}), inbox: make(chan []byte, inboxPackets), deadlineChanged: make(chan struct{}),
 		local: &net.UDPAddr{IP: net.ParseIP(a), Port: tunnelPort}, remote: &net.UDPAddr{IP: net.ParseIP(b), Port: tunnelPort}}
 }
 func (p *packetLink) Offer() string       { return p.offer }
@@ -216,15 +220,23 @@ func (p *packetLink) receive(c net.Conn) {
 			continue
 		}
 		now := time.Now()
+		oldest := id
 		for k, v := range pending {
 			if now.Sub(v.created) > 2*time.Second {
 				delete(pending, k)
+			} else if k < oldest {
+				oldest = k
 			}
 		}
 		a := pending[id]
 		if a == nil {
-			if len(pending) >= 32 {
-				continue
+			// 遺失任一分片就會留下永遠湊不齊的封包。額滿時捨棄最早送出的一個，
+			// 不可拒絕新封包，否則少量遺失就會使整條連線停住，直到舊項目逾時。
+			if len(pending) >= maxPartials {
+				if oldest == id {
+					continue
+				}
+				delete(pending, oldest)
 			}
 			a = &partial{created: now, parts: make([][]byte, count)}
 			pending[id] = a

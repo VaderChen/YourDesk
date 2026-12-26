@@ -24,7 +24,7 @@
   };
   for (const element of document.querySelectorAll('[data-text]')) element.textContent = t(element.dataset.text);
   document.title = (settings.get('name') || 'YourDesk') + ' · ' + t('title'); $('files-title').textContent = document.title;
-  const state = {closed:false,closing:false,initializing:true,connected:true,reconnected:false,path:'',selected:new Set(),anchor:null,entries:[],next:-1,listing:false,generation:0,queue:[],batch:0,running:false,cancelPassInstance:'',scanning:false,mutating:false,deleteTarget:null,download:{state:'idle',pending:false,generation:0,path:'',received:0,total:0}};
+  const state = {closed:false,closing:false,initializing:true,connected:true,stalled:false,reconnected:false,path:'',selected:new Set(),anchor:null,entries:[],next:-1,listing:false,generation:0,queue:[],batch:0,running:false,cancelPassInstance:'',scanning:false,mutating:false,deleteTarget:null,download:{state:'idle',pending:false,generation:0,path:'',received:0,total:0}};
   let statusTimer, checkingStatus = false, checkClose;
   const destination={path:'',parent:'',next:-1,loading:false,generation:0,remote:null,instance:''};
   let parentPath=null,virtualDirectory=false,filesystemAvailable=false;
@@ -38,10 +38,17 @@
     return text;
   };
   const errorText = error => error?.code === 'partialRemove' ? t('partialRemove',{count:error.removedCount}) : t(error?.code || 'failed');
-  const status = (text,error=false) => {$('files-status').textContent=state.connected?text:t('disconnected'); $('files-status').classList.toggle('error',error||!state.connected);};
+  let message='',messageError=false;
+  const status = (text,error=false) => {
+    message=text;messageError=error;
+    $('files-status').textContent=!state.connected?t('disconnected'):state.stalled?t('stalled'):text;
+    $('files-status').classList.toggle('error',error||!state.connected||state.stalled);
+  };
+  // 網路暫時中斷時傳輸仍保留，恢復後自動繼續；提示結束後還原先前的訊息。
+  const setStalled = stalled => {if(stalled!==state.stalled){state.stalled=stalled;status(message,messageError);}};
   async function call(action,params={}) {
     if (!token || !session || !instance || state.closed || (!state.connected && action !== 'status')) throw new F.FileError('interrupted');
-    const requestInstance=instance, controller=new AbortController(), timer=setTimeout(()=>controller.abort(),30000);
+    const requestInstance=instance, controller=new AbortController(), timer=setTimeout(()=>controller.abort(),40000); // 網路中斷約 30 秒內恢復時可繼續，期限由本機伺服器決定。
     try {
       const response=await fetch('/api/files',{method:'POST',headers:{'Content-Type':'application/json','X-YourDesk-Token':token},body:JSON.stringify({session,instance:requestInstance,action,params}),signal:controller.signal,cache:'no-store'});
       if ([401,403,410].includes(response.status)) throw new F.FileError('interrupted');
@@ -119,7 +126,7 @@
   }
   function disconnected() {
     if(!state.connected||state.closed)return;
-    state.connected=false; clearTimeout(statusTimer); ++state.generation;
+    state.connected=false; state.stalled=false; clearTimeout(statusTimer); ++state.generation;
     interruptUploads();
     if(state.download.pending && state.download.state==='running') void pauseDownload('interrupted');
     status(t('disconnected'),true); controls();
@@ -131,7 +138,7 @@
   async function checkConnection() {
     if(state.closed||checkingStatus)return;
     checkingStatus=true; const checkedInstance=instance;
-    try {const out=await call('status'); if(checkedInstance===instance&&out.connected!==true)disconnected();}
+    try {const out=await call('status'); if(checkedInstance===instance){if(out.connected!==true)disconnected();else setStalled(out.stalled===true);}}
     catch {if(checkedInstance===instance)disconnected();}
     finally {checkingStatus=false;scheduleStatus();}
   }
@@ -230,43 +237,65 @@
     });
     line.append(text);li.append(name,progress,line,actions);$('files-queue').append(li);item.ui={li,text,pause,resume,cancel,progress};renderItem(item);
   }
+  // 小檔案的時間幾乎都在等待往返，因此同時傳送；較大的檔案仍單獨傳送。
+  const shared=F.sharedUploads(4),active=new Map();
+  async function runItem(item) {
+    const activeInstance=instance,cancelling=item.control.cancelled;item.active=true;item.meter={time:Date.now(),bytes:item.transfer?.offset||0};renderItem(item);
+    const boundCall=async(action,params)=>{
+      if(activeInstance!==instance)throw new F.FileError('interrupted');
+      const started=Date.now(),out=await call(action,params);
+      const elapsed=Date.now()-started;
+      if(action==='begin')shared.begun(elapsed,active.size===1);
+      else if(action==='writes'&&item.size<=F.SMALL)shared.written(elapsed,item.size);
+      return out;
+    };
+    try{
+      if(item.control.cancelled){
+        const result=await F.cancelUpload(item,boundCall);item.state=result.complete?'done':'cancelled';item.error='';
+      }else{
+        item.state='running';renderItem(item);
+        // Confirmed offsets only change row/aggregate progress. Buttons and
+        // protected paths depend on job state, updated by the other renders.
+        await F.upload(item,boundCall,()=>renderItem(item,false),item.control);
+        item.state='done';item.error='';
+      }
+    }catch(error){
+      if(item.control.cancelled){item.state=cancelling?'cancelFailed':'cancelling';item.error=cancelling?'cancelFailed':'';}
+      else if(error.code==='paused'||item.control.paused){item.state='paused';item.error='';}
+      else if(error.code==='interrupted'||item.control.interrupted){item.state='interrupted';item.error='';}
+      // 上傳名額由所有連線共用；同時開始多個檔案時可能不足，單獨再試一次才算失敗。
+      else if(item.shared&&!item.alone&&!item.transfer.acknowledged){item.alone=true;item.state='queued';}
+      else{item.state='error';item.error=error.code==='unknownDirectory'?'unknownDirectory':item.resuming?'resumeFailed':error.code||'failed';}
+      if(error.code==='interrupted'&&activeInstance===instance)disconnected();
+      if(item.directory&&item.state==='error')blockChildren(item);
+      // Retain a failed cancellation for explicit retry/reconnection, but
+      // keep processing unrelated queued work. Never replay file bytes.
+    }finally{
+      item.active=false;if(terminal(item))item.file=null;renderItem(item);
+    }
+  }
   async function runQueue() {
     if(state.running||state.closed||!state.connected)return;state.running=true;
+    const small=item=>!item.alone&&!item.directory&&!item.control.cancelled&&item.size<=F.SMALL;
     try{
       for(;;){
-        if(state.closed||!state.connected)break;
+        // 其他檔案仍在收尾時不離開；期間可能已重新連線並按下續傳，須再檢查一次佇列。
+        if(state.closed||!state.connected){
+          if(!active.size)break;
+          await Promise.race(active.values());continue;
+        }
         const slots=state.queue.filter(item=>item.transfer?.id&&!item.transfer.complete&&!terminal(item)).length;
         const item=state.queue.find(item=>!item.active&&(item.state==='cancelling'||(item.state==='queued'&&dependenciesReady(item)&&(item.directory||item.transfer?.started||slots<4))));
-        if(!item)break;
-        const activeInstance=instance,cancelling=item.control.cancelled;item.active=true;item.meter={time:Date.now(),bytes:item.transfer?.offset||0};renderItem(item);
-        const boundCall=async(action,params)=>{
-          if(activeInstance!==instance)throw new F.FileError('interrupted');
-          return call(action,params);
-        };
-        try{
-          if(item.control.cancelled){
-            const result=await F.cancelUpload(item,boundCall);item.state=result.complete?'done':'cancelled';item.error='';
-          }else{
-            item.state='running';renderItem(item);
-            // Confirmed offsets only change row/aggregate progress. Buttons and
-            // protected paths depend on job state, updated by the other renders.
-            await F.upload(item,boundCall,()=>renderItem(item,false),item.control);
-            item.state='done';item.error='';
-          }
-        }catch(error){
-          if(item.control.cancelled){item.state=cancelling?'cancelFailed':'cancelling';item.error=cancelling?'cancelFailed':'';}
-          else if(error.code==='paused'||item.control.paused){item.state='paused';item.error='';}
-          else if(error.code==='interrupted'||item.control.interrupted){item.state='interrupted';item.error='';}
-          else{item.state='error';item.error=error.code==='unknownDirectory'?'unknownDirectory':item.resuming?'resumeFailed':error.code||'failed';}
-          if(error.code==='interrupted'&&activeInstance===instance)disconnected();
-          if(item.directory&&item.state==='error')blockChildren(item);
-          // Retain a failed cancellation for explicit retry/reconnection, but
-          // keep processing unrelated queued work. Never replay file bytes.
-        }finally{
-          item.active=false;if(terminal(item))item.file=null;renderItem(item);
+        if(item&&(!active.size||small(item)&&[...active.keys()].every(small)&&shared.fits(active.size,[item,...active.keys()].reduce((sum,each)=>sum+each.size,0)))){
+          if(active.size)for(const each of [item,...active.keys()])each.shared=true;
+          active.set(item,runItem(item).finally(()=>active.delete(item)));
+          continue;
         }
+        if(!active.size)break;
+        await Promise.race(active.values());
       }
     }finally{
+      if(active.size)await Promise.allSettled(active.values()); // 沒有工作時立即結束，不留下忽略續傳要求的空檔。
       state.running=false;
       if(!state.closed&&state.connected){
         if(state.cancelPassInstance===instance){state.cancelPassInstance='';for(const item of state.queue)if(item.state==='cancelFailed')item.state='cancelling';void runQueue();}
@@ -406,7 +435,7 @@
       for(let index=0;index<remote.length;index++){
         if(state.closed||download.cancelRequested||generation!==state.download.generation)return;
         const entry=remote[index];Object.assign(download,{path:entry.path,name:entry.name,received:0,total:entry.size,speed:0,remaining:remote.slice(index+1)});renderDownload();
-        const out=await window.yourdeskPrepareFile(entry.path,directory);
+        const out=await window.yourdeskPrepareFile(entry.path,directory,remote.slice(index+1).filter(next=>next.size<=F.SMALL).slice(0,3).map(next=>next.path));
         if(state.closed||generation!==state.download.generation)return;
         if(!out||typeof out.name!=='string'||F.join('',out.name)!==out.name||!Number.isSafeInteger(out.size)||out.size<0||out.size>F.MAX_BYTES)throw new F.FileError('invalidReply');
         Object.assign(download,{completed:index+1,name:out.name,localPath:out.path,total:out.size,received:out.size,error:''});
@@ -465,7 +494,7 @@
   window.addEventListener('yourdesk-files-session',event=>{
     const next=event.detail?.instance;
     if(state.closed||typeof next!=='string'||!next||next.length>256||next===instance)return;
-    interruptUploads();instance=next;state.connected=true;state.reconnected=true;++state.generation;
+    interruptUploads();instance=next;state.connected=true;state.stalled=false;state.reconnected=true;++state.generation;
     if(state.download.pending&&state.download.state==='running'){state.download.state='interrupted';renderDownload();}
     status(t('reconnected'));controls();scheduleStatus();
     // Explicit cancellations may finish after reconnecting, but paused/interrupted

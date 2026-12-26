@@ -25,6 +25,7 @@ type filesEndToEnd struct {
 	ctx     context.Context
 	app     *server
 	home    string
+	mode    string // 空白為檔案傳輸，terminal 為命令列。
 	wait    func(what string, ready func() bool)
 	connect func(instance string) *process
 }
@@ -82,18 +83,23 @@ func newFilesEndToEnd(t *testing.T, binary string, limit time.Duration) *filesEn
 		}
 		return err == nil
 	})
-	connect := func(instance string) *process {
+	e := &filesEndToEnd{ctx: ctx, app: app, home: home, wait: wait}
+	e.connect = func(instance string) *process {
 		t.Helper()
 		// 舊版被控端在發現前一條連線已斷之前會回覆忙碌；比照使用者操作再連一次。
 		for {
 			app.mu.Lock()
-			err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", "-file-transfer"})
+			option := "-file-transfer"
+			if e.mode == "terminal" {
+				option = "-terminal"
+			}
+			err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", option})
 			if err != nil {
 				app.mu.Unlock()
 				t.Fatal(err)
 			}
 			p := app.children["viewer:one"]
-			p.fileConnection, p.terminalInstance = true, instance
+			p.fileConnection, p.terminalConnection, p.terminalInstance = e.mode == "", e.mode == "terminal", instance
 			err = json.NewEncoder(p.stdin).Encode(map[string]string{"secret": secretText})
 			app.mu.Unlock()
 			if err != nil {
@@ -112,7 +118,7 @@ func newFilesEndToEnd(t *testing.T, binary string, limit time.Duration) *filesEn
 			time.Sleep(time.Second)
 		}
 	}
-	return &filesEndToEnd{ctx: ctx, app: app, home: home, wait: wait, connect: connect}
+	return e
 }
 
 // 下載途中強制結束檢視端，重新連線後續傳；再以頁面的上傳核心傳回同一份內容。
@@ -135,7 +141,7 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	defer web.Close()
 	app.origin = web.URL
 	client := &fileDownloadClient{endpoint: web.URL + "/api/files", token: app.token, session: "viewer:one", instance: "first", downloads: t.TempDir(),
-		client: &http.Client{Transport: &http.Transport{MaxConnsPerHost: downloadWindow + 1, MaxIdleConnsPerHost: downloadWindow + 1}, Timeout: 12 * time.Second}}
+		client: &http.Client{Transport: &http.Transport{MaxConnsPerHost: downloadWindow + 1, MaxIdleConnsPerHost: downloadWindow + 1}, Timeout: stallResponse}}
 	var location struct{ Path string }
 	if err := client.call(ctx, "location", map[string]any{}, &location); err != nil {
 		t.Fatal(err)

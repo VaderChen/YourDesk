@@ -68,6 +68,10 @@ func startIntraProbe() {
 	intraOnce.Do(func() { go probeIntraCapabilities() })
 }
 
+// WarmIntraCapabilities 在背景先行探測，不等待結果；同一程序只探測一次。
+// 選擇編碼器時會同步等待結果，提早開始可以和建立連線、啟動擷取的時間重疊。
+func WarmIntraCapabilities() { startIntraProbe() }
+
 // UI 僅讀取已完成的快取，首次呼叫啟動背景探測。
 func CachedIntraCapabilities() []IntraCapability {
 	startIntraProbe()

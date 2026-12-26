@@ -47,7 +47,7 @@ func TestCommandLocalFailureClassification(t *testing.T) {
 	if _, err := p.CallCommand(context.Background(), "ping"); !errors.Is(err, ErrCommandInterrupted) {
 		t.Fatalf("disconnected control channel treated as permanent: %v", err)
 	}
-	for i := uint64(0); i < 32; i++ {
+	for i := range uint64(maxPendingCommands) {
 		p.commands.pending[i] = make(chan CommandResponse, 1)
 	}
 	if _, err := p.CallCommand(context.Background(), "ping"); !errors.Is(err, ErrCommandInterrupted) {

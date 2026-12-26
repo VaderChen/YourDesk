@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -73,6 +74,7 @@ type game struct {
 	focused               bool
 	deviceScale           float64
 	pointer               pointerReport
+	scroll                scrollReport
 	remoteEnhancement     atomic.Pointer[p2p.EnhancementReport]
 	lastEnhancementStatus enhancementDisplayStatus
 
@@ -112,6 +114,7 @@ type game struct {
 	scaler                                      *imageScaler
 	enhancer                                    *fsrScaler
 	enhancementSupported                        atomic.Bool
+	pixelScroll                                 atomic.Bool
 	enhancementEnabled                          bool
 	peer                                        *p2p.Peer
 	mu                                          sync.RWMutex
@@ -346,9 +349,9 @@ func (g *game) Update() (err error) {
 	fx, fy := (px-ox)/vw, (py-oy)/vh
 	inside := g.focused && !toolbarHandled && iw > 0 && ih > 0 && vw > 0 && vh > 0 && px >= ox && px <= ox+vw && py >= oy && py <= oy+vh && py >= float64(g.toolbarHeight()) && fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1
 	fx, fy = math.Max(0, math.Min(1, fx)), math.Max(0, math.Min(1, fy))
-	_, wheel := ebiten.Wheel()
+	wheelX, wheelY := ebiten.Wheel()
 	mouseButtons := []ebiten.MouseButton{ebiten.MouseButton0, ebiten.MouseButton1, ebiten.MouseButton2}
-	acting := wheel != 0 // 滾輪不帶位置；按住與放開的同一輪也先送目前位置。
+	acting := wheelX != 0 || wheelY != 0 // 滾輪不帶位置；按住與放開的同一輪也先送目前位置。
 	for _, b := range mouseButtons {
 		acting = acting || g.lastButtons[b] || ebiten.IsMouseButtonPressed(b)
 	}
@@ -370,8 +373,11 @@ func (g *game) Update() (err error) {
 		}
 	}
 
-	if wheel != 0 && inside {
-		_ = g.sendControl(p2p.Control{Type: "wheel", Delta: wheel})
+	if inside {
+		platform, _ := g.remoteKeyboardPlatform.Load().(string)
+		if c, ok := g.scroll.control(time.Now(), wheelX, wheelY, preciseScroll(), g.pixelScroll.Load(), platform); ok {
+			_ = g.sendControl(c)
+		}
 	}
 	return nil
 }
@@ -749,15 +755,19 @@ func max(a, b int) int {
 	}
 	return b
 }
-func fatal(err error) {
-	if quitRequested.Load() {
-		clipboard.ReleaseOffers()
-		os.Exit(0)
+
+// userError 的內容已是可直接顯示的說明，介面有對應的翻譯。
+type userError string
+
+func (e userError) Error() string { return string(e) }
+
+func failureMessage(err error, tailcat bool) string {
+	var known userError
+	if errors.As(err, &known) {
+		return string(known)
 	}
 	message := "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。"
-	if err.Error() == "對方尚未支援命令列，請更新對方的 YourDesk 後再試。" || err.Error() == "此裝置沒有桌面環境，請改用命令列連線。" {
-		message = err.Error()
-	} else if strings.Contains(err.Error(), "時間超出") {
+	if strings.Contains(err.Error(), "時間超出") {
 		message = "遠端握手資料已過期，請重新啟動遠端 Client，並確認雙方系統時間正確。"
 	} else if strings.Contains(err.Error(), "deadline exceeded") {
 		message = "等待遠端握手逾時；Client 已註冊，但尚未完成連線。請更新或重新啟動遠端 Client 後再試。"
@@ -765,9 +775,19 @@ func fatal(err error) {
 		message = "無法完成連線服務握手，請檢查網路與遠端 Client 狀態。"
 	}
 	// 只在本次連線選用 Tailcat 時提供相容性提醒，不直接判定失敗原因。
-	if mode := flag.Lookup("transport"); mode != nil && mode.Value.String() == string(peertransport.Tailcat) && message != "此裝置沒有桌面環境，請改用命令列連線。" && message != "對方尚未支援命令列，請更新對方的 YourDesk 後再試。" {
+	if tailcat {
 		message += " 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。"
 	}
+	return message
+}
+
+func fatal(err error) {
+	if quitRequested.Load() {
+		clipboard.ReleaseOffers()
+		os.Exit(0)
+	}
+	mode := flag.Lookup("transport")
+	message := failureMessage(err, mode != nil && mode.Value.String() == string(peertransport.Tailcat))
 	emitUIEvent("error", message)
 	fmt.Fprintln(os.Stderr, "yourdesk-remote:", err)
 	clipboard.ReleaseOffers()

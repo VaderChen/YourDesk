@@ -92,7 +92,11 @@ func (Native) Key(key string, down bool) error {
 	binary.LittleEndian.PutUint32(d[4:8], f)
 	return send(input{typ: inputKeyboard, data: d})
 }
-func (Native) Wheel(delta float64) error {
+
+// 像素與水平捲動的換算尚未在 Windows 實機確認，因此不通告支援；只會收到垂直行數。
+const PixelScroll = false
+
+func (Native) Wheel(_, delta float64, _ bool) error {
 	var d [32]byte
 	binary.LittleEndian.PutUint32(d[8:12], uint32(int32(delta*120)))
 	binary.LittleEndian.PutUint32(d[12:16], mouseWheel)

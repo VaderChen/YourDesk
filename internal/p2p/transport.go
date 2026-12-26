@@ -60,6 +60,11 @@ func baseSettings() webrtc.SettingEngine {
 	// 再縮短會在區域網路掉一個封包時就誤選繞行路徑，見 docs/CONNECT-TIME-2026-12-25.md。
 	settings.SetSrflxAcceptanceMinWait(300 * time.Millisecond)
 	settings.SetPrflxAcceptanceMinWait(500 * time.Millisecond)
+	settings.SetICEMaxBindingRequests(pathCheckLimit)
+	settings.SetDTLSRetransmissionInterval(handshakeRetransmitInterval)
+	// 將 SCTP 的初始參數放進已簽章的連線描述，省去兩次往返。對端未提供時自動改用一般交握，
+	// 可與舊版及 Android 互通。
+	settings.EnableSctpSnap(true)
 	return settings
 }
 
@@ -70,7 +75,8 @@ func newAPI(settings webrtc.SettingEngine) *webrtc.API {
 }
 
 // waiting 非 nil 時，在其結束前維持 STUN 查得的公開位址；僅供 Host 待機使用。
-func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
+// paths 只用於原生傳輸；虛擬傳輸自行處理網路切換。
+func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string, paths *pathFailover) (*webrtc.PeerConnection, peertransport.Link, error) {
 	link, err := peertransport.Open(ctx, mode, host, offer)
 	if err != nil {
 		return nil, nil, err
@@ -86,6 +92,12 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 				network = &natKeepaliveNet{Net: network, waiting: waiting, interval: natKeepaliveInterval}
 			}
 			settings := baseSettings()
+			if e := paths.apply(&settings, host); e != nil {
+				return nil, nil, e
+			}
+			if host {
+				network = &probeLimitNet{Net: network, paths: paths}
+			}
 			settings.SetNet(network)
 			pc, err = newAPI(settings).NewPeerConnection(connectionConfig(signal))
 		}
@@ -190,12 +202,27 @@ func requestedTransport(e signaling.Envelope, description transportDescription) 
 	}
 	return request.Mode, true
 }
+
+// directReplyLimit 是 IP 直連每一步等待對端回覆的時間。密碼在此之前已驗證，雙方都由程式立即回覆；
+// 對端中途斷網時若一直等待，只服務一個工作階段的被控端會對其他人回覆忙碌。
+// 虛擬傳輸的協商較久，另有自己的期限。僅供測試變更。
+var directReplyLimit = 30 * time.Second
+
+func directReply(ctx context.Context, signal *signaling.Client, virtual bool) (context.Context, context.CancelFunc) {
+	if !signal.IsDirect() || virtual {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, directReplyLimit)
+}
+
 func receiveTransportDescription(ctx context.Context, signal *signaling.Client, preferred peertransport.Mode) (transportDescription, peertransport.Mode, error) {
 	var description transportDescription
 	if !peertransport.Supports(preferred) {
 		return description, preferred, errors.New("不支援的傳輸模式")
 	}
-	e, err := signal.Receive(ctx)
+	first, received := directReply(ctx, signal, false)
+	e, err := signal.Receive(first)
+	received()
 	if err != nil {
 		return description, preferred, err
 	}

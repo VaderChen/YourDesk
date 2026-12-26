@@ -16,6 +16,8 @@ const screenRetransmitLimit = 1000 // 毫秒
 const (
 	// 最舊的未確認分片超過此時間就先暫停，不讓延遲累積在 SCTP 佇列。
 	screenQueueDelay = 250 * time.Millisecond
+	// 往返時間較長時，尚在途中的資料不算排隊；門檻至少比往返時間多這麼久。
+	screenQueueMargin = 150 * time.Millisecond
 	// 持續這段時間沒有任何進展才放棄本張並重建參考影格；頻寬不足但仍在排空時繼續等待。
 	screenStallLimit   = 2 * time.Second
 	screenPollInterval = 5 * time.Millisecond
@@ -30,6 +32,7 @@ const (
 )
 
 func tuneSCTP(settings *webrtc.SettingEngine) {
+	settings.SetSCTPRTOMax(retransmitTimeoutLimit)
 	settings.SetSCTPMinCwnd(sctpMinWindow)
 	settings.SetSCTPFastRtxWnd(sctpFastRetransmit)
 	settings.SetSCTPCwndCAStep(sctpWindowGrowthStep)
@@ -48,6 +51,8 @@ type screenMark struct {
 type screenQueue struct {
 	mu    sync.Mutex
 	sent  uint64
+	start uint64 // 最近一個完整確認的分片，在累計位元組中的起點與終點。
+	acked uint64
 	marks []screenMark
 }
 
@@ -69,19 +74,38 @@ func (q *screenQueue) delay(buffered uint64, now time.Time) time.Duration {
 	return now.Sub(q.marks[0].at)
 }
 
+// partial 是最近獲得確認的分片已送達的部分。分片收齊並取走之前暫存在接收端，
+// 而確認在取走之前就送出，所以剛收齊的分片也包括在內。
+func (q *screenQueue) partial(buffered uint64) uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.prune(buffered)
+	if acknowledged := q.sent - min(q.sent, buffered); acknowledged > q.acked {
+		return acknowledged - q.acked
+	}
+	return q.acked - q.start
+}
+
 func (q *screenQueue) prune(buffered uint64) {
 	acknowledged := q.sent - min(q.sent, buffered)
 	n := 0
 	for n < len(q.marks) && q.marks[n].end <= acknowledged {
 		n++
 	}
+	if n > 0 {
+		q.start, q.acked = q.acked, q.marks[n-1].end
+		if n > 1 {
+			q.start = q.marks[n-2].end
+		}
+	}
 	// 往前搬移而非切片前移，讓底層陣列維持有界並可重用。
 	q.marks = q.marks[:copy(q.marks, q.marks[n:])]
 }
 
 func (p *Peer) screenWritable(dc *webrtc.DataChannel) bool {
-	buffered := dc.BufferedAmount()
-	return !p.controlBackpressure() && buffered <= maxScreenBuffer && p.screenQueue.delay(buffered, time.Now()) < screenQueueDelay
+	buffered, now := dc.BufferedAmount(), time.Now()
+	limit := max(screenQueueDelay, p.networkDelay(now)+screenQueueMargin)
+	return !p.controlBackpressure() && buffered <= maxScreenBuffer && p.screenQueue.delay(buffered, now) < limit
 }
 
 // waitScreenWritable 在分片之間等待佇列排空。影格一旦編碼就會成為後續影格的

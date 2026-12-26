@@ -140,3 +140,56 @@ func BenchmarkPacketReceiveSingle(b *testing.B) {
 		<-p.inbox
 	}
 }
+
+func packetTestDelivered(incoming [][]byte) int {
+	p := newPacketLink(false)
+	p.receive(&packetTestConn{incoming: incoming})
+	return len(p.inbox)
+}
+
+// 遺失一個分片的封包永遠湊不齊；累積再多也不得影響後續完整的封包。
+func TestLostFragmentsDoNotBlockLaterPackets(t *testing.T) {
+	c := &packetTestConn{record: true}
+	p := newPacketLink(true)
+	p.conn = c
+	const packets = 240
+	var incoming [][]byte
+	lost := 0
+	for i := range packets {
+		c.written = nil
+		size := fragmentPayload + 128 // 與 WebRTC 滿載的封包相同，會拆成兩段。
+		if i%5 == 0 {
+			size = 60
+		}
+		if _, err := p.WriteTo(make([]byte, size), p.remote); err != nil {
+			t.Fatal(err)
+		}
+		if i%4 == 1 && len(c.written) == 2 {
+			lost++
+			c.written = c.written[i/4%2 : i/4%2+1]
+		}
+		incoming = append(incoming, c.written...)
+	}
+	if lost <= maxPartials {
+		t.Fatal("測試沒有填滿重組表")
+	}
+	if got := packetTestDelivered(incoming); got != packets-lost {
+		t.Fatalf("%d 個完整的封包只收到 %d 個", packets-lost, got)
+	}
+}
+
+// 讀取端稍慢時，成批抵達的一張畫面不得在本機遺失。
+func TestBurstWaitsForReader(t *testing.T) {
+	c := &packetTestConn{record: true}
+	p := newPacketLink(true)
+	p.conn = c
+	const packets = 200
+	for range packets {
+		if _, err := p.WriteTo(make([]byte, fragmentPayload+128), p.remote); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := packetTestDelivered(c.written); got != packets {
+		t.Fatalf("%d 個封包只保留 %d 個", packets, got)
+	}
+}

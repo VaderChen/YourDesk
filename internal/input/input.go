@@ -27,5 +27,6 @@ type Controller interface {
 	Button(button int, down bool) error
 	ButtonAt(button int, down bool, x, y float64) error
 	Key(key string, down bool) error
-	Wheel(delta float64) error
+	// Wheel 的正值為向上、向左；pixels 為 true 時單位是像素，否則是行數。
+	Wheel(x, y float64, pixels bool) error
 }

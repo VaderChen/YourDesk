@@ -11,7 +11,7 @@ type codecAttempt struct {
 }
 
 // codecPlan 只納入正式 Host 可建立的編碼器；原生診斷矩陣不等於串流後端。
-func codecPlan(policy optimization.Policy, requested video.Codec, width, height int, remote, remoteHardware uint32, failed map[codecAttempt]bool, supports func(video.Codec) bool, goal optimization.Goal) []video.Codec {
+func codecPlan(policy optimization.Policy, requested video.Codec, width, height int, remote, remoteHardware uint32, unavailable func(codecAttempt) bool, supports func(video.Codec) bool, goal optimization.Goal) []video.Codec {
 	if requested == "" {
 		requested = video.CodecAuto
 	}
@@ -26,7 +26,7 @@ func codecPlan(policy optimization.Policy, requested video.Codec, width, height 
 		if requested != video.CodecAuto && requested != entry.codec {
 			continue
 		}
-		if remote&(1<<wire) == 0 || failed[codecAttempt{entry.codec, w, h}] {
+		if remote&(1<<wire) == 0 || unavailable(codecAttempt{entry.codec, w, h}) {
 			continue
 		}
 		usable, known := policy.EncoderDecision(entry.name, w, h)
@@ -37,7 +37,7 @@ func codecPlan(policy optimization.Policy, requested video.Codec, width, height 
 	}
 	// AV1 CPU 編碼是獨立候選，不將軟體成功當成硬體能力。
 	swUsable, swKnown := policy.EncoderDecision("software-av1", w, h)
-	if (requested == video.CodecAuto || requested == video.CodecSoftwareAV1) && remote&(1<<video.WireAV1) != 0 && !failed[codecAttempt{video.CodecSoftwareAV1, w, h}] && ((swKnown && swUsable) || (!swKnown && supports(video.CodecSoftwareAV1))) {
+	if (requested == video.CodecAuto || requested == video.CodecSoftwareAV1) && remote&(1<<video.WireAV1) != 0 && !unavailable(codecAttempt{video.CodecSoftwareAV1, w, h}) && ((swKnown && swUsable) || (!swKnown && supports(video.CodecSoftwareAV1))) {
 		candidates = append(candidates, optimization.Configuration{Codec: "av1", ExactSizeVerified: swKnown && swUsable, HardwareDecode: remoteHardware&remote&(1<<video.WireAV1) != 0})
 	}
 	result := []video.Codec{}

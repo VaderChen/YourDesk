@@ -38,7 +38,12 @@ func (s *server) terminalAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, errors.New("終端機尚未連線"))
 		return
 	}
-	out, err := s.callRemoteAgent(r.Context(), mcpAction{expectedProcess: p, Session: in.Session, Action: "terminal." + in.Action, Params: in.Params})
+	// 關閉視窗不必等待網路恢復；連線結束時被控端也會結束命令列。
+	patient := in.Action != "close"
+	if patient {
+		awaitStall(w)
+	}
+	out, err := s.callRemoteAgent(r.Context(), mcpAction{expectedProcess: p, patient: patient, Session: in.Session, Action: "terminal." + in.Action, Params: in.Params})
 	if err != nil {
 		fail(w, err)
 		return

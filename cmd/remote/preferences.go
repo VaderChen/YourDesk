@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
+
+	"yourdesk/internal/settingsfile"
 )
 
 // 每個遠端各有設定檔，並行連接不同遠端時不互相覆寫。
@@ -78,29 +80,10 @@ func openViewerPreferences(signal, room string) *viewerPreferenceStore {
 	return s
 }
 func writeViewerPreferences(path string, value viewerPreferences) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".viewer-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(file.Name(), path)
+	return settingsfile.Save(path, value)
 }
 func (s *viewerPreferenceStore) Save(value viewerPreferences) {
 	if value == s.current {

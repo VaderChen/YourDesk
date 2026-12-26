@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
 
 	"yourdesk/internal/agentremote"
 )
@@ -31,17 +32,19 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 	p := s.children[in.Session]
 	valid := p != nil && p.fileConnection && !p.mcpOwned && in.Instance != "" && p.terminalInstance == in.Instance
 	connected := valid && p.stage == "connected"
+	stalled := connected && p.stalled(time.Now())
 	s.mu.Unlock()
 	if in.Action == "status" {
-		respond(w, 200, map[string]bool{"connected": connected})
+		respond(w, 200, map[string]bool{"connected": connected, "stalled": stalled})
 		return
 	}
 	if !connected {
 		filesSessionUnavailable(w)
 		return
 	}
+	awaitStall(w)
 	call := func(ctx context.Context, action string, params json.RawMessage) (agentremote.Response, error) {
-		return s.callRemoteAgent(ctx, mcpAction{expectedProcess: p, Session: in.Session, Action: "xfer." + action, Params: params})
+		return s.callRemoteAgent(ctx, mcpAction{expectedProcess: p, patient: true, Session: in.Session, Action: "xfer." + action, Params: params})
 	}
 	var out agentremote.Response
 	var err error

@@ -1037,6 +1037,8 @@ async function initialize() {
     selectedGroup=state.preferences?.selectedGroup ?? '*';
     applyPreferences(state.preferences);
     renderDevice(); renderLibrary(); renderQuick();
+    // 設定檔損壞時須告知原檔位置，停留較久讓使用者記下。
+    if (state.startupNotices?.length) toast(state.startupNotices.map(i18n.t).join('\n'), true, { duration: 60000 });
     // 先讓主畫面完成一次繪製，再決定是否需要顯示背景最佳化提示。
     requestAnimationFrame(() => requestAnimationFrame(() => {
       startupMainReady = true;

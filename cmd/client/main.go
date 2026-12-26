@@ -283,14 +283,13 @@ func main() {
 		}()
 		go func() {
 			defer close(directDone)
-			err := signaling.ListenDirect(ctx, *directListen, secret, func(session context.Context, sig *signaling.Client) {
+			signaling.ServeDirect(ctx, *directListen, secret, func(session context.Context, sig *signaling.Client) {
 				if err := hostsession.Stream(session, sig, options); err != nil {
 					slog.Warn(cliText("Direct IP connection ended"), "error", err)
 				}
-			})
-			if err != nil {
+			}, func(err error) {
 				slog.Error(cliText("Could not start direct IP listener"), "error", err)
-			}
+			})
 		}()
 	}
 	// 中央服務失聯時持續重試；不影響獨立的 IP 直連入口。

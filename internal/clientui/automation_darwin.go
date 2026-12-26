@@ -6,13 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"yourdesk/internal/settingsfile"
 )
 
 // Siri 的本機能力憑證獨立於 Web UI/MCP，只能操作固定動作。
@@ -23,21 +24,7 @@ func (s *server) installAutomation(mux *http.ServeMux) (func(), error) {
 	}
 	token := hex.EncodeToString(b)
 	path := filepath.Join(filepath.Dir(s.configPath), "siri-bridge.json")
-	data, _ := json.Marshal(map[string]any{"url": s.origin + "/automation", "token": token, "pid": os.Getpid()})
-	f, err := os.CreateTemp(filepath.Dir(path), ".siri-bridge-*")
-	if err != nil {
-		return nil, err
-	}
-	temp := f.Name()
-	defer os.Remove(temp)
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err = f.Close(); err != nil {
-		return nil, err
-	}
-	if err = os.Rename(temp, path); err != nil {
+	if err := settingsfile.Save(path, map[string]any{"url": s.origin + "/automation", "token": token, "pid": os.Getpid()}); err != nil {
 		return nil, err
 	}
 	mux.HandleFunc("/automation", s.automationHandler(token))

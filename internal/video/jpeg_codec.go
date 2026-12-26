@@ -124,13 +124,18 @@ func (d *fallbackDecoder) Decode(b []byte) (image.Image, error) {
 	if err == nil {
 		return img, nil
 	}
-	if d.current.Backend() != d.fallback.Backend() {
-		slog.Warn("JPEG 解碼後端失敗，使用備援", "backend", d.current.Backend(), "error", err)
-		_ = d.current.Close()
-		d.current = d.fallback
-		return d.current.Decode(b)
+	if d.current.Backend() == d.fallback.Backend() {
+		return nil, err
 	}
-	return nil, err
+	// 備援也無法解碼時是影格本身損壞，保留較快的後端供後續影格使用。
+	img, fallbackErr := d.fallback.Decode(b)
+	if fallbackErr != nil {
+		return nil, err
+	}
+	slog.Warn("JPEG 解碼後端失敗，使用備援", "backend", d.current.Backend(), "error", err)
+	_ = d.current.Close()
+	d.current = d.fallback
+	return img, nil
 }
 func (d *fallbackDecoder) Backend() string {
 	d.mu.Lock()
@@ -214,7 +219,7 @@ func NewJPEGDecoder(preferHardware bool) (JPEGDecoder, DecoderSelection) {
 
 // NewJPEGDecoderForCodec mirrors NewJPEGEncoderForCodec.  A software request
 // is strict; auto/hardware first attempts a native JPEG decoder and then
-// permanently falls back to Go's decoder after the first runtime failure.
+// permanently falls back to Go's decoder once only the fallback can decode a frame.
 func NewJPEGDecoderForCodec(requested string) (JPEGDecoder, DecoderSelection) {
 	if requested == "software" || requested == string(CodecSoftwareJPEG) {
 		return NewJPEGDecoder(false)

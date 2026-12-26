@@ -257,7 +257,7 @@ function browser(respond,language='en',bindings={},extra=''){
   const context={document,window,location:{hash:'#token=secret-token&session=demo&instance=one&language='+language+'&name=Example'+extra,pathname:'/files.html'},history:{replaceState:(_,__,value)=>{replaced=value;}},navigator:{language:'en'},URLSearchParams,AbortController,TextEncoder,setTimeout:schedule,clearTimeout:clear,Uint8Array,btoa,crypto:webcrypto,fetch:async(url,options)=>{
     const body=JSON.parse(options.body);if(body.action==='location')return{ok:false,status:400,json:async()=>({error:'old host'})};
     calls.push({url,options});
-    if(body.action==='status'){const connected=typeof connection==='function'?await connection():connection;return{ok:true,status:200,json:async()=>({connected})};}
+    if(body.action==='status'){const connected=typeof connection==='function'?await connection():connection;return{ok:true,status:200,json:async()=>typeof connected==='object'?connected:({connected})};}
     return respond(body);
   }};
   vm.runInNewContext(source,context);
@@ -389,6 +389,109 @@ test('partial delete reports removed count; unknown outcome never promises rollb
     assert.match(env.get('delete-error').textContent,partial?/2 items were deleted/:/outcome is unknown/);assert.doesNotMatch(env.get('delete-error').textContent,/private/);assert.equal(env.get('delete-confirm').disabled,true);
   }
 });
+test('shared uploads are limited by measured upload speed and adapt to a new path',()=>{
+  const run=(shared,trip,rate,size,rounds)=>{ // rate 為每毫秒位元組數；同時傳送的檔案共用線路。
+    let count=1;
+    for(let i=0;i<rounds;i++){
+      count=1;while(count<4&&shared.fits(count,(count+1)*size))count++;
+      for(let n=1;n<=count;n++){shared.begun(trip+(n-1)*size/rate,count===1);shared.written(trip+n*size/rate,size);}
+    }
+    return count;
+  };
+  const fast=files.sharedUploads(4);assert.equal(run(fast,60,1250,16000,10),4);
+  const slow=files.sharedUploads(4);assert.equal(run(slow,60,250,16000,30),1);assert.equal(run(files.sharedUploads(4),60,250,3000,30),4);
+  assert.equal(files.sharedUploads(4).fits(1,files.SMALL+1),false);assert.equal(files.sharedUploads(4).fits(1,0),true);
+  // 換到往返時間較長但同樣快的網路後，仍可恢復同時傳送。
+  assert.equal(run(fast,300,1250,16000,40),4);
+});
+// 記錄同時進行的上傳；每個要求都延後回覆，讓其他檔案有機會開始。
+function overlapHost(fail=()=>false){
+  const env=uiHost(),running=new Set(),state={peak:0,together:[]};
+  env.h.setHook(async(name,params)=>{
+    const id=params.token?.slice(0,32)||params.id;
+    if(name==='begin'){
+      running.add(id);state.peak=Math.max(state.peak,running.size);state.together.push([...running].map(each=>env.h.uploads.get(each).path));
+      const failed=fail(running.size,params);await new Promise(resolve=>setTimeout(resolve,2));
+      if(failed){running.delete(id);env.h.uploads.delete(id);throw Error('quota');}
+    }else await new Promise(resolve=>setTimeout(resolve,2));
+    if(name==='commit'||name==='cancel')running.delete(id);
+  });
+  return{...env,overlap:state};
+}
+const settled=async(env,count,ready)=>{for(let i=0;i<500;i++){if(env.get('files-queue').children.length===count&&Array.from({length:count},(_,n)=>rowText(env,n)).every(ready))return;await new Promise(resolve=>setTimeout(resolve,4));}assert.fail(Array.from({length:count},(_,n)=>rowText(env,n)).join('\n'));};
+test('small files upload together within four slots while larger files stay alone',async()=>{
+  const env=overlapHost();await flush();
+  const list=[...Array.from({length:12},(_,i)=>file('small'+i,'x'.repeat(i*40))),file('large',new Uint8Array(files.SMALL+1)),...Array.from({length:6},(_,i)=>file('later'+i,'y'))];
+  input(env,...list);await settled(env,list.length,text=>/Done.*100%/.test(text));
+  assert.equal(env.overlap.peak,4);
+  for(const together of env.overlap.together)if(together.includes('large'))assert.deepEqual(together,['large']);
+  const commits=env.h.calls.filter(call=>call.action==='commit').map(call=>env.h.uploads.get(call.params.id).path);
+  assert.equal(new Set(commits).size,list.length);assert.equal(commits.length,list.length);
+});
+test('a shared upload slot shortage retries alone once, but a real failure is still reported',async()=>{
+  const env=overlapHost((count,params)=>count>1||params.path==='bad');await flush();
+  const names=['a','b','bad','c','d'];input(env,...names.map(name=>file(name)));
+  await settled(env,names.length,text=>/Done|failed/i.test(text));
+  names.forEach((name,index)=>assert.match(rowText(env,index),name==='bad'?/failed/i:/Done/));
+  const begins=env.h.calls.filter(call=>call.action==='begin'&&call.params.path==='bad').length;assert.ok(begins<=2,`begin ${begins}`);
+  assert.equal(new Set(env.h.calls.filter(call=>call.action==='begin'&&call.params.path==='b').map(call=>call.params.token)).size,1);
+});
+test('cancelling one of several running small uploads leaves the others untouched',async()=>{
+  const env=uiHost();await flush();const waiting=new Map();
+  env.h.setHook((name,params)=>name==='write'?new Promise(resolve=>waiting.set(env.h.uploads.get(params.id).path,resolve)):undefined);
+  input(env,file('a'),file('b'),file('c'));for(let i=0;i<20&&waiting.size<2;i++)await flush();
+  assert.deepEqual([...waiting.keys()],['a','b']);
+  action(env,0,'cancel');env.h.setHook(null);for(const release of waiting.values())release();
+  await settled(env,3,text=>/Done|Cancelled/.test(text));
+  assert.match(rowText(env,0),/Cancelled/);assert.match(rowText(env,1),/Done/);assert.match(rowText(env,2),/Done/);
+  assert.equal(env.h.calls.filter(call=>call.action==='cancel').length,1);assert.equal(env.h.uploads.size,2);
+});
+test('disconnecting interrupts every small upload in progress and resumes them on request',async()=>{
+  const env=uiHost();await flush();const waiting=[];
+  env.h.setHook(name=>name==='write'?new Promise(resolve=>waiting.push(resolve)):undefined);
+  input(env,file('a'),file('b'),file('c'));for(let i=0;i<20&&waiting.length<2;i++)await flush();
+  env.setConnection(false);await env.poll();env.h.setHook(null);for(const release of waiting)release();await flush();await flush();
+  for(let i=0;i<3;i++)assert.match(rowText(env,i),/Interrupted/);
+  env.setConnection(true);env.events.get('yourdesk-files-session')({detail:{instance:'two'}});await flush();
+  for(let i=0;i<3;i++)action(env,i,'resume');
+  await settled(env,3,text=>/Done.*100%/.test(text));
+  for(const upload of env.h.uploads.values())assert.equal(Buffer.from(upload.bytes).toString(),'abc');
+});
+test('resuming after a reconnect is not lost while another small upload is still settling',async()=>{
+  const env=uiHost();await flush();const waiting=new Map();
+  env.h.setHook((name,params)=>name==='write'?new Promise(resolve=>waiting.set(env.h.uploads.get(params.id).path,resolve)):undefined);
+  input(env,file('a'),file('b'));for(let i=0;i<20&&waiting.size<2;i++)await flush();
+  assert.deepEqual([...waiting.keys()],['a','b']);
+  env.setConnection(false);await env.poll();env.h.setHook(null);waiting.get('a')();await flush();await flush();
+  assert.match(rowText(env,0),/Interrupted/);
+  env.setConnection(true);env.events.get('yourdesk-files-session')({detail:{instance:'two'}});await flush();
+  action(env,0,'resume');await flush();waiting.get('b')();
+  await settled(env,2,(text)=>/Done.*100%|Interrupted/.test(text));
+  assert.match(rowText(env,0),/Done.*100%/);assert.match(rowText(env,1),/Interrupted/);
+});
+test('resuming several uploads at once starts every one of them',async()=>{
+  const env=uiHost();await flush();const list=['a','b','c','d','e','f'].map(name=>file(name,'x'.repeat(files.SMALL+1)));
+  const until=async ready=>{for(let i=0;i<500&&!ready();i++)await new Promise(resolve=>setTimeout(resolve,1));assert.ok(ready());};
+  const hold=async start=>{let release;env.h.setHook(name=>name==='write'?new Promise(resolve=>{release=resolve;}):undefined);start();await until(()=>release);return()=>{env.h.setHook(null);release();};};
+  const first=await hold(()=>input(env,file('first'),...list));
+  for(let n=1;n<=list.length;n++)action(env,n,'pause');first();
+  await settled(env,7,text=>/Done|Paused/.test(text));
+  // 四個未完成的上傳占滿名額；先續傳還不能開始的項目，再續傳其餘項目。
+  for(let n=1;n<=4;n++){
+    const release=await hold(()=>action(env,n,'resume'));
+    action(env,n,'pause');release();await until(()=>/Paused/.test(rowText(env,n)));
+  }
+  for(let n=list.length;n>0;n--)action(env,n,'resume');
+  await settled(env,7,text=>/Done.*100%/.test(text));
+});
+test('sequential downloads name the next small files so they can be read early',async()=>{
+  const sizes={a:3,b:files.SMALL,c:files.SMALL+1,d:0,e:9,f:9};
+  const env=uiHost(Object.entries(sizes).map(([name,size])=>({...fileEntry(name),size})));await flush();
+  env.get('files-select-all').events.get('change')({target:{checked:true}});
+  const requests=[];env.window.yourdeskPrepareFile=async(path,_,following)=>{requests.push([path,...following]);return{name:path,size:sizes[path]};};env.window.yourdeskCancelFile=async()=>{};
+  const {done}=await chooseDownload(env);await done;
+  assert.deepEqual(requests,[['a','b','d','e'],['b','d','e','f'],['c','d','e','f'],['d','e','f'],['e','f'],['f']]);
+});
 test('UI pause retains job and gives explicit resume button, with percentage',async()=>{
   const env=uiHost();await flush();let release;env.h.setHook(actionName=>{if(actionName==='write')return new Promise(resolve=>{release=resolve;});});
   input(env,file('large',new Uint8Array(9000)));await flush();action(env,0,'pause');release();await flush();await flush();
@@ -468,6 +571,14 @@ test('native download pause/resume and disconnect preserve pending promise',asyn
   env.events.get('yourdesk-files-session')({detail:{instance:'two'}});assert.equal(resumed,1);
   await env.get('download-resume').events.get('click')();finish({name:'a',size:3});await prepare;
   assert.match(env.get('download-status').textContent,/Downloaded.*100%/);assert.equal(cancelled,0);
+});
+test('a stalled network shows a notice and restores the previous message',async()=>{
+  const env=uiHost();await flush();const before=env.get('files-status').textContent;
+  env.setConnection({connected:true,stalled:true});await env.poll();
+  assert.match(env.get('files-status').textContent,/continue when it returns/);assert.equal(env.get('files-pick').disabled,false);
+  env.setConnection({connected:true,stalled:false});await env.poll();assert.equal(env.get('files-status').textContent,before);
+  env.setConnection({connected:true,stalled:true});await env.poll();env.setConnection(false);await env.poll();
+  assert.match(env.get('files-status').textContent,/Disconnected/);
 });
 test('completed download survives disconnect and status polling is single-flight',async()=>{
   const env=uiHost();await flush();env.get('files-list').children[1].querySelector('button').click();let cancelled=0;

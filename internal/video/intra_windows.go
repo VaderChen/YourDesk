@@ -110,6 +110,7 @@ type windowsDecoder struct {
 	codec    WireCodec
 	mode     string
 	software bool
+	hardware hardwareRetry
 }
 
 func (d *windowsDecoder) SetDecodePolicy(p optimization.Policy) {
@@ -149,25 +150,34 @@ func (d *windowsDecoder) Decode(payload []byte) (image.Image, error) {
 	if d.policy.DecoderDecision(decodePolicyCodec(d.codec), width, height) == "software" {
 		d.software = true
 	}
-	if !d.software {
+	for !d.software {
 		if d.session == nil {
+			if !key {
+				return nil, ErrNeedKeyframe
+			}
 			d.session, err = winmedia.New(4)
 		}
 		if err == nil {
 			pixels, backend, _, e := d.session.DecodeCodec(data, width, height, int(d.codec))
 			if e == nil {
+				d.hardware.succeeded()
 				d.backend = backend
 				d.mode = "hardware"
 				return pixels, nil
 			}
 			err = e
 		}
-		slog.Warn("Windows 硬體解碼失敗，改用軟體解碼", "codec", d.codec, "error", err)
-		d.software = true
+		d.software = !d.hardware.failed()
+		if d.software {
+			slog.Warn("Windows 硬體解碼失敗，改用軟體解碼", "codec", d.codec, "error", err)
+		} else {
+			slog.Warn("Windows 硬體解碼中斷，重新建立解碼器", "codec", d.codec, "error", err)
+		}
 		if d.session != nil {
 			d.session.Close()
 			d.session = nil
 		}
+		err = nil
 	}
 	if d.cpu == nil {
 		// 中途切換解碼器沒有先前參考影格，保留退回狀態並要求下一張 key frame。

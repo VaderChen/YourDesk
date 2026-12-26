@@ -99,13 +99,23 @@ func (d *opusDevice) process(data []byte) ([]byte, error) {
 	if C.opus_packet_get_nb_samples(packet, C.opus_int32(len(data)), SampleRate) != OpusFrameSamples {
 		return nil, errors.New("Opus 封包長度須為 20 ms")
 	}
-	n := C.opus_decode(d.decoder, packet, C.opus_int32(len(data)), &pcm[0], OpusFrameSamples, 0)
+	return d.samples(C.opus_decode(d.decoder, packet, C.opus_int32(len(data)), &pcm[0], OpusFrameSamples, 0))
+}
+
+func (d *opusDevice) conceal() ([]byte, error) {
+	if d.decoder == nil {
+		return nil, errors.New("Opus 解碼器尚未開啟")
+	}
+	return d.samples(C.opus_decode(d.decoder, nil, 0, &d.pcm[0], OpusFrameSamples, 0))
+}
+
+func (d *opusDevice) samples(n C.int) ([]byte, error) {
 	if n < 0 {
 		return nil, opusError(n)
 	}
 	out := make([]byte, int(n)*Channels*2)
 	for i := 0; i < len(out)/2; i++ {
-		binary.LittleEndian.PutUint16(out[i*2:], uint16(pcm[i]))
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(d.pcm[i]))
 	}
 	return out, nil
 }

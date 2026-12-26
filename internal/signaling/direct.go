@@ -175,9 +175,43 @@ func DialDirect(ctx context.Context, address string, secret []byte) (*Client, er
 	return client, nil
 }
 
+const directListenRetry = 5 * time.Second
+
+// ServeDirect 持續提供直連入口，直到 ctx 結束。連接埠可能暫時被占用，例如另一位使用者的 Host、
+// 登入前服務或前一個程序尚未結束；只嘗試一次的話，之後要重新啟動才能再以 IP 連入。
+// failed 在每次由可用變為不可用時呼叫一次。
+func ServeDirect(ctx context.Context, address string, secret []byte, handle func(context.Context, *Client), failed func(error)) {
+	serveDirect(ctx, directListenRetry, failed, func(listening func()) error {
+		return listenDirect(ctx, address, secret, handle, listening)
+	})
+}
+
+func serveDirect(ctx context.Context, retry time.Duration, failed func(error), listen func(listening func()) error) {
+	reported := false
+	for {
+		err := listen(func() { reported = false })
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if !reported {
+			reported = true
+			failed(err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+	}
+}
+
 // 每個 Client 提供一個直連工作階段；中央服務離線不影響此入口。
 // ctx 結束後，等進行中的工作階段返回才返回。
 func ListenDirect(ctx context.Context, address string, secret []byte, handle func(context.Context, *Client)) error {
+	return listenDirect(ctx, address, secret, handle, func() {})
+}
+
+func listenDirect(ctx context.Context, address string, secret []byte, handle func(context.Context, *Client), listening func()) error {
 	config, err := os.UserConfigDir()
 	if err != nil {
 		return err
@@ -191,6 +225,7 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 		return err
 	}
 	defer listener.Close()
+	listening()
 	slots := make(chan struct{}, 1)
 	contended := make(chan struct{}, 1)
 	limiter := &directAttemptLimiter{attempts: make(map[string]directAttempt)}
@@ -258,9 +293,10 @@ func ListenDirect(ctx context.Context, address string, secret []byte, handle fun
 		}
 	}()
 	err = server.ServeTLS(listener, "", "")
+	// 等待進行中的工作階段收尾，呼叫端才能在返回後結束程序而不漏掉斷線通知；
+	// 監聽意外中止後重新開始時，也不會同時服務兩個工作階段。
+	slots <- struct{}{}
 	if errors.Is(err, http.ErrServerClosed) {
-		// 等待進行中的工作階段收尾，呼叫端才能在返回後結束程序而不漏掉斷線通知。
-		slots <- struct{}{}
 		return nil
 	}
 	return err

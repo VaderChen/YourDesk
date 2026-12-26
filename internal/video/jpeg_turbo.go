@@ -104,6 +104,15 @@ func (e *turboJPEGEncoder) Encode(src image.Image, quality int) ([]byte, error) 
 func (d *turboJPEGDecoder) Decode(data []byte) (image.Image, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	img, err := d.decode(data)
+	if err != nil && d.handle != nil {
+		// 損壞影格的錯誤狀態會留在 handle，使下一張正常影格也被拒絕。
+		C.tjDestroy(d.handle)
+		d.handle = C.tjInitDecompress()
+	}
+	return img, err
+}
+func (d *turboJPEGDecoder) decode(data []byte) (image.Image, error) {
 	if d.handle == nil || len(data) == 0 || len(data) > 64<<20 {
 		return nil, errors.New("TurboJPEG 輸入無效")
 	}

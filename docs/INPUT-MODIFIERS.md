@@ -15,7 +15,9 @@ macOS 注入端以原子狀態保存已映射的修飾旗標，明確套用到�
 ## Smoke
 
 - `go test -race ./internal/clipboard ./internal/input ./internal/hostsession`：含修飾鍵與滑鼠的交接順序，以及移動洪流不排擠釋放事件。
-- `python3 scripts/smoke-macos-input-modifiers.py`：建立實際 CGEvent，攔截 Post，驗證原始／備援修飾鍵、左／右／中鍵、拖曳、滾輪及釋放；不向使用者桌面注入事件。
+- `python3 scripts/smoke-macos-input-modifiers.py`：建立實際 CGEvent，攔截 Post，驗證原始／備援修飾鍵、左／右／中鍵、拖曳、滾輪、捲動距離及釋放；不向使用者桌面注入事件。
 - 啟用 FFmpeg／TurboJPEG 的 顯示區域 編譯與 Smoke。
 
 尚待兩端更新後，在 Finder／應用程式內驗證 Shift 範圍選取、Ctrl 點擊、Command 多選及修飾鍵拖曳。原生事件旗標正確不等同所有應用程式的組合行為已實機確認。
+
+捲動的單位與換算見 [觸控板捲動](SCROLLING-2026-12-25.md)。

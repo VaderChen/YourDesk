@@ -111,7 +111,7 @@ dialog input:focus, dialog select:focus, dialog textarea:focus { outline: 2px so
 #connect-name { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
 #connect-room { color: #84958a; font-size: 12px; }
 #confirm-description { font-size: 14px; line-height: 1.7; }
-#notice { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: #263f32; color: #fff; padding: 10px 16px; border-radius: 7px; font-size: 13px; box-shadow: 0 6px 25px #0002; z-index: 10; max-width: 90vw; }
+#notice { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: #263f32; color: #fff; padding: 10px 16px; border-radius: 7px; font-size: 13px; box-shadow: 0 6px 25px #0002; z-index: 10; max-width: 90vw; white-space: pre-line; overflow-wrap: anywhere; }
 #notice.error { background: #913f3b; }
 #connection-error { padding: 8px; background: #fff0ec; color: #973f33; text-align: center; font-size: 13px; border-top: 1px solid #ecd1c9; flex-shrink: 0; }
 [hidden] { display: none !important; }

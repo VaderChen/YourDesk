@@ -25,7 +25,7 @@ func (s *server) registerTerminalTools(srv *mcp.Server) {
 		out, err := s.mcpAPI(ctx, "GET", "/api/presence", nil)
 		return nil, out, err
 	})
-	mcp.AddTool(srv, &mcp.Tool{Name: "remote_terminal", Description: "操作 MCP 建立的互動命令列。先 connect terminal=true，等待 connected，再 open；以 read 持續收取 Base64 原始輸出（含 ANSI 控制碼），write 傳送輸入，resize 調整尺寸，close 結束命令列與連線。工作目錄與變數會保留；命令使用遠端帳號權限。read 的空資料不表示結束，請依 ended 判斷並讀完資料。收到終端機查詢碼時須透過 write 回覆（例如 ESC[6n 的游標位置回覆 ESC[1;1R）。輸入逾時重試須沿用序號與內容，不可當成新指令重送。不能操作使用者視窗的命令列。"}, func(ctx context.Context, r *mcp.CallToolRequest, in mcpTerminal) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, &mcp.Tool{Name: "remote_terminal", Description: "操作 MCP 建立的互動命令列。先 connect terminal=true，等待 connected，再 open；以 read 持續收取 Base64 原始輸出（含 ANSI 控制碼），write 傳送輸入，resize 調整尺寸，close 結束命令列與連線。工作目錄與變數會保留；命令使用遠端帳號權限。read 的空資料不表示結束，請依 ended 判斷並讀完資料。收到終端機查詢碼時須透過 write 回覆（例如 ESC[6n 的游標位置回覆 ESC[1;1R）。輸入逾時重試須沿用序號與內容，不可當成新指令重送；回覆「輸入過快」表示遠端程式尚未讀取先前的輸入，該筆沒有寫入，稍後沿用序號與內容再送即可，不必重新連線。不能操作使用者視窗的命令列。"}, func(ctx context.Context, r *mcp.CallToolRequest, in mcpTerminal) (*mcp.CallToolResult, any, error) {
 		switch in.Action {
 		case "open", "read", "write", "resize", "close":
 		default:

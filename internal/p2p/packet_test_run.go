@@ -25,7 +25,7 @@ type probeReply struct {
 
 func probeHash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 func answerProbe(raw json.RawMessage) (any, error) {
-	if !authlog.IsEnabled() {
+	if !authlog.CheckEnabled() {
 		return nil, fmt.Errorf("請在遠端開啟封包分析")
 	}
 	var in probePayload
@@ -56,7 +56,7 @@ type PacketTestReport struct {
 // 每批最多兩秒送出、四個在途請求；沿用授權連線與可靠通道，不宣稱量測 UDP 丟包率。
 func (p *Peer) RunPacketTest(ctx context.Context) PacketTestReport {
 	report := PacketTestReport{}
-	if !authlog.IsEnabled() {
+	if !authlog.CheckEnabled() {
 		report.Error = "封包分析已關閉"
 		return report
 	}

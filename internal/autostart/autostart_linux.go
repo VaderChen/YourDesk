@@ -51,6 +51,11 @@ func enabled(desktop bool) (bool, error) {
 	if os.IsNotExist(e) {
 		return false, nil
 	}
+	if e != nil {
+		return false, e
+	}
+	// 設定目錄本身可能是連結（常見於以 dotfiles 管理設定），兩邊都須展開後再比較。
+	unit, e = filepath.EvalSymlinks(unit)
 	return e == nil && target == unit, e
 }
 func configure(ctx context.Context, on bool, c Config) error {

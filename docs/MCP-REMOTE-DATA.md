@@ -15,9 +15,9 @@ Agent 先透過 `connect` 建立一般密碼驗證連線，以 `get_status` 取�
 | read_remote_file | files.read | session、path、offset、length；回傳 Base64 data、nextOffset、eof、size、modified |
 | run_remote_shell | shell.run | session、command、directory、timeoutMs；回傳合併 output、exitCode、timedOut、truncated、shell |
 
-搜尋 query 比對檔名、不分大小寫；content 比對 UTF-8 文字、區分大小寫，只讀每檔前 64 KiB。預設最多 20 筆、深度 4，最大深度 8；一次最多查看 5000 筆，約 2.5 秒期限。遇到限制會標示 truncated，請縮小 path 或條件後再查。檔案讀取每次最多 4096 bytes，可用 nextOffset 續讀；檔案變動時應重新開始，不能把不同 size／modified 的區塊直接拼接。二進位資料亦可讀取，但不解析 PDF、Office 或圖片內容。
+搜尋 query 比對檔名、不分大小寫；content 比對 UTF-8 文字、區分大小寫，只讀每檔前 64 KiB。預設最多 20 筆、深度 4，最大深度 8；由淺至深逐層搜尋，一次最多查看 50000 筆，約 2.5 秒期限。遇到限制會標示 truncated，請縮小 path 或條件後再查。檔案讀取每次最多 4096 bytes，可用 nextOffset 續讀；檔案變動時應重新開始，不能把不同 size／modified 的區塊直接拼接。二進位資料亦可讀取，但不解析 PDF、Office 或圖片內容。
 
-搜尋／讀取以 `os.Root` 限制在遠端家目錄，拒絕路徑跳脫、符號連結與特殊裝置，不寫入檔案。一般 OS／網路檔案系統的底層 I/O 可能無法立即中斷；搜尋期限在各步驟檢查，並非硬性中斷所有系統呼叫。
+搜尋／讀取以 `os.Root` 限制在遠端家目錄，拒絕路徑跳脫、符號連結與特殊裝置，不寫入檔案。一般 OS／網路檔案系統的底層 I/O 可能無法立即中斷；搜尋期限到時先回傳已找到的結果；停住的系統呼叫留在背景結束，最多 4 個，超過時新的搜尋會回報錯誤。macOS 首次搜尋受保護的資料夾（例如文件、桌面）時，遠端可能需要允許 YourDesk 存取。
 
 Shell 為獨立、非互動指令：macOS 使用 `/bin/sh -c`，Windows 使用系統 `cmd.exe /D /S /C`；可在明確指令中呼叫 PowerShell。工作目錄預設遠端家目錄，也可指定遠端絕對路徑。執行時間預設／最多 3000 毫秒、最少 100 毫秒；合併輸出最多保留 2048 bytes，超量持續排空但標示 truncated，非 UTF-8 輸出使用替代字元。exitCode 由 OS 回傳，逾時以 timedOut 為準。每次呼叫不保留前次的工作目錄或 Shell 變數。
 

@@ -8,6 +8,7 @@ package input
 #include <ApplicationServices/ApplicationServices.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
+#include <math.h>
 static int yd_request_accessibility(int prompt) { const void *keys[]={kAXTrustedCheckOptionPrompt}; const void *values[]={prompt ? kCFBooleanTrue : kCFBooleanFalse}; CFDictionaryRef opts=CFDictionaryCreate(kCFAllocatorDefault,keys,values,1,&kCFCopyStringDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks); Boolean ok=AXIsProcessTrustedWithOptions(opts); CFRelease(opts); return ok ? 1 : 0; }
 CGEventFlags yd_input_flags(void);
 void yd_input_set_modifiers(CGEventFlags flags);
@@ -104,7 +105,23 @@ static void yd_raw_key(int code,int down,unsigned long long mods,int repeat,int 
  CGEventSetIntegerValueField(e,kCGKeyboardEventAutorepeat,repeat);
  CGEventPost(kCGHIDEventTap,e);CFRelease(e);
 }
-static void yd_wheel(int delta) { CGEventRef e=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitLine,1,delta); if(e){CGEventSetFlags(e,yd_input_flags());CGEventPost(kCGHIDEventTap,e);CFRelease(e);} }
+// 不足一行的捲動也要保留：整數欄位至少為一，實際數量放在定點與像素欄位，與實體裝置相同。
+static int32_t yd_whole(double v) { return v>0 ? (int32_t)fmax(1,v) : v<0 ? (int32_t)fmin(-1,v) : 0; }
+static void yd_wheel(double x,double y,int pixels) {
+ CGEventRef e;
+ if(pixels) {
+  e=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitPixel,2,yd_whole(y),yd_whole(x));
+ } else {
+  e=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitLine,2,yd_whole(y),yd_whole(x));
+  if(e){
+   CGEventSetDoubleValueField(e,kCGScrollWheelEventFixedPtDeltaAxis1,y);
+   CGEventSetDoubleValueField(e,kCGScrollWheelEventFixedPtDeltaAxis2,x);
+   CGEventSetIntegerValueField(e,kCGScrollWheelEventPointDeltaAxis1,yd_whole(y*10));
+   CGEventSetIntegerValueField(e,kCGScrollWheelEventPointDeltaAxis2,yd_whole(x*10));
+  }
+ }
+ if(e){CGEventSetFlags(e,yd_input_flags());CGEventPost(kCGHIDEventTap,e);CFRelease(e);}
+}
 */
 import "C"
 import (
@@ -163,10 +180,21 @@ func (Native) Key(key string, down bool) error {
 	C.yd_key(C.int(code), C.int(d))
 	return nil
 }
-func (Native) Wheel(delta float64) error {
-	if delta != 0 {
-		C.yd_wheel(C.int(delta))
+
+// PixelScroll 通告連線端可直接送出觸控板的像素與水平分量。
+const PixelScroll = true
+
+func (Native) Wheel(x, y float64, pixels bool) error {
+	// 事件的定點欄位為 16.16 格式；限制範圍避免異常數值溢位。
+	x, y = max(-10000, min(10000, x)), max(-10000, min(10000, y))
+	if x == 0 && y == 0 {
+		return nil
 	}
+	unit := C.int(0)
+	if pixels {
+		unit = 1
+	}
+	C.yd_wheel(C.double(x), C.double(y), unit)
 	return nil
 }
 

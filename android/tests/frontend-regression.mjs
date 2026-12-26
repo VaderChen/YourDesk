@@ -90,7 +90,9 @@ try {
     window.YourDesk={showKeyboard(){},toggleKeyboard(){},closeTerminal(){},desktopLayout(){},
       setUpdateState(idle,language){window.updateStates.push({idle,language});},
       displayStateJSON(){return JSON.stringify({known:false,count:0,current:-1});},selectDisplay(index){window.displaySelections.push(index);},
-      request(raw){const message=JSON.parse(raw);if(message.method==='write')sent.push(message.data);
+      request(raw){const message=JSON.parse(raw);
+        if(message.method==='write'&&window.refusals>0){window.refusals--;setTimeout(()=>window.shellReply?.({id:message.id,error:'輸入過快'}),0);return;}
+        if(message.method==='write')sent.push(message.data);
         setTimeout(()=>window.shellReply?.({id:message.id,result:message.method==='read'?{}:null}),0);},
       sendControlJSON(raw){controls.push(JSON.parse(raw));return 'ok';},
       supportsTextInput(){return window.textSupported;},supportsRawKeyboard(){return window.rawSupported;},
@@ -133,6 +135,14 @@ try {
   assert.equal(await evaluate('sent.length'), 2);
   await evaluate('window.shellReply=window.quickReply');
   pass('Shell typing on a slow link merges pending keys in order');
+
+  await evaluate("sent=[];window.refusals=2;for(const c of 'busy ')term.input(c)");
+  await delay(400);
+  await evaluate("for(const c of 'program')term.input(c)");
+  for (let i = 0; i < 40 && await shellText() !== 'busy program'; i++) await delay(50);
+  assert.equal(await shellText(), 'busy program');
+  assert.equal(await evaluate("document.getElementById('status').textContent"), 'Shell 已連線');
+  pass('Shell keeps running and resends input the host refused');
 
   await navigate('desktop.html', "typeof window.desktopFrameStatus==='function'");
   assert.equal(await evaluate("displaySelect.disabled && displaySelect.options[0].textContent==='等待螢幕資訊'"),true);

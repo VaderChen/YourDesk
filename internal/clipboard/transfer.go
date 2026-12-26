@@ -198,17 +198,19 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	buffer[0] = 1
 	copy(buffer[1:17], id[:])
 	var sent int64
-	// 約 2 MiB/s 上限，小片段讓控制與影像優先送出。
+	// 舊版對端沒有接收額度，固定約 2 MiB/s，避免塞滿其接收佇列；其餘由 SendClipboard 依網路調整。
 	pace := time.NewTicker(8 * time.Millisecond)
 	defer pace.Stop()
 	checkAt := time.Now()
 	for {
 		n, readErr := reader.Read(buffer[17:])
 		if n > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-pace.C:
+			if !s.peer.ClipboardFlowControlled() {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-pace.C:
+				}
 			}
 			select {
 			case ackErr := <-ack:

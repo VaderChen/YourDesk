@@ -37,7 +37,7 @@ type Sync struct {
 	clipCtx           context.Context
 	generation        uint64
 	pasteCancel       context.CancelCauseFunc
-	inputInFlight     bool
+	inputActive       bool // 有輸入已排入而尚未處理完；自排入時起算，工作者取出後也不中斷。
 	inputEpoch        chan struct{}
 	held              map[string]p2p.Control
 	remote            atomic.Bool
@@ -141,6 +141,11 @@ func (s *Sync) watch(ctx context.Context) {
 	}
 }
 
+func (s *Sync) pushLocked(job keyJob, limit int) bool {
+	s.inputActive = true
+	return s.keys.Push(job, limit)
+}
+
 // Poll(true) 只排入貼上屏障，不在 UI 執行緒讀圖、讀檔或等待網路。
 func (s *Sync) Poll(force bool) {
 	if !force {
@@ -148,7 +153,7 @@ func (s *Sync) Poll(force bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.keys.Push(keyJob{paste: true, generation: s.generation}, 0) {
+	if !s.pushLocked(keyJob{paste: true, generation: s.generation}, 0) {
 		slog.Warn("剪貼簿貼上佇列已滿")
 	}
 }
@@ -174,7 +179,7 @@ func (s *Sync) ResetKeys(reason string) {
 // 只排入有序屏障，不在 UI 執行緒等待傳輸。傳送中的按下事件返回後，
 // 工作者仍記錄它，再由屏障釋放，避免失焦恰逢傳送時留下卡鍵。
 func (s *Sync) resetKeysLocked(reason string, force bool) {
-	if !force && len(s.held) == 0 && s.keys.Len() == 0 && s.pasteCancel == nil && !s.inputInFlight {
+	if !force && len(s.held) == 0 && !s.inputActive && s.pasteCancel == nil {
 		return
 	}
 	s.generation++
@@ -186,6 +191,7 @@ func (s *Sync) resetKeysLocked(reason string, force bool) {
 		s.pasteCancel(errors.New(reason))
 		s.pasteCancel = nil
 	}
+	s.inputActive = true
 	s.keys.Reset(keyJob{generation: s.generation, reset: true})
 }
 func (s *Sync) SendControl(c p2p.Control) error { return s.enqueueControl(c, false) }
@@ -216,7 +222,7 @@ func (s *Sync) enqueueControl(c p2p.Control, copyIntent bool) error {
 	if c.Type == "move" {
 		limit = 64
 	}
-	if !s.keys.Push(keyJob{control: c, copyIntent: copyIntent, generation: s.generation}, limit) && c.Type != "move" {
+	if !s.pushLocked(keyJob{control: c, copyIntent: copyIntent, generation: s.generation}, limit) && c.Type != "move" {
 		return fmt.Errorf("輸入佇列已滿")
 	}
 	return nil
@@ -231,6 +237,9 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 	var copyRevision int64
 	var generation uint64
 	for {
+		s.mu.Lock()
+		s.inputActive = s.keys.Len() > 0
+		s.mu.Unlock()
 		job, ok := s.keys.Pop(ctx.Done())
 		if !ok {
 			return
@@ -246,7 +255,6 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 			copied = false
 		}
 		if job.batch != nil {
-			s.inputInFlight = true
 			s.mu.Unlock()
 			err := s.sendInputBatch(ctx, job, send)
 			s.mu.Lock()
@@ -254,7 +262,6 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 			if err != nil {
 				s.resetKeysLocked("批次輸入取消或失敗", true)
 			}
-			s.inputInFlight = false
 			s.mu.Unlock()
 			continue
 		}
@@ -271,14 +278,10 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 				releases = append(releases, c)
 			}
 			clear(s.held)
-			s.inputInFlight = true
 			s.mu.Unlock()
 			for _, c := range append(releases, p2p.Control{Type: "raw-key-reset"}) {
 				_ = send(c)
 			}
-			s.mu.Lock()
-			s.inputInFlight = false
-			s.mu.Unlock()
 			continue
 		}
 		if job.paste {
@@ -322,7 +325,6 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 			s.mu.Unlock()
 			continue
 		}
-		s.inputInFlight = true
 		s.mu.Unlock()
 		if job.copyIntent {
 			copyRevision = nativeRevision()
@@ -332,7 +334,6 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 			copied = err == nil
 		}
 		s.mu.Lock()
-		s.inputInFlight = false
 		if err == nil {
 			s.rememberControlLocked(c)
 		} else if ctx.Err() == nil {

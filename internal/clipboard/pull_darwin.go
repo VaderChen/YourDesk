@@ -107,6 +107,18 @@ func serveDAVFile(w http.ResponseWriter, r *http.Request, name string, modified 
 	}
 }
 
+// refuseRange 拒絕只讀取一段內容的要求。macOS 開啟檔案後會下載整份內容，另以範圍要求提前讀取還沒下載到的部分：
+// 同一份內容因此經網路傳兩次，複製仍要等整份下載完；最後一段超出檔尾時，macOS 還會把整段視為有效資料，
+// 使檔案尾端多出一串零而複製回報成功。拒絕後 macOS 改為等待下載，內容與長度都正確。
+func refuseRange(w http.ResponseWriter, r *http.Request, size int64) bool {
+	if r.Header.Get("Range") == "" {
+		return false
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+	w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	return true
+}
+
 // 強制卸載開始後才結束連線，未完成的複製才會回報失敗；兩者次序相反會留下看似成功的殘缺檔案。
 // 卸載又須等進行中的讀取結束，所以不能等卸載完成才關閉連線，否則互相等待。
 func unmountThenClose(mount string, closeConnections func()) {
@@ -271,6 +283,9 @@ func mountOffer(o *pullOffer, open func(index int) io.ReadSeeker) (_ string, _ f
 			// 預先提供型態，HEAD／中繼資料查詢不嗅探內容、不啟動傳輸。
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("ETag", strconv.Quote(o.id+"-"+name))
+			if refuseRange(w, r, e.Size) {
+				return
+			}
 			serveDAVFile(w, r, path.Base(name), created, open(index), func() { release() })
 		default:
 			http.Error(w, "唯讀", http.StatusForbidden)

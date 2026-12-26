@@ -30,11 +30,18 @@ async function startShell(){
 }
 // 等待前一次往返時累積的輸入合併送出；逐鍵往返會讓延遲高的行動網路愈打愈慢。
 let typed=[],writing=false;
+// 遠端程式沒有讀取輸入時，被控端會拒收且沒有寫入任何內容；稍後再送同一筆，不結束 Shell。
+async function write(data){
+ while(active){
+  try{return await call('write',{data});}catch(e){if(!e.message.includes('輸入過快'))throw e;}
+  await new Promise(resolve=>setTimeout(resolve,250));
+ }
+}
 async function send(bytes){
  for(const byte of bytes)typed.push(byte);
  if(writing)return;
  writing=true;
- try{while(typed.length&&active)await call('write',{data:btoa(String.fromCharCode(...typed.splice(0,2048)))});}
+ try{while(typed.length&&active)await write(btoa(String.fromCharCode(...typed.splice(0,2048))));}
  catch(e){fail(e);}finally{writing=false;}
 }
 term.onData(data=>{if(active)send(new TextEncoder().encode(data));});term.onBinary(data=>{if(active)send(Uint8Array.from(data,c=>c.charCodeAt(0)&255));});

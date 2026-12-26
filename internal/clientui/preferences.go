@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"yourdesk/internal/prelogin"
+	"yourdesk/internal/settingsfile"
 )
 
 // 呼叫端持有 s.mu；服務啟停、Host 重啟及偏好儲存不得交錯。
@@ -35,14 +36,14 @@ func (s *server) storePreferences(ctx context.Context, preferences Preferences, 
 		}
 	}()
 	path := filepath.Join(filepath.Dir(s.configPath), "preferences.json")
-	if err := saveJSON(path, preferences); err != nil {
+	if err := settingsfile.Save(path, preferences); err != nil {
 		return err
 	}
 	if managed && codecChanged {
 		settings := prelogin.StreamSettings{Codec: preferences.Codec, CodecGoal: preferences.CodecGoal}
 		if err := updateStream(ctx, settings); err != nil {
 			// 未確認服務已套用時，不回報成功或留下新的本機偏好。
-			if rollbackErr := saveJSON(path, s.preferences); rollbackErr != nil {
+			if rollbackErr := settingsfile.Save(path, s.preferences); rollbackErr != nil {
 				return fmt.Errorf("%w；還原本機偏好失敗：%v", err, rollbackErr)
 			}
 			return err
@@ -66,7 +67,7 @@ func (s *server) storePreferences(ctx context.Context, preferences Preferences, 
 func (s *server) toggleRemoteAudio() error {
 	preferences := s.preferences
 	preferences.RemoteAudio = !preferences.RemoteAudio
-	if err := saveJSON(filepath.Join(filepath.Dir(s.configPath), "preferences.json"), preferences); err != nil {
+	if err := settingsfile.Save(filepath.Join(filepath.Dir(s.configPath), "preferences.json"), preferences); err != nil {
 		return err
 	}
 	s.preferences = preferences

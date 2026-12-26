@@ -23,6 +23,9 @@ func CachedDecodeCapabilities() []IntraCapability {
 	}
 }
 
+// DecodeCapabilitiesReady 在背景探測完成後關閉；尚未開始探測時不會關閉。
+func DecodeCapabilitiesReady() <-chan struct{} { return decodeReady }
+
 func probeDecodeCapabilities() {
 	defer close(decodeReady)
 	p := optimization.Snapshot()

@@ -17,7 +17,12 @@ const (
 	maxOutputChunk = 11 << 10 // 以 Base64 放入 16 KiB 的指令回覆後仍有餘裕。
 	maxOutputWait  = 2 * time.Second
 	outputGather   = 3 * time.Millisecond // 一次畫面更新常分成數次寫入，稍候合併，避免多一次往返。
+	// 程式沒有讀取輸入時最多保留這麼多。依大小而非次數計算，執行長時間工作時多按幾個鍵不會用盡。
+	maxTyped = 64 << 10
 )
+
+// errInputFull 表示這次輸入沒有收下，連線端可用相同序號再送。命令列頁面依此文字判斷，舊版也使用相同文字。
+var errInputFull = errors.New("輸入過快，請重新連線。")
 
 type console interface {
 	io.ReadWriteCloser
@@ -43,7 +48,8 @@ type session struct {
 	sequence, written uint64
 	ended             bool
 	failure           string
-	input             chan []byte
+	typed             []byte        // 尚未交給命令列的輸入。
+	typing            chan struct{} // 有新輸入；容量為 1。
 	done              chan struct{}
 	once              sync.Once
 	arrived           chan struct{} // 有讀取正在等待時才建立；輸出或結束時關閉。
@@ -156,6 +162,57 @@ func (s *session) waitOutput(ctx context.Context, ack uint64, limit time.Duratio
 	}
 }
 
+// writeInput 接受一次輸入；相同序號只收一次。呼叫時須持有 s.mu。
+func (s *session) writeInput(sequence uint64, data []byte) error {
+	if len(data) > 2048 || sequence == 0 || sequence > s.written+1 {
+		return errors.New("終端機輸入序號無效")
+	}
+	if sequence <= s.written {
+		return nil
+	}
+	if s.ended {
+		return errors.New("Shell 已結束")
+	}
+	if len(s.typed)+len(data) > maxTyped {
+		return errInputFull
+	}
+	s.typed = append(s.typed, data...)
+	s.written = sequence
+	select {
+	case s.typing <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// feed 將輸入依序交給命令列；程式沒有讀取時會停在寫入，期間的輸入留在 typed。
+func (s *session) feed() {
+	for {
+		s.mu.Lock()
+		data := s.typed[:min(len(s.typed), 4096)]
+		if s.typed = s.typed[len(data):]; len(s.typed) == 0 {
+			s.typed = nil // 送完即釋放；data 不會再被改寫。
+		}
+		s.mu.Unlock()
+		if len(data) == 0 {
+			select {
+			case <-s.done:
+				return
+			case <-s.typing:
+			}
+			continue
+		}
+		if _, err := s.tty.Write(data); err != nil {
+			s.mu.Lock()
+			s.failure = "終端機輸入已中斷。"
+			s.ended = true
+			s.mu.Unlock()
+			s.close()
+			return
+		}
+	}
+}
+
 func (s *session) readOutput(ack uint64, limit int) (readResult, error) {
 	if ack > s.sequence {
 		return readResult{}, errors.New("終端機輸出序號無效")
@@ -241,7 +298,7 @@ func Register(peer *p2p.Peer, authorized func() bool, active func(bool)) {
 				if e != nil {
 					return nil, e
 				}
-				current = &session{tty: tty, input: make(chan []byte, 16), done: make(chan struct{})}
+				current = &session{tty: tty, typing: make(chan struct{}, 1), done: make(chan struct{})}
 				s := current
 				s.space = sync.NewCond(&s.mu)
 				active(true)
@@ -255,23 +312,7 @@ func Register(peer *p2p.Peer, authorized func() bool, active func(bool)) {
 						s.mu.Unlock()
 					}
 				}()
-				go func() {
-					for {
-						select {
-						case <-s.done:
-							return
-						case b := <-s.input:
-							if _, e := tty.Write(b); e != nil {
-								s.mu.Lock()
-								s.failure = "終端機輸入已中斷。"
-								s.ended = true
-								s.mu.Unlock()
-								s.close()
-								return
-							}
-						}
-					}
-				}()
+				go s.feed()
 				return map[string]bool{"ok": true}, nil
 			}
 			s := current
@@ -291,22 +332,10 @@ func Register(peer *p2p.Peer, authorized func() bool, active func(bool)) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if action == "write" {
-				if len(in.Data) > 2048 || in.Sequence == 0 || in.Sequence > s.written+1 {
-					return nil, errors.New("終端機輸入序號無效")
+				if err := s.writeInput(in.Sequence, in.Data); err != nil {
+					return nil, err
 				}
-				if in.Sequence <= s.written {
-					return map[string]bool{"ok": true}, nil
-				}
-				if s.ended {
-					return nil, errors.New("Shell 已結束")
-				}
-				select {
-				case s.input <- append([]byte(nil), in.Data...):
-					s.written = in.Sequence
-					return map[string]bool{"ok": true}, nil
-				default:
-					return nil, errors.New("輸入過快，請重新連線。")
-				}
+				return map[string]bool{"ok": true}, nil
 			}
 			limit := outputChunk
 			if in.Limit > 0 {

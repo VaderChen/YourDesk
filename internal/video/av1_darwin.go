@@ -11,6 +11,7 @@ import (
 type macAV1Decoder struct {
 	decoder  *softwarevideo.Decoder
 	software bool
+	hardware hardwareRetry
 	mode     string
 }
 
@@ -22,21 +23,26 @@ func (d *macAV1Decoder) Decode(data []byte) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.decoder == nil && !d.software {
-		d.decoder, err = softwarevideo.New(4)
-		if err != nil {
-			d.software = true
+	for !d.software {
+		if d.decoder == nil {
+			if !key {
+				return nil, ErrNeedKeyframe
+			}
+			if d.decoder, err = softwarevideo.New(4); err != nil {
+				d.decoder = nil
+				d.software = true
+				break
+			}
 		}
-	}
-	if !d.software {
 		im, e := d.decoder.Decode(data)
 		if e == nil {
+			d.hardware.succeeded()
 			d.mode = "hardware"
 			return im, nil
 		}
 		d.decoder.Close()
 		d.decoder = nil
-		d.software = true
+		d.software = !d.hardware.failed()
 	}
 	if d.decoder == nil {
 		if !key {

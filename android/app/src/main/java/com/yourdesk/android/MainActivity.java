@@ -1925,7 +1925,9 @@ public final class MainActivity extends ComponentActivity {
             default: throw new Exception("不支援的操作");
           }
         } catch (Exception e) {
-          try { reply.put("error", "無法連線到遠端，請確認 Host 已啟動且網路可用。"); } catch (Exception ignored) { }
+          // 「輸入過快」表示被控端沒有收下這次輸入，連線仍正常；頁面會稍後再送。
+          boolean refused = e.getMessage() != null && e.getMessage().contains("輸入過快");
+          try { reply.put("error", refused ? "輸入過快" : "無法連線到遠端，請確認 Host 已啟動且網路可用。"); } catch (Exception ignored) { }
         }
         final String json = reply.toString();
         runOnUiThread(() -> { if (epoch == generation && !isDestroyed())

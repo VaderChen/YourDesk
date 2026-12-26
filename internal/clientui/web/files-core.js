@@ -4,6 +4,10 @@ const YourDeskFiles = (() => {
   const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096;
   // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢；每次要求最多合併 4 塊，才能用滿被控端的 16 塊。
   const WINDOW = 16, REQUESTS = 5, BATCH = 4;
+  // 不超過此大小的檔案可同時傳送數個；總量不超過單一檔案原本可用的 16 塊。
+  const SMALL = 4 * CHUNK;
+  // 同時傳送的小檔案合計約需的上傳時間（毫秒）。超過時會拖慢同一條網路上的鍵鼠與影像。
+  const SHARED_TIME = 110;
   class FileError extends Error { constructor(code) { super(code); this.code = code; } }
   const utf8 = new TextEncoder();
   function component(name) {
@@ -107,6 +111,23 @@ const YourDeskFiles = (() => {
       },
     };
   }
+  // 決定能否再同時傳送一個小檔案：數量依「開始」的回覆時間調整，總量依實測的上傳速度限制。
+  function sharedUploads(limit) {
+    const lanes = blockWindow(limit);
+    let quick = Infinity, cost = 0; // 最快的往返時間；每位元組的上傳時間。
+    return {
+      begun(elapsed, alone) {
+        // 單獨傳送時仍然偏慢表示路徑已改變，須逐步上調，否則會一直誤認為上傳很慢。
+        quick = Math.min(elapsed,alone ? quick * 1.25 + 1 : quick); lanes.observe(elapsed,1);
+      },
+      // 其他檔案造成的排隊會使個別結果偏高，因此以最低值為準，並緩慢上調。
+      written(elapsed, bytes) {
+        const sample = Math.max(1e-6,(elapsed - quick) / bytes);
+        cost = cost ? Math.min(sample,cost * 1.1) : sample;
+      },
+      fits:(count, bytes) => count < lanes.size() && (cost ? bytes * cost <= SHARED_TIME : bytes <= SMALL),
+    };
+  }
   // 多塊同時送出，但只依檔案順序確認；record.offset 永遠是連續且已確認的位置。
   // 任何情況都等在途區塊有結果才返回，呼叫端接著取消或續傳時不會與舊寫入交錯。
   async function writeBlocks(item, record, call, progress, check) {
@@ -133,8 +154,8 @@ const YourDeskFiles = (() => {
       while (record.offset < item.size) {
         check();
         while (flying < window.size() && pending.length < REQUESTS && next < item.size) {
-          // 在途數量少時一次只送一塊，慢速網路仍可逐塊調整。
-          const blocks = Math.min(BATCH,Math.ceil(window.size() / (REQUESTS - 1)),window.size() - flying);
+          // 在途數量少時一次只送一塊，慢速網路仍可逐塊調整；小檔案一次送完，同時傳送數個時不會用盡瀏覽器連線。
+          const blocks = item.size <= SMALL ? Math.min(BATCH,record.window) : Math.min(BATCH,Math.ceil(window.size() / (REQUESTS - 1)),window.size() - flying);
           const bytes = await read(next,blocks * CHUNK), reply = send(next,bytes); reply.catch(()=>{});
           pending.push({blocks,reply}); flying += blocks; next += bytes.length;
         }
@@ -201,6 +222,6 @@ const YourDeskFiles = (() => {
   }
   const contains = (parent, child) => child === parent || child.startsWith(parent + '/');
   const percent = (received,total,complete=false) => total > 0 ? Math.min(100,Math.floor(received / total * 100)) : complete ? 100 : 0;
-  return {MAX_ITEMS, MAX_BYTES, MAX_DEPTH, CHUNK, FileError, component, relative, join, collect, transfer, upload, cancelUpload, contains, percent};
+  return {MAX_ITEMS, MAX_BYTES, MAX_DEPTH, CHUNK, SMALL, FileError, component, relative, join, collect, transfer, upload, cancelUpload, sharedUploads, contains, percent};
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = YourDeskFiles;
