@@ -30,7 +30,7 @@ func TestSetupThatNeverCompletesEnds(t *testing.T) {
 			for name, pc := range map[string]*webrtc.PeerConnection{"被控端": hostPC, "連線端": viewerPC} {
 				p := &Peer{pc: pc, done: make(chan struct{})}
 				p.setupOnce.Do(func() {}) // 以較短的期限取代預設值。
-				p.bindConnectionStates()
+				p.bindConnectionStates(pc)
 				peers[name] = p
 			}
 			host, viewer := peers["被控端"], peers["連線端"]
@@ -77,7 +77,7 @@ func TestSetupThatNeverCompletesEnds(t *testing.T) {
 func TestSetupLimitStartsWithPath(t *testing.T) {
 	hostPC, _, exchange := vnetPair(t, nil, nil)
 	host := &Peer{pc: hostPC, done: make(chan struct{})}
-	host.bindConnectionStates()
+	host.bindConnectionStates(hostPC)
 	if _, err := hostPC.CreateDataChannel(ControlChannel, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/hostsession"
 	"yourdesk/internal/security"
 	"yourdesk/internal/signaling"
@@ -19,7 +20,7 @@ import (
 func TestStoppedViewerNotifiesHost(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" {
-		t.Skip("需指定 Remote binary")
+		t.Skip("需指定 Client binary")
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
@@ -41,7 +42,7 @@ func TestStoppedViewerNotifiesHost(t *testing.T) {
 	app := &server{children: map[string]*process{}, viewerClosed: make(chan struct{}, 8), connected: make(chan struct{}, 8)}
 	for _, mode := range []string{"-file-transfer", "-terminal"} {
 		app.mu.Lock()
-		if err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", mode}); err != nil {
+		if err := app.start("viewer", "one", binary, []string{commandsession.Argument, "-room", address, "-secret-stdin", mode}); err != nil {
 			app.mu.Unlock()
 			t.Fatal(err)
 		}

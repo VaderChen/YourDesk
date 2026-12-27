@@ -118,7 +118,7 @@ func TestScreenRecoversWhenRetransmissionIsLost(t *testing.T) {
 					mu.Lock()
 					sent[i] = time.Now()
 					mu.Unlock()
-					if err := host.SendFrameLimited(t.Context(), Frame{Sequence: uint64(i + 1), Width: 1, Height: 1, JPEG: data}, 60_000_000); err != nil {
+					if err := host.SendFrameLimited(t.Context(), Frame{Sequence: uint64(i + 1), Width: 1, Height: 1, JPEG: data}, func() int { return 60_000_000 }); err != nil {
 						t.Fatal(err)
 					}
 				}

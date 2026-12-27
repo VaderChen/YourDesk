@@ -121,13 +121,24 @@ func (p *Peer) CallCommand(ctx context.Context, method string) (CommandResponse,
 	return p.CallCommandParams(ctx, method, nil)
 }
 func (p *Peer) CallCommandParams(ctx context.Context, method string, params json.RawMessage) (CommandResponse, error) {
+	return p.callCommand(ctx, method, params, false)
+}
+
+// CallCommandPatient 等到 ctx 期限為止，可撐過短暫的網路中斷。請求與回覆都走可靠通道，
+// 網路恢復後各送達一次，不需重送；對端的執行期限由收到時起算，不受影響。
+// 舊版對端以絕對時間判斷期限，仍只等待 commandTimeout。
+func (p *Peer) CallCommandPatient(ctx context.Context, method string, params json.RawMessage) (CommandResponse, error) {
+	return p.callCommand(ctx, method, params, true)
+}
+
+func (p *Peer) callCommand(parent context.Context, method string, params json.RawMessage, patient bool) (CommandResponse, error) {
 	if len(params) > 8192 || (len(params) > 0 && !json.Valid(params)) {
 		return CommandResponse{}, errors.New("指令參數無效或過大")
 	}
 	if !p.SupportsCommand(method) {
 		return CommandResponse{}, ErrCommandUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	ctx, cancel := context.WithTimeout(parent, commandTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return CommandResponse{}, err
@@ -152,6 +163,9 @@ func (p *Peer) CallCommandParams(ctx context.Context, method string, params json
 	}
 	if err := p.SendControl(Control{Type: "command-request", CommandRequest: &request}); err != nil {
 		return CommandResponse{}, err
+	}
+	if patient && relativeTimeout {
+		ctx = parent
 	}
 	select {
 	case out := <-ch:

@@ -209,14 +209,5 @@ func (d *windowsDecoder) Close() error {
 	}
 	return nil
 }
-func (d *windowsDecoder) Backend() string { d.mu.Lock(); defer d.mu.Unlock(); return d.backend }
-func DecodeIntra(codec WireCodec, payload []byte) (image.Image, error) {
-	decoder, err := newIntraDecoder(codec)
-	if err != nil {
-		return nil, err
-	}
-	defer decoder.Close()
-	return decoder.Decode(payload)
-}
-
+func (d *windowsDecoder) Backend() string      { d.mu.Lock(); defer d.mu.Unlock(); return d.backend }
 func (d *windowsDecoder) DecodingMode() string { d.mu.Lock(); defer d.mu.Unlock(); return d.mode }

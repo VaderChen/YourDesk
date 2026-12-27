@@ -34,13 +34,15 @@ const (
 // 被控端定期檢查所有路徑；檢視端由收到的檢查得知哪些路徑可用並先改道，被控端再跟著改道。
 // 只限連線時已知的路徑，之後才接上的網路仍須重新連線。
 type pathFailover struct {
-	now func() time.Time
+	now       func() time.Time
+	addresses func() (map[netip.Addr]bool, error)
 
 	mu          sync.Mutex
 	selected    pathKey
 	heard       time.Time // 最近一次由使用中的路徑收到檢查。
 	established time.Time
 	switchable  bool // 檢視端已表明會改道。
+	network     localNetwork
 }
 
 type pathKey struct {
@@ -55,7 +57,9 @@ func (k pathKey) uses(socket int, target netip.AddrPort) bool {
 	return err != nil || (k.socket == socket && probeKey(netip.AddrPortFrom(address, uint16(k.remotePort))) == target)
 }
 
-func newPathFailover() *pathFailover { return &pathFailover{now: time.Now} }
+func newPathFailover() *pathFailover {
+	return &pathFailover{now: time.Now, addresses: readLocalAddresses}
+}
 
 // apply 須在建立 PeerConnection 前呼叫。
 func (f *pathFailover) apply(settings *webrtc.SettingEngine, host bool) error {
@@ -114,6 +118,25 @@ func (f *pathFailover) use(path pathKey) {
 	if f.established.IsZero() {
 		f.established = now
 	}
+}
+
+// through 記錄使用中的路徑經過哪個本機位址；接通時擁有的位址只讀取一次。
+func (f *pathFailover) through(local netip.Addr) {
+	f.mu.Lock()
+	known := f.network.known
+	f.mu.Unlock()
+	if known == nil {
+		known, _ = f.addresses()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.network = localNetwork{local, known}
+}
+
+func (f *pathFailover) localNetwork() localNetwork {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.network
 }
 
 // allowSwitch 在對端表明支援改道後呼叫。不支援的檢視端（舊版與 Android）收到備用路徑的檢查，
@@ -220,13 +243,13 @@ func (c *probeLimitUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 // watchPath 記錄使用中的路徑；改道後往返時間可能不同，須重新量測。
-func (p *Peer) watchPath(paths *pathFailover) {
+func (p *Peer) watchPath(pc *webrtc.PeerConnection) {
+	paths := p.paths
 	if paths == nil {
 		return
 	}
-	p.paths = paths
-	p.pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
-		if pair == nil || pair.Local == nil || pair.Remote == nil {
+	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
+		if pair == nil || pair.Local == nil || pair.Remote == nil || !p.reach(pc) { // 選定後不再更換連線，paths 才不會混入另一條的狀態。
 			return
 		}
 		path := pathKey{pair.Local.Address, pair.Remote.Address, int(pair.Local.Port), int(pair.Remote.Port), int(pair.Local.Port)}
@@ -234,6 +257,7 @@ func (p *Peer) watchPath(paths *pathFailover) {
 			path.socket = int(pair.Local.RelatedPort)
 		}
 		paths.use(path)
+		paths.through(localAddressOf(pair))
 		p.pathDelay.reset()
 	})
 }

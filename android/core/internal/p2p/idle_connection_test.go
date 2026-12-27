@@ -2,8 +2,8 @@ package p2p
 
 import (
 	"context"
-	"github.com/pion/transport/v3"
-	"github.com/pion/transport/v3/stdnet"
+	"github.com/pion/transport/v4"
+	"github.com/pion/transport/v4/stdnet"
 	"github.com/pion/webrtc/v4"
 	"net"
 	"sync/atomic"
@@ -62,7 +62,7 @@ func TestIdleConnectionRecoversTemporaryNetworkLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := &Peer{pc: pc, done: make(chan struct{})}
-		p.bindConnectionStates()
+		p.bindConnectionStates(pc)
 		t.Cleanup(func() { _ = p.Close() })
 		return p, network
 	}

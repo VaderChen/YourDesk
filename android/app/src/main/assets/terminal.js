@@ -13,6 +13,12 @@ document.getElementById('font-up').onclick=()=>adjustFont(1);document.getElement
 let attempt=0,timer;let next=0,ack=0,active=false,closed=false;const pending=new Map();
 function call(method,args={}){return new Promise((resolve,reject)=>{const id=++next;pending.set(id,{resolve,reject});window.YourDesk.request(JSON.stringify({id,method,...args}));});}
 window.shellReply=out=>{const p=pending.get(out.id);if(!p)return;pending.delete(out.id);out.error?p.reject(new Error(out.error)):p.resolve(out.result);};
+// 遠端久未回覆表示網路中斷；約 30 秒內恢復就會自動繼續，之後才由連線本身判定結束。
+async function noticeStall(request){
+ let shown=false;
+ const timer=setTimeout(()=>{if(active){shown=true;status.textContent='網路暫時中斷，恢復後會自動繼續。';}},7000);
+ try{return await request;}finally{clearTimeout(timer);if(shown&&active)status.textContent='Shell 已連線';}
+}
 const size=()=>({columns:Math.max(20,Math.min(500,term.cols)),rows:Math.max(5,Math.min(300,term.rows))});
 function fail(e){if(closed)return;active=false;closed=true;status.textContent=e.message;if(window.YourDesk.sessionFailed)window.YourDesk.sessionFailed();else window.YourDesk.closeTerminal();}
 document.getElementById('back').onclick=()=>{closed=true;active=false;window.YourDesk.closeTerminal();};
@@ -21,7 +27,7 @@ async function startShell(){
   active=true;term.options.disableStdin=false;status.textContent='Shell 已連線';fit.fit();await call('resize',size());
   inputProxy.focus();window.YourDesk.showKeyboard();
   while(active&&!closed){
-   const out=await call('read',{ack});if(closed)break;
+   const out=await noticeStall(call('read',{ack}));if(closed)break;
    if(out.data&&out.sequence>ack){await new Promise(r=>term.write(Uint8Array.from(atob(out.data),c=>c.charCodeAt(0)),r));ack=out.sequence;}
    if(out.ended){fail(new Error('Shell 已斷線'));break;}
    await new Promise(r=>setTimeout(r,out.data?0:80));

@@ -16,6 +16,9 @@ import (
 	"yourdesk/internal/security"
 )
 
+// ErrClockChanged 代表待機期間系統時鐘經過調整，須重新連線以重新量測與伺服器的差距。
+var ErrClockChanged = errors.New("系統時間已變更，重新註冊")
+
 var ErrHostOccupied = errors.New("此裝置已有另一個 Host 連線")
 
 type Client struct {
@@ -27,6 +30,7 @@ type Client struct {
 	role      Role
 	secret    []byte
 	contended <-chan struct{}
+	clock     peerClock
 	// 驗證失敗時由呼叫端取得密碼，保留同一份 offer 與 WebSocket。
 	ResolveSecret func(context.Context) ([]byte, error)
 
@@ -83,8 +87,8 @@ func Dial(ctx context.Context, url, room string, role Role, secret []byte) (*Cli
 		wire = newHeartbeatWebSocket(conn)
 	}
 	authlog.Event("signaling-connected", map[string]any{"role": role, "transport": "wss", "heartbeatProtocol": settings.Protocol})
-	c := &Client{conn: wire, room: room, role: role, secret: secret, heartbeat: settings, probe: defaultProbe}
-	join, err := NewEnvelope(room, role, KindJoin, joinPayload(ctx, role), secret)
+	c := &Client{conn: wire, room: room, role: role, secret: secret, heartbeat: settings, probe: defaultProbe, clock: measureClock(resp.Header)}
+	join, err := newEnvelope(room, role, KindJoin, joinPayload(ctx, role), secret, c.clock.now())
 	if err != nil {
 		_ = wire.Close(websocket.StatusInternalError, "join failed")
 		return nil, err
@@ -97,7 +101,7 @@ func Dial(ctx context.Context, url, room string, role Role, secret []byte) (*Cli
 }
 
 func (c *Client) Send(ctx context.Context, kind Kind, payload any) error {
-	e, err := NewEnvelope(c.room, c.role, kind, payload, c.secret)
+	e, err := newEnvelope(c.room, c.role, kind, payload, c.secret, c.clock.now())
 	if err != nil {
 		return err
 	}
@@ -113,12 +117,21 @@ func (c *Client) Send(ctx context.Context, kind Kind, payload any) error {
 }
 
 func (c *Client) Receive(ctx context.Context) (Envelope, error) {
+	var expired int64 // 略過的 offer 的簽署時間。
 	for {
 		e, err := c.receiveOne(ctx)
 		// 中央服務可能先送出待機／休眠前的快取；只略過過去的 offer。
 		// 未來時間、answer、直連及驗證錯誤仍照常回報，不放寬驗證。
-		if !c.IsDirect() && c.role == RoleViewer && errors.Is(err, ErrMessageTime) && e.Kind == KindOffer && e.Role == RoleHost && time.Now().Unix()-e.Timestamp > 300 {
+		if !c.IsDirect() && c.role == RoleViewer && errors.Is(err, ErrMessageTime) && e.Kind == KindOffer && e.Role == RoleHost && c.clock.now().Unix()-e.Timestamp > 300 {
+			// 待機中的被控端每分鐘重新簽署；更新後仍然過期，表示對方的時鐘不準，再等也沒有結果。
+			if expired != 0 && e.Timestamp > expired {
+				return e, err
+			}
+			expired = e.Timestamp
 			continue
+		}
+		if expired != 0 && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w，等待更新逾時：%w", ErrMessageTime, err)
 		}
 		return e, err
 	}
@@ -154,8 +167,8 @@ func (c *Client) receiveOne(ctx context.Context) (Envelope, error) {
 		if err := ctx.Err(); err != nil {
 			return Envelope{}, err
 		}
-		err := e.Verify(c.secret)
-		authlog.Event("envelope-received", map[string]any{"kind": e.Kind, "role": e.Role, "ageSeconds": time.Now().Unix() - e.Timestamp, "valid": err == nil, "authFailure": errors.Is(err, ErrAuthentication), "timeFailure": errors.Is(err, ErrMessageTime)})
+		err := c.verify(e)
+		authlog.Event("envelope-received", map[string]any{"kind": e.Kind, "role": e.Role, "ageSeconds": c.clock.now().Unix() - e.Timestamp, "valid": err == nil, "authFailure": errors.Is(err, ErrAuthentication), "timeFailure": errors.Is(err, ErrMessageTime)})
 		if err == nil {
 			return e, nil
 		}
@@ -210,7 +223,7 @@ func (c *Client) write(ctx context.Context, e Envelope) error {
 	if authlog.Enabled == "1" {
 		var decoded Envelope
 		decodeErr := json.Unmarshal(b, &decoded)
-		authlog.Event("envelope-send-check", map[string]any{"kind": e.Kind, "role": e.Role, "selfValid": e.Verify(c.secret) == nil, "wireValid": decodeErr == nil && decoded.Verify(c.secret) == nil, "payloadBytes": len(e.Payload)})
+		authlog.Event("envelope-send-check", map[string]any{"kind": e.Kind, "role": e.Role, "selfValid": e.verify(c.secret, c.clock.now()) == nil, "wireValid": decodeErr == nil && decoded.verify(c.secret, c.clock.now()) == nil, "payloadBytes": len(e.Payload)})
 	}
 	err = c.conn.Write(ctx, websocket.MessageText, b)
 	authlog.Event("envelope-sent", map[string]any{"kind": e.Kind, "success": err == nil})
@@ -242,10 +255,11 @@ func (c *Client) OfferAndReceive(ctx context.Context, payload any) (Envelope, er
 			case <-waiting.Done():
 				return
 			case <-ticker.C:
-				writeCtx, end := context.WithTimeout(waiting, 10*time.Second)
-				err := c.Send(writeCtx, KindOffer, payload)
-				end()
-				if err != nil {
+				if c.clock.changed() {
+					fail(ErrClockChanged)
+					return
+				}
+				if err := uninterrupted(waiting, 10*time.Second, func(ctx context.Context) error { return c.Send(ctx, KindOffer, payload) }); err != nil {
 					fail(err)
 					return
 				}

@@ -16,6 +16,7 @@ type capturedFrame struct {
 	Image   image.Image
 	Display int
 	Epoch   uint64
+	Content uint64 // 系統每回報一次新畫面就增加；相同表示內容沒有變動，中間略過影格也不影響判斷。
 }
 
 // 擷取期間若切換了視野，舊影格仍要保留舊世代，由傳送階段丟棄；
@@ -32,7 +33,6 @@ type encodedFrames struct {
 	ViewID          uint64
 	Frames          []p2p.Frame
 	Epoch, Recovery uint64
-	BitrateLimit    int // 編碼當下的傳送上限快照，避免跨工作者讀取設定。
 }
 
 // 已擷取、尚未送完的畫面達兩張且最舊一張超過此時間，表示下游跟不上。
@@ -70,4 +70,26 @@ func (b *frameBacklog) lagging(now time.Time) bool {
 func requestKeyframe(encoder video.IntraEncoder) bool {
 	value, ok := encoder.(video.KeyframeEncoder)
 	return ok && value.RequestKeyframe()
+}
+
+// pictureRecovery 記錄連線端遺失影格，之後須送出完整影格。
+type pictureRecovery struct {
+	lost    atomic.Uint64 // 遺失的次數；改變後的第一張須為完整影格。
+	capture atomic.Bool   // 畫面靜止時也要重新擷取一張。
+	asked   atomic.Int64
+}
+
+func (r *pictureRecovery) restart() {
+	r.lost.Add(1)
+	r.capture.Store(true)
+}
+
+// request 處理連線端的要求；一秒內的重複要求合併為一次，傳回是否採用。
+func (r *pictureRecovery) request(now time.Time) bool {
+	at, previous := now.UnixMilli(), r.asked.Load()
+	if at-previous < 1000 || !r.asked.CompareAndSwap(previous, at) {
+		return false
+	}
+	r.restart()
+	return true
 }

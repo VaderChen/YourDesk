@@ -75,8 +75,9 @@ func (p *Peer) observeTransport() (transportObservation, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	return p.transportSamples.get(ctx, p.Done(), func() transportObservation {
-		out := transportObservation{Report: p.pc.GetStats()}
-		if sctp := p.pc.SCTP(); sctp != nil && sctp.Transport() != nil {
+		pc := p.rtc()
+		out := transportObservation{Report: pc.GetStats()}
+		if sctp := pc.SCTP(); sctp != nil && sctp.Transport() != nil {
 			out.DTLS = sctp.Transport().State().String()
 		}
 		p.mu.RLock()

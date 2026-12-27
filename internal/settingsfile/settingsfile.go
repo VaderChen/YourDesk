@@ -36,14 +36,20 @@ func Write(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return retry(func() error { return os.Rename(file.Name(), path) })
+	return Replace(file.Name(), path, 250*time.Millisecond)
 }
 
-// retry 最多約 0.25 秒。Windows 在其他視窗或防毒軟體讀取原檔時會暫時拒絕替換，而遠端視窗每秒都會讀取設定。
-func retry(replace func() error) error {
+// Replace 將 from 改名為 to，失敗時在 patience 內重試。Windows 在其他視窗或防毒軟體讀取檔案時
+// 會暫時拒絕替換，而遠端視窗每秒都會讀取設定。
+func Replace(from, to string, patience time.Duration) error {
+	return retry(patience, func() error { return os.Rename(from, to) })
+}
+
+func retry(patience time.Duration, replace func() error) error {
 	err := replace()
-	for wait := time.Millisecond; err != nil && wait <= 128*time.Millisecond; wait *= 2 {
-		time.Sleep(wait)
+	for wait := time.Millisecond; err != nil && patience > 0; wait = min(2*wait, time.Second) {
+		time.Sleep(min(wait, patience))
+		patience -= wait
 		err = replace()
 	}
 	return err

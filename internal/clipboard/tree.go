@@ -50,7 +50,8 @@ func safeTreePath(name string) bool {
 	return true
 }
 
-var errTreeTooLarge = errors.New("傳輸總量超過 2 GiB")
+var errTreeTooLarge = contentError{errors.New("傳輸總量超過 2 GiB")}
+var errTreeUnsupported = contentError{errors.New("目錄含符號連結或特殊檔案，不支援傳輸")}
 
 type treeWriter struct {
 	file      *os.File
@@ -84,6 +85,7 @@ func (r treeReader) Read(data []byte) (int, error) {
 
 // 先建立不可變的傳輸快照，不持續開啟所有子檔案，也不將整個目錄載入記憶體。
 // 大型檔案優先使用檔案系統的瞬間副本，其餘內容依序存入 snapshot.file。
+// 內容本身不符合限制時回傳 contentError；其他錯誤（例如檔案正在寫入）稍後可能恢復。
 func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot *pullSnapshot, err error) {
 	var sourceInfos []os.FileInfo
 	var roots []fileEntry
@@ -91,6 +93,9 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 		info, e := os.Lstat(source)
 		if e != nil {
 			return nil, e
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, errTreeUnsupported
 		}
 		size := info.Size()
 		if info.IsDir() {
@@ -100,7 +105,7 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 		roots = append(roots, fileEntry{Name: filepath.Base(filepath.Clean(source)), Size: size, Directory: info.IsDir()})
 	}
 	if err = validateTreeRoots(roots); err != nil {
-		return nil, err
+		return nil, contentError{err}
 	}
 	archive, err := openTemporary("", snapshotPrefix+"*")
 	if err != nil {
@@ -145,7 +150,7 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 				return e
 			}
 			if !info.IsDir() && !info.Mode().IsRegular() {
-				return errors.New("目錄含符號連結或特殊檔案，不支援傳輸")
+				return errTreeUnsupported
 			}
 			name := local
 			if roots[i].Directory {
@@ -155,11 +160,11 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 				}
 			}
 			if !safeTreePath(name) || names[strings.ToLower(name)] {
-				return fmt.Errorf("目錄含不相容或重複路徑：%s", name)
+				return contentError{fmt.Errorf("目錄含不相容或重複路徑：%s", name)}
 			}
 			names[strings.ToLower(name)] = true
 			if len(snapshot.entries) == maxTreeEntries {
-				return errors.New("目錄項目超過 4096 筆")
+				return contentError{errors.New("目錄項目超過 4096 筆")}
 			}
 			if local == walkStart && (info.IsDir() != roots[i].Directory || !info.IsDir() && info.Size() != roots[i].Size) {
 				return errors.New("複製來源已變更")

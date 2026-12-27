@@ -33,6 +33,8 @@ type lossPause struct {
 	used   uint64    // 上次檢查時減少的量。
 	since  time.Time // 開始有資料卡住的時間；其後 used 未曾減少。
 	last   time.Time // 上次送出影像的時間。
+	// overdue 表示上次檢查時，缺口在第一次重送後仍未補上。
+	overdue bool
 }
 
 // stuck 在送出前呼叫。window 是目前的接收視窗，buffered 與 others 是影像及其他通道的未確認量，
@@ -50,9 +52,10 @@ func (l *lossPause) stuck(window, buffered, partial, others uint64, now time.Tim
 	if blocked && l.since.IsZero() {
 		l.since = now
 	}
+	l.overdue = blocked && delay > 0 && now.Sub(l.since) >= delay*5/4+lossGrace
 	// 最後一次確認約在送出後一個往返收到，探測再晚兩個往返；若已經過這麼久，探測早已送出，
 	// 需要新的資料才會再次探測，不可暫停。
-	return blocked && delay > 0 && delay <= lossMaxDelay && now.Sub(l.since) >= delay*5/4+lossGrace && now.Sub(l.last) < 3*delay+lossMargin
+	return l.overdue && delay <= lossMaxDelay && now.Sub(l.last) < 3*delay+lossMargin
 }
 
 // waitLossRecovery 在缺口補上之前不送出新的影像。
@@ -68,9 +71,13 @@ func (p *Peer) waitLossRecovery(ctx context.Context, dc *webrtc.DataChannel) err
 			others += other.BufferedAmount()
 		}
 	}
-	stats, now := p.pc.SCTP().Stats(), time.Now()
+	stats, now := p.rtc().SCTP().Stats(), time.Now()
 	delay := time.Duration(stats.SmoothedRoundTripTime * float64(time.Second))
-	if !p.lossPause.stuck(uint64(stats.ReceiverWindow), lowest, p.screenQueue.partial(lowest), others, now, delay) {
+	stuck := p.lossPause.stuck(uint64(stats.ReceiverWindow), lowest, p.screenQueue.partial(lowest), others, now, delay)
+	if p.lossPause.overdue {
+		p.screenPacer.lost(now)
+	}
+	if !stuck {
 		return nil
 	}
 	if delay > lossAudioDelay && p.audioPlaying(now) {

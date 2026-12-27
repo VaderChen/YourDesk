@@ -76,7 +76,7 @@ func dialHTTPS(ctx context.Context, address, room string, role Role, secret []by
 	h.lifetime = heartbeat
 	go h.runHeartbeat(heartbeat)
 	authlog.Event("signaling-connected", map[string]any{"role": role, "transport": "https", "heartbeatProtocol": h.heartbeat.Protocol, "heartbeatIntervalSeconds": int(h.heartbeat.Interval / time.Second)})
-	return &Client{conn: h, room: room, role: role, secret: secret, heartbeat: h.heartbeat}, nil
+	return &Client{conn: h, room: room, role: role, secret: secret, heartbeat: h.heartbeat, clock: measureClock(response.Header)}, nil
 }
 
 func (h *httpConnection) request(ctx context.Context, method, path string, b []byte, sequence uint64) (*http.Response, error) {

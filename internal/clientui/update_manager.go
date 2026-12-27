@@ -21,6 +21,7 @@ import (
 )
 
 const updateInterval = 12 * time.Hour
+const updateRetry = 5 * time.Minute // 檢查失敗後的首次等待，連續失敗時加倍，不超過 updateInterval。
 const maxUpdateSize int64 = 2 << 30
 
 type releaseAsset struct {
@@ -55,6 +56,7 @@ type updateStatus struct {
 type updateManager struct {
 	openPackage func(context.Context, string) error
 	decision    chan bool
+	postponed   bool // 下載期間選了「稍後」：完成後保留套件，不自動安裝。
 	downloads   sync.WaitGroup
 	mu          sync.Mutex
 	checkMu     sync.Mutex
@@ -64,6 +66,9 @@ type updateManager struct {
 	notify      chan struct{}
 	forceUpdate bool
 	local       *localUpdate
+	failures    int
+	retryAt     time.Time     // 自動檢查失敗後的下次時間；不保存，重新啟動後立即再試。
+	installed   *releaseAsset // 已安裝並正在執行的版本所用的套件，稍後清除。
 }
 
 func newUpdateManager(ctx context.Context, dir string) *updateManager {
@@ -108,6 +113,10 @@ func newUpdateManager(ctx context.Context, dir string) *updateManager {
 	u.state.ShowNotes = showNotes
 	if showNotes {
 		u.state.NotesVersion = currentVersion()
+	}
+	if u.state.DownloadPath != "" && versionKey(u.state.Version) != "" && versionKey(u.state.Version) == versionKey(currentVersion()) {
+		asset := u.state.Asset
+		u.installed = &asset
 	}
 	return u
 }
@@ -186,8 +195,7 @@ func (u *updateManager) run() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
-		state := u.snapshot()
-		if state.CheckedAt.IsZero() || time.Since(state.CheckedAt) >= updateInterval || state.CheckedAt.After(time.Now()) {
+		if u.checkDue() {
 			u.check(u.ctx, false)
 			u.notifyPending()
 		}
@@ -196,6 +204,42 @@ func (u *updateManager) run() {
 			return
 		case <-ticker.C:
 		}
+		// 新版持續執行一分鐘才清除；更新工具在前幾秒仍可能還原舊版。
+		u.removeInstalledPackage()
+	}
+}
+
+func (u *updateManager) checkDue() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	at := u.state.CheckedAt
+	return (at.IsZero() || time.Since(at) >= updateInterval || at.After(time.Now())) && !time.Now().Before(u.retryAt)
+}
+
+// 只清除自動更新自行下載、且確定已裝好的那一份；其他檔案可能是使用者留存的版本。
+func (u *updateManager) removeInstalledPackage() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	asset := u.installed
+	if asset == nil || u.state.Downloading || u.state.Opening || u.decision != nil {
+		return
+	}
+	u.installed = nil
+	home, err := os.UserHomeDir()
+	if err != nil || !validReleaseAsset(*asset) || !automaticUpdateSupported(runtime.GOOS, asset.Name) {
+		return
+	}
+	path := filepath.Join(home, "Downloads", "YourDesk", asset.Name)
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Size() != asset.Size {
+		return
+	}
+	if err = os.Remove(path); err != nil {
+		slog.Warn("無法清除已安裝的更新套件", "error", err)
+		return
+	}
+	if u.state.DownloadPath == path {
+		u.state.DownloadPath, u.state.DownloadBytes = "", 0
+		u.saveLocked()
 	}
 }
 func (u *updateManager) check(ctx context.Context, manual bool, force ...bool) updateStatus {
@@ -219,8 +263,13 @@ func (u *updateManager) checkChannel(ctx context.Context, manual, force, prerele
 		u.mu.Unlock()
 		return state
 	}
-	u.state.CheckedAt = time.Now()
 	if err != nil {
+		// 開機或喚醒時網路常未就緒；不可視為已檢查而等到下一個週期。
+		// 使用者反覆按檢查更新時，不延後下次自動檢查。
+		if !manual {
+			u.retryAt = time.Now().Add(min(updateInterval, updateRetry<<min(u.failures, 10)))
+			u.failures++
+		}
 		u.state.Message = err.Error()
 		if prerelease {
 			u.state.Prerelease = true
@@ -231,6 +280,7 @@ func (u *updateManager) checkChannel(ctx context.Context, manual, force, prerele
 			u.state.DownloadPath = ""
 		}
 	} else {
+		u.failures, u.retryAt, u.state.CheckedAt = 0, time.Time{}, time.Now()
 		// 版本或資產變更時，不沿用上一版的下載狀態。
 		if u.state.Version != result.Version || u.state.Asset != result.Asset {
 			u.state.DownloadPath, u.state.DownloadError, u.state.OpenError = "", "", ""
@@ -438,6 +488,7 @@ func (u *updateManager) startDownload(onOpened func()) error {
 		return fmt.Errorf("新版尚未提供此系統的安裝包。")
 	}
 	path := u.state.DownloadPath
+	u.postponed = false
 	u.state.Downloading = path == ""
 	if path == "" {
 		u.state.DownloadBytes = 0
@@ -467,13 +518,14 @@ func (u *updateManager) startDownload(onOpened func()) error {
 		u.mu.Lock()
 		u.state.Downloading = false
 		u.state.DownloadPath = path
-		u.state.Opening = err == nil
+		u.state.Opening = err == nil && !u.postponed
 		if err != nil {
 			u.state.DownloadError = err.Error()
 		}
+		postponed := u.postponed
 		u.saveLocked()
 		u.mu.Unlock()
-		if err != nil {
+		if err != nil || postponed {
 			return
 		}
 		if !automaticUpdateSupported(runtime.GOOS, asset.Name) {
@@ -562,84 +614,6 @@ func verifyDownloadedRelease(path string, asset releaseAsset) error {
 	return nil
 }
 
-// 僅更新記憶體中的實際下載量，避免每一片資料都寫入設定檔。
-type downloadProgress struct {
-	bytes  int64
-	last   time.Time
-	report func(int64)
-}
-
-func (p *downloadProgress) Write(data []byte) (int, error) {
-	p.bytes += int64(len(data))
-	if p.report != nil && time.Since(p.last) >= 100*time.Millisecond {
-		p.report(p.bytes)
-		p.last = time.Now()
-	}
-	return len(data), nil
-}
-
-func downloadRelease(ctx context.Context, asset releaseAsset, progress func(int64)) (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("無法建立下載檔案。")
-	}
-	dir := filepath.Join(home, "Downloads", "YourDesk")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("無法建立下載檔案。")
-	}
-	file, err := os.CreateTemp(dir, ".download-*")
-	if err != nil {
-		return "", fmt.Errorf("無法建立下載檔案。")
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", asset.URL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "YourDesk")
-	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		host := req.URL.Hostname()
-		trusted := host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com")
-		if len(via) >= 10 || req.URL.Scheme != "https" || !trusted {
-			return fmt.Errorf("無效的下載轉址。")
-		}
-		return nil
-	}}
-	response, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("下載失敗，請稍後重試。")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return "", fmt.Errorf("下載失敗，請稍後重試。")
-	}
-	hash := sha256.New()
-	counter := &downloadProgress{report: progress}
-	size, err := io.Copy(io.MultiWriter(file, hash, counter), io.LimitReader(response.Body, asset.Size+1))
-	if progress != nil {
-		progress(counter.bytes)
-	}
-	if err != nil || size != asset.Size {
-		return "", fmt.Errorf("下載檔案不完整，請重試。")
-	}
-	if asset.Digest != "" && (!strings.HasPrefix(asset.Digest, "sha256:") || !strings.EqualFold(strings.TrimPrefix(asset.Digest, "sha256:"), hex.EncodeToString(hash.Sum(nil)))) {
-		return "", fmt.Errorf("下載檔案驗證失敗，請重試。")
-	}
-	if err = file.Sync(); err != nil {
-		return "", fmt.Errorf("無法儲存下載檔案。")
-	}
-	if err = file.Close(); err != nil {
-		return "", fmt.Errorf("無法儲存下載檔案。")
-	}
-	path := filepath.Join(dir, asset.Name)
-	if err = os.Rename(file.Name(), path); err != nil {
-		return "", fmt.Errorf("無法儲存下載檔案。")
-	}
-	return path, nil
-}
 func (s *server) handleUpdates(w http.ResponseWriter, r *http.Request) bool {
 	if s.updater == nil {
 		return false
@@ -701,6 +675,8 @@ func (s *server) handleUpdates(w http.ResponseWriter, r *http.Request) bool {
 			default:
 			}
 			s.updater.decision <- false
+		} else if s.updater.state.Downloading {
+			s.updater.postponed = true
 		}
 		s.updater.mu.Unlock()
 		respond(w, 200, map[string]bool{"ok": true})

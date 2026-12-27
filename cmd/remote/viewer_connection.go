@@ -2,16 +2,13 @@ package main
 
 import (
 	"context"
-	"errors"
-	"image"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
-	"yourdesk/internal/authlog"
 	"yourdesk/internal/clipboard"
 	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/signaling"
 	"yourdesk/internal/streamconfig"
@@ -70,185 +67,59 @@ const (
 	decodeBurstDelay = 250 * time.Millisecond
 )
 
+// softwareCodecOnly 表示使用者選擇只接受 JPEG。
+func softwareCodecOnly(codec string) bool { return codec == "software" || codec == "software-jpeg" }
+
+// canAnnounce 判斷是否公告可解碼的格式。空的清單表示只接受 JPEG，因此探測期間還沒有
+// 可公告的格式時先不送；探測完成後會再公告。
+func canAnnounce(codecs []byte, probing bool) bool { return !probing || len(codecs) > 0 }
+
+// probedCodecs 回傳本機可解碼的格式；probing 表示探測尚未完成，清單可能不完整。
+func probedCodecs() (codecs []byte, probing bool) {
+	select {
+	case <-video.DecodeCapabilitiesReady(): // 必須先確認已完成，再讀取清單。
+	default:
+		probing = true
+	}
+	return video.ReceiverCodecs(), probing
+}
+
+// videoAnnouncement 產生可接收格式的公告；第二個值為 false 時還不能公告。
+func videoAnnouncement(codecs []byte, probing bool) (p2p.VideoCapabilities, bool) {
+	return p2p.VideoCapabilities{Codecs: codecs, Hardware: video.ReceiverHardwareCodecs(codecs), KeyframeInterval: 10}, canAnnounce(codecs, probing)
+}
+
 func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.Client, g *game, codec string, mode peertransport.Mode, silent bool) (*viewerConnection, error) {
+	softwareOnly := softwareCodecOnly(codec)
 	ctx, cancel := context.WithCancel(parent)
-	connection := &viewerConnection{signal: sig, clipboard: clipboard.New(), cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
+	connection := &viewerConnection{signal: sig, clipboard: clipboard.NewViewer(), cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
 	jpegDecoder, selection := video.NewJPEGDecoderForCodec(codec)
 	slog.Info("video decoder selected", "backend", selection.Backend, "codec", selection.Codec)
-	var videoDecodeFailed atomic.Bool
-	var videoDecoder video.DecodeSession
-	lastDecoderBackend := ""
-	var codecStatusMu sync.Mutex
-	sourceModes := map[byte]string{}
-	receivedCodec := ""
-	var receivedWire byte
-	receivedMode := "unknown"
-
-	var stats viewerPipelineStats
-	var load decodeLoad
-	codecRefresh := make(chan struct{}, 1)
-	recovery := newFrameRecovery()
-	var jpegFrames jpegContinuity
-	var lastVideoSequence uint64
-	var lastVideoDisplay int
-	decodeFrames := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, func(f receivedFrame) {
-		g.mu.RLock()
-		ignore := ctx.Err() != nil || g.agentViewChanging || g.agentPaused || f.ViewID != g.agentViewID
-		g.mu.RUnlock()
-		if ignore || load.blocked(f.Codec) {
-			return
-		}
-		decodeStarted := time.Now()
-		defer func() { stats.decodeNanos.Add(uint64(time.Since(decodeStarted))); stats.attempts.Add(1) }()
-		var img image.Image
-		var e error
-		var decodeCost time.Duration
-		if f.Codec == 0 {
-			videoDecoder.Close()
-			lastVideoSequence = 0
-			allow, gap := jpegFrames.accept(f.Frame, recovery.pending())
-			if gap {
-				stats.gaps.Add(1)
-			}
-			if !allow {
-				stats.waiting.Add(1)
-				recovery.request()
-				return
-			}
-			started := time.Now()
-			img, e = jpegDecoder.Decode(f.JPEG)
-			decodeCost = time.Since(started)
-		} else {
-			jpegFrames = jpegContinuity{}
-			if lastVideoSequence != 0 && int(f.Display) != lastVideoDisplay {
-				videoDecoder.Close()
-				stats.gaps.Add(1)
-			} else if lastVideoSequence != 0 && f.Sequence != lastVideoSequence+1 {
-				videoDecoder.Interrupt()
-				stats.gaps.Add(1)
-			}
-			lastVideoSequence = f.Sequence
-			lastVideoDisplay = int(f.Display)
-			started := time.Now()
-			img, e = videoDecoder.Decode(video.WireCodec(f.Codec), f.JPEG)
-			decodeCost = time.Since(started)
-			stats.codecNanos.Add(uint64(decodeCost))
-			stats.codecCalls.Add(1)
-			keyframe, _ := video.IsKeyframe(video.WireCodec(f.Codec), f.JPEG)
-			if errors.Is(e, video.ErrNeedKeyframe) || (e != nil && !keyframe) {
-				stats.waiting.Add(1)
-				recovery.request()
-				return
-			}
-			if e == nil {
-				backend := videoDecoder.Backend()
-				if backend != lastDecoderBackend {
-					lastDecoderBackend = backend
-					slog.Info("遠端顯示 實際影片解碼後端", "backend", backend)
-				}
-			}
-			if e != nil {
-				videoDecodeFailed.Store(true)
-			}
-		}
-		if f.Codec == 0 {
-			stats.codecNanos.Add(uint64(decodeCost))
-			stats.codecCalls.Add(1)
-		}
-		if e != nil {
-			if f.Codec == 0 {
-				jpegFrames.valid = false
-				recovery.request()
-			}
-			stats.failed.Add(1)
-			slog.Warn("decode frame", "error", e)
-			return
-		}
-		stats.decoded.Add(1)
-		mode := "unknown"
-		if f.Codec == 0 {
-			mode = "software"
-			if jpegDecoder.Hardware() {
-				mode = "hardware"
-			}
-		} else {
-			mode = videoDecoder.DecodingMode()
-		}
-		stats.decodeMode.Store(map[string]uint32{"software": 1, "hardware": 2}[mode])
-		if load.observe(f.Codec, mode, decodeCost) {
-			stats.overloads.Add(1)
-			authlog.Event("viewer-codec-overload", map[string]any{"codec": f.Codec, "decodeMode": mode, "decodeMs": decodeCost.Milliseconds()})
-			slog.Warn("遠端顯示 持續解碼過慢且佇列滿載，本次連線切換其他編碼", "codec", f.Codec, "mode", mode, "decodeMs", decodeCost.Milliseconds())
-			recovery.request()
-			select {
-			case codecRefresh <- struct{}{}:
-			default:
-			}
-		}
-		codecStatusMu.Lock()
-		receivedWire = f.Codec
-		receivedCodec = map[byte]string{0: "JPEG", 1: "H.264", 2: "HEVC", 3: "AV1"}[f.Codec]
-		receivedMode = mode
-		codecStatusMu.Unlock()
-		g.mu.Lock()
-		if ctx.Err() != nil || g.agentViewChanging || g.agentPaused || f.ViewID != g.agentViewID {
-			g.mu.Unlock()
-			return
-		}
-		if !f.Keyframe && (g.frame == nil || g.frame.Bounds().Dx() != int(f.Width) || g.frame.Bounds().Dy() != int(f.Height)) {
-			g.mu.Unlock()
-			recovery.request()
-			return
-		}
-		if skip, missed := g.skipDisplayFrame(f.Frame); skip {
-			g.mu.Unlock()
-			if missed {
-				recovery.request()
-			}
-			return
-		}
-		if f.Keyframe {
-			g.displayPending = false
-		}
-		// 繪圖、截圖、補幀與超解析度都在 g.mu 內複製像素，換下的影格可交還重用。
-		var changed bool
-		g.frame, changed = replaceDecodedFrame(g.frame, img, image.Rect(0, 0, int(f.Width), int(f.Height)), int(f.X), int(f.Y), f.Keyframe)
-		g.dirty = g.dirty || changed || g.frameDisplay != f.Display || g.frameViewID != f.ViewID
-		g.frameViewID = f.ViewID
-		g.frameDisplay = f.Display
-		g.width, g.height = int(f.Width), int(f.Height)
-		g.mu.Unlock()
-		if f.Keyframe {
-			restored := recovery.complete(f.recoveryEpoch)
-			if f.Codec == 0 {
-				jpegFrames.valid = restored
-			}
-		}
-		connection.readyOnce.Do(func() { close(connection.ready) })
-	})
+	decoder := newFrameDecoder(ctx, g, jpegDecoder, func() { connection.readyOnce.Do(func() { close(connection.ready) }) })
+	decodeFrames := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, decoder.decode)
 	connection.cleanup = func() {
 		decodeFrames.Close()
-		videoDecoder.Close()
-		jpegDecoder.Close()
+		decoder.close()
 		framepool.Drain()
 	}
-	peer, err := p2p.NewViewerWithTransport(handshakeCtx, sig, mode, func(f p2p.Frame) {
-		stats.received.Add(1)
-		stats.wire.Store(uint32(f.Codec))
-		if load.blocked(f.Codec) {
+	decodable := func() (p2p.VideoCapabilities, bool) { return videoAnnouncement(decoder.decoders(softwareOnly)) }
+	peer, err := p2p.NewDesktopViewer(handshakeCtx, sig, mode, decodable, func(f p2p.Frame) {
+		decoder.stats.received.Add(1)
+		decoder.stats.wire.Store(uint32(f.Codec))
+		if decoder.load.blocked(f.Codec) {
 			return
 		}
 		// 封包已重組為獨立記憶體，交給解碼 worker 後即可接收下一幀。
 		// 網路回呼不可等待解碼 worker；滿載時略過影格，讓
 		// DataChannel read loop 持續消費 SCTP。
-		if !recovery.submit(f, decodeFrames.TrySubmit) {
-			stats.queueDrops.Add(1)
-			load.dropped(f.Codec)
+		if !decoder.recovery.submit(f, decodeFrames.TrySubmit) {
+			decoder.stats.queueDrops.Add(1)
+			decoder.load.dropped(f.Codec)
 			slog.Debug("遠端顯示 解碼佇列滿載，略過影格")
 		}
 	}, func(c p2p.Control) {
-		if ctx.Err() == nil {
-			g.receiveDisplays(c)
+		if ctx.Err() == nil && g.receiveDisplays(c) {
+			decoder.recovery.request()
 		}
 	}, func(c p2p.Control) {
 		if ctx.Err() != nil {
@@ -256,7 +127,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		}
 		if c.Type == "desktop-unavailable" {
 			if !silent {
-				fatal(userError("此裝置沒有桌面環境，請改用命令列連線。"))
+				fatal(parentlink.Error("此裝置沒有桌面環境，請改用命令列連線。"))
 			}
 			cancel()
 			return
@@ -266,11 +137,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		}
 		if c.Type == "video-status" {
 			g.remoteEnhancement.Store(c.EnhancementReport)
-			if c.VideoCodec <= byte(video.WireAV1) && (c.EncodingMode == "hardware" || c.EncodingMode == "software") {
-				codecStatusMu.Lock()
-				sourceModes[c.VideoCodec] = c.EncodingMode
-				codecStatusMu.Unlock()
-			}
+			decoder.sourceMode(c.VideoCodec, c.EncodingMode)
 			return
 		}
 		if c.Type == "stream-config-result" {
@@ -300,7 +167,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 	connection.workers.Add(1)
 	go func() {
 		defer connection.workers.Done()
-		recovery.run(ctx, func(requestCtx context.Context) {
+		decoder.recovery.run(ctx, func(requestCtx context.Context) {
 			g.mu.RLock()
 			paused := g.agentPaused || g.agentViewChanging
 			g.mu.RUnlock()
@@ -309,23 +176,36 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 			}
 		})
 	}()
-	// 定期公告可接收格式，避免初次 DataChannel 開啟時序遺失協商。
+	// 通道一開啟就公告可接收的格式，否則被控端會先以 JPEG 傳送整張畫面，再以影片格式重送。
+	// 之後定期公告，並每秒取樣流量。
 	connection.workers.Add(1)
 	go func() {
 		defer connection.workers.Done()
+		select {
+		case <-ctx.Done():
+			return
+		case <-peer.Done():
+			return
+		case <-peer.Opened():
+		}
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		// 背景每秒取樣，避免統計收集阻塞繪圖；以實際間隔計算速度。
 		lastSent, lastReceived := peer.TrafficBytes()
 		lastSample := time.Now()
-		diagnostic := newPipelineSample(&stats, g)
+		diagnostic := newPipelineSample(&decoder.stats, g)
 		_, diagnostic.bytes = peer.TrafficBytes()
 		lastFrames := g.presentedFrames.Load()
 		lastRendered := g.renderedFrames.Load()
 		probed := video.DecodeCapabilitiesReady()
+		select {
+		case <-probed:
+			probed = nil // 開頭就會公告完整清單，不必再補一次。
+		default:
+		}
 		for {
 
-			diagnostic.report(&stats, g, peer)
+			diagnostic.report(&decoder.stats, g, peer)
 			now := time.Now()
 			if elapsed := now.Sub(lastSample).Seconds(); elapsed >= 0.5 {
 				sent, received := peer.TrafficBytes()
@@ -345,28 +225,20 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 				}
 				nativeSetTraffic(tx, rx, fps, renderMode)
 				lastRendered = rendered
-				codecStatusMu.Lock()
-				nativeSetCodecStatus(receivedCodec, sourceEncodingMode(receivedWire, sourceModes[receivedWire]), receivedMode)
-				codecStatusMu.Unlock()
+				nativeSetCodecStatus(decoder.codecStatus())
 				lastFrames = frames
 				lastSent, lastReceived, lastSample = sent, received, now
 			}
-			var advertised []byte
-			if codec != "software" && codec != "software-jpeg" {
-				advertised = video.ReceiverCodecs()
+			if capabilities, ok := decodable(); ok {
+				_ = peer.SendControl(capabilities.Control())
 			}
-			if videoDecodeFailed.Load() {
-				advertised = nil
-			}
-			advertised = load.available(advertised)
-			_ = peer.SendControl(p2p.Control{Type: "video-capabilities", Codecs: advertised, HardwareDecodeCodecs: video.ReceiverHardwareCodecs(advertised), KeyframeInterval: 10})
 			select {
 			case <-ctx.Done():
 				return
 			case <-peer.Done():
 				return
 			case <-ticker.C:
-			case <-codecRefresh:
+			case <-decoder.refresh:
 			case <-probed: // 剛確認可解碼的格式，不等下一秒才公告。
 				probed = nil
 			}

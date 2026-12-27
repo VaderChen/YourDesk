@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"log/slog"
@@ -45,6 +44,9 @@ type packet struct {
 	Files       []fileEntry `json:"files,omitempty"`
 	Digest      string      `json:"digest,omitempty"`
 	Error       string      `json:"error,omitempty"`
+	Clock       int64       `json:"clock,omitempty"` // hello：傳送端目前的共用時間。
+	Stamp       int64       `json:"stamp,omitempty"` // 內容的複製時間；舊版沒有。
+	Newer       bool        `json:"newer,omitempty"` // ack：接收端已有較新的內容，沒有寫入。
 }
 
 func isPasteKey(c p2p.Control) bool {
@@ -99,43 +101,60 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 		return err
 	}
 	s.nativeMu.Lock()
-	revision := nativeRevision()
-	if (!force && revision == s.observed && (!s.retryPending || time.Now().Before(s.retryAfter))) || (s.sentValid && revision == s.sent) {
+	revision := s.board.revision()
+	if (!force && revision == s.observed && !s.order.retryDue()) || (s.sentValid && revision == s.sent) {
 		s.nativeMu.Unlock()
 		return nil
 	}
+	defer s.keepNoticing(ctx)()
+	// 貼上已因失焦等原因取消時，與一般同步相同：本機改變後不必再送完舊內容。
+	awaited := func() bool { return force && s.pasting.Load() > 0 }
 	// 暫時性失敗仍保留重試機會；不得把「讀過」等同「同步成功」。
+	reading := true
 	defer func() {
+		if errors.Is(resultErr, errRemoteNewer) {
+			resultErr = nil // 對方會把較新的內容傳過來；貼上時也應貼出較新的內容。
+		}
 		s.nativeMu.Lock()
 		defer s.nativeMu.Unlock()
+		if s.order.sending {
+			s.order.sending, s.order.sentAt = false, time.Now()
+		}
 		if s.observed == revision {
-			s.retryPending = resultErr != nil
-			if s.retryPending {
-				s.retryAfter = time.Now().Add(2 * time.Second)
-			}
+			s.order.finished(resultErr, reading)
 		}
 	}()
 	// macOS 的延遲剪貼簿讀取可能等待另一程序，不得持有接收端發布需要的鎖。
 	s.nativeMu.Unlock()
-	value, readRevision, err := readStableContent(readContent)
+	value, err := s.readStableContent(s.board.read)
 	s.nativeMu.Lock()
-	revision = readRevision
-	if err == nil && revision != nativeRevision() {
-		err = errors.New("剪貼簿讀取期間已變更")
+	revision = value.revision
+	if revision != s.board.revision() {
+		s.nativeMu.Unlock()
+		return errReadChanged // 剛讀取的已是舊內容，不記錄為目前的狀態。
 	}
 	// 等待系統讀取期間若已收到對方內容，不把剛接收的資料再傳回去。
-	if err == nil && s.sentValid && revision == s.sent {
+	if s.sentValid && revision == s.sent {
 		s.nativeMu.Unlock()
 		return nil
 	}
-	if err == nil {
+	relay := true
+	if revision != s.observed {
+		relay = s.order.changed(revision, value.content)
 		s.observed = revision
 	}
+	if err == nil && value.Kind == "" {
+		s.order.stamp = 0
+	}
+	stamp := s.order.stamp
+	send := err == nil && value.Kind != "" && (relay || force)
+	s.order.sending = send
 	s.nativeMu.Unlock()
 	if err != nil {
 		return err
 	}
-	if value.Kind == "" {
+	reading = false
+	if !send {
 		return nil
 	}
 	if value.Kind == "files" {
@@ -149,31 +168,29 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 		if !s.remotePull.Load() {
 			return errors.New("遠端尚未支援貼上時傳輸，請更新兩端程式")
 		}
-		return s.offerFiles(ctx, revision, value.Paths)
+		return s.offerFiles(ctx, revision, stamp, value.Paths, awaited)
 	}
-	sourceValue := value
-	sourceFiles := make(map[string]os.FileInfo)
 	var readers []io.Reader
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {
 		return err
 	}
-	begin := packet{Type: "begin", ID: hex.EncodeToString(id[:]), Kind: value.Kind}
+	begin := packet{Type: "begin", ID: hex.EncodeToString(id[:]), Kind: value.Kind, Stamp: stamp}
 	switch value.Kind {
 	case "text":
 		if !validText(value.Data) {
-			return errors.New("剪貼簿文字超過 1 MiB 或格式無效")
+			return contentError{errors.New("剪貼簿文字超過 1 MiB 或格式無效")}
 		}
 		begin.Size = int64(len(value.Data))
 		readers = []io.Reader{bytes.NewReader(value.Data)}
 	case "image":
 		if err := validImage(value.Data); err != nil {
-			return err
+			return contentError{err}
 		}
 		begin.Size = int64(len(value.Data))
 		readers = []io.Reader{bytes.NewReader(value.Data)}
 	default:
-		return errors.New("不支援的剪貼簿格式")
+		return contentError{errors.New("不支援的剪貼簿格式")}
 	}
 	slog.Info("剪貼簿開始傳輸", "類型", begin.Kind, "位元組", begin.Size, "根項目", len(begin.Files))
 	ack := make(chan error, 1)
@@ -220,13 +237,15 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 				return errors.New("過早的剪貼簿完成確認")
 			default:
 			}
-			if time.Since(checkAt) > 100*time.Millisecond {
-				changed, checkErr := s.transferSourceChanged(sourceValue, sourceFiles, &revision)
-				if checkErr != nil {
-					return checkErr
-				}
-				if changed {
-					return errors.New("已取消舊的剪貼簿傳輸")
+			if time.Since(checkAt) > noticeInterval {
+				if awaited() {
+					// 使用者已按下貼上：傳送期間在本機複製其他內容，仍貼出按下時的這一份；
+					// 遠端已有較新的內容時直接貼上。中止傳送會使貼上沒有任何反應。
+					if s.holdsReceived() {
+						return nil
+					}
+				} else if err = s.checkSource(value.content, &revision); err != nil {
+					return err
 				}
 				checkAt = time.Now()
 			}
@@ -250,34 +269,48 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	if err = s.sendPacket(ctx, packet{Type: "end", ID: begin.ID, Digest: hex.EncodeToString(checksum.Sum(nil))}); err != nil {
 		return err
 	}
-	err = waitClipboardAck(ctx, ack, begin.Kind)
-	if err != nil {
+	if err = waitClipboardAck(ctx, ack, begin.Kind, func() error {
+		if awaited() {
+			return nil // 使用者已按下貼上，等這份內容送達。
+		}
+		return s.checkSource(value.content, &revision)
+	}); err != nil {
 		return err
 	}
 	completed = true
 	slog.Info("剪貼簿傳輸完成，遠端已寫入剪貼簿", "類型", begin.Kind, "位元組", begin.Size, "項目", len(begin.Files))
 	s.nativeMu.Lock()
-	s.sent = revision
-	s.sentValid = true
+	if s.observed == revision { // 等待確認期間可能已寫入對方較新的內容。
+		s.sent, s.sentValid, s.order.shared = revision, true, look(value.content)
+	}
 	s.nativeMu.Unlock()
 	return nil
 }
 
 // 完成確認與資料傳送使用不同期限，避免確認遺失後長時間佔用 transferGate。
-func waitClipboardAck(ctx context.Context, ack <-chan error, kind string) error {
+// 等待期間 check 傳回錯誤時立即放棄：兩端都有新的複製時，各自等待對方確認會互相卡住。
+func waitClipboardAck(ctx context.Context, ack <-chan error, kind string, check func() error) error {
 	timeout := 30 * time.Second
 	if kind == "image" {
 		timeout = 2 * time.Minute // 接收端仍須解碼及轉換圖片。
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-ack:
-		return err
-	case <-timer.C:
-		return errors.New("等待遠端剪貼簿寫入確認逾時")
+	ticker := time.NewTicker(noticeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-ack:
+			return err
+		case <-timer.C:
+			return errors.New("等待遠端剪貼簿寫入確認逾時")
+		case <-ticker.C:
+			if err := check(); err != nil {
+				return err
+			}
+		}
 	}
 }
 
@@ -292,6 +325,7 @@ type incoming struct {
 	index     int
 	fileBytes int64
 	revision  int64
+	began     time.Time
 	activity  time.Time
 }
 
@@ -314,6 +348,9 @@ func (s *Sync) startIncoming(meta packet) (*incoming, error) {
 	}
 	if meta.Size < 0 {
 		return nil, errors.New("無效傳輸大小")
+	}
+	if s.olderThanLocal(meta.Stamp) {
+		return nil, errRemoteNewer
 	}
 	switch meta.Kind {
 	case "tree":
@@ -352,9 +389,9 @@ func (s *Sync) startIncoming(meta packet) (*incoming, error) {
 		return nil, errors.New("剪貼簿格式不支援")
 	}
 	s.nativeMu.Lock()
-	revision := nativeRevision()
+	revision := s.board.revision()
 	s.nativeMu.Unlock()
-	in := &incoming{meta: meta, hash: sha256.New(), revision: revision, activity: time.Now()}
+	in := &incoming{meta: meta, hash: sha256.New(), revision: revision, began: time.Now(), activity: time.Now()}
 	if meta.Kind == "files" || meta.Kind == "tree" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -419,7 +456,7 @@ func (in *incoming) write(data []byte) error {
 	}
 	return nil
 }
-func (s *Sync) finishIncoming(in *incoming, digest string) error {
+func (s *Sync) finishIncoming(ctx context.Context, in *incoming, digest string) error {
 	if in.received != in.meta.Size || hex.EncodeToString(in.hash.Sum(nil)) != digest {
 		return errors.New("剪貼簿傳輸驗證失敗")
 	}
@@ -463,17 +500,15 @@ func (s *Sync) finishIncoming(in *incoming, digest string) error {
 			value.Paths = append(value.Paths, filepath.Join(final, entry.Name))
 		}
 	}
-	s.nativeMu.Lock()
-	defer s.nativeMu.Unlock()
-	if nativeRevision() != in.revision {
-		return errors.New("本機剪貼簿已變更，不覆寫新內容")
-	}
-	if err := writeContent(value); err != nil {
+	if _, err := s.awaitOrder(ctx, in.meta.Stamp, in.revision); err != nil {
 		return err
 	}
-	s.observed = nativeRevision()
-	s.sent = s.observed
-	s.sentValid = true
+	defer s.nativeMu.Unlock()
+	if err := s.board.write(value); err != nil {
+		return err
+	}
+	s.adoptLocked(in.meta.Stamp, value)
+	s.crossedLocked(in.meta.Stamp, in.began)
 	slog.Info("剪貼簿接收完成，可在本機貼上", "類型", in.meta.Kind, "位元組", in.meta.Size, "項目", len(value.Paths))
 	return nil
 }
@@ -488,7 +523,9 @@ func (s *Sync) receive(ctx context.Context) {
 	defer ticker.Stop()
 	respond := func(id string, err error) {
 		p := packet{Type: "ack", ID: id}
-		if err != nil {
+		if errors.Is(err, errRemoteNewer) {
+			p.Newer = true
+		} else if err != nil {
 			p.Error = err.Error()
 			slog.Warn("剪貼簿接收未完成", "傳輸", id, "error", err)
 		}
@@ -519,9 +556,6 @@ func (s *Sync) receive(ctx context.Context) {
 		case data := <-s.packets:
 			creditPending = true
 			creditData = data
-			if s.handlePullData(data) {
-				continue
-			}
 			if len(data) < 1 {
 				continue
 			}
@@ -549,23 +583,12 @@ func (s *Sync) receive(ctx context.Context) {
 			switch message.Type {
 			case "hello":
 				if message.Version == 1 {
+					s.nativeMu.Lock()
+					s.order.follow(message.Clock)
+					s.nativeMu.Unlock()
 					s.remoteDirectories.Store(message.Directories)
 					s.remotePull.Store(message.Pull)
 					s.remote.Store(true)
-				}
-			case "ack":
-				s.mu.Lock()
-				ack := s.acks[message.ID]
-				s.mu.Unlock()
-				if ack != nil {
-					var err error
-					if message.Error != "" {
-						err = fmt.Errorf("接收端：%s", message.Error)
-					}
-					select {
-					case ack <- err:
-					default:
-					}
 				}
 			case "begin":
 				if !s.remote.Load() {
@@ -590,7 +613,7 @@ func (s *Sync) receive(ctx context.Context) {
 				if current == nil || current.meta.ID != message.ID {
 					continue
 				}
-				err := s.finishIncoming(current, message.Digest)
+				err := s.finishIncoming(ctx, current, message.Digest)
 				respond(message.ID, err)
 				current.close(err != nil)
 				current = nil

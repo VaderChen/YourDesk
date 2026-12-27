@@ -35,6 +35,7 @@ async function main() {
         const api = url.pathname.slice(5), method = request.method(), body = method === 'POST' ? request.postDataJSON() : null;
         actions.push({api,method,body}); let value;
         if (api === 'state') value = state;
+        else if (api === 'presence/local') value = {online:true};
         else if (api === 'presence') value = {files:{online:true,capabilities:{desktop:true,terminal:true,files:true}},older:{online:true,capabilities:{desktop:true,terminal:true,files:false}}};
         else if (api === 'remembered') value = {remembered:true};
         else if (api === 'viewer/start') {state.running[`viewer:${body.id}`] = true; state.sessions[`viewer:${body.id}`] = {stage:'connected'}; value = {ok:true};}
@@ -181,7 +182,8 @@ async function main() {
     assert.match(await filesPage.locator('#download-status').textContent(),/33%/);
     await filesPage.locator('#download-resume').click();await filesPage.waitForFunction(() => document.querySelector('#download-status').textContent.startsWith('下載完成'));
     await filesPage.locator('#files-input').setInputFiles({name:'upload-demo.txt',mimeType:'text/plain',buffer:Buffer.from('Isolated upload fixture')});
-    await filesPage.waitForFunction(() => document.querySelector('#files-queue .transfer-state span')?.textContent.startsWith('完成'));
+    // 佇列在選取之後才換成新的檔案；須確認不是上一批的完成狀態。
+    await filesPage.waitForFunction(() => {const item=document.querySelector('#files-queue li');return item?.textContent.includes('upload-demo.txt')&&item.querySelector('.transfer-state span').textContent.startsWith('完成');});
     const uploaded=[...uploads.values()].find(item=>item.path==='upload-demo.txt');assert.equal(uploaded.committed,true);assert.equal(Buffer.from(uploaded.data).toString(),'Isolated upload fixture');
     await filesPage.getByRole('button',{name:'資料',exact:true}).dblclick();
     await filesPage.getByRole('button',{name:'子檔案.txt',exact:true}).waitFor();
@@ -195,8 +197,8 @@ async function main() {
     await filesPage.locator('#delete-name').fill('Smoke Folder');await filesPage.locator('#delete-confirm').click();await filesPage.waitForFunction(()=>!document.querySelector('#delete-dialog').open);
     assert.equal(remoteEntries.has('Smoke Folder'),false);
     holdWrites=true;await filesPage.locator('#files-input').setInputFiles({name:'resume-demo.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(12000,42)});
-    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.equal(heldWrites.length,1);
-    await filesPage.locator('#files-queue [data-transfer-action="pause"]').click();holdWrites=false;heldWrites.shift()();
+    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.ok(heldWrites.length);
+    await filesPage.locator('#files-queue [data-transfer-action="pause"]').click();holdWrites=false;while(heldWrites.length)heldWrites.shift()();
     await filesPage.waitForFunction(()=>document.querySelector('#files-queue .transfer-state span')?.textContent.startsWith('已暫停'));
     assert.equal(await filesPage.locator('#files-queue li.failed').count(),0,'paused transfer is not a failed transfer');
     assert.match(await filesPage.locator('#files-queue .transfer-state').textContent(),/34%/);
@@ -234,18 +236,18 @@ async function main() {
       {name:'cancel-ack-loss.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5000,42)},
       {name:'after-cancel.txt',mimeType:'text/plain',buffer:Buffer.from('next')}
     ]);
-    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.equal(heldWrites.length,1);
+    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.ok(heldWrites.length); // 上傳會同時送出多塊。
     await filesPage.locator('#files-queue li').nth(0).locator('[data-transfer-action="cancel"]').click();
-    holdWrites=false;heldWrites.shift()();
+    holdWrites=false;while(heldWrites.length)heldWrites.shift()();
     await filesPage.waitForFunction(()=>document.querySelectorAll('#files-queue .transfer-state')[1]?.textContent.startsWith('Done'));
-    assert.match(await filesPage.locator('#files-queue li').nth(0).textContent(),/Choose Cancel to retry/);
+    await filesPage.waitForFunction(()=>document.querySelector('#files-queue li').textContent.includes('Choose Cancel to retry'));
     const retryCancel=filesPage.locator('#files-queue li').nth(0).locator('[data-transfer-action="cancel"]');assert.equal(await retryCancel.isEnabled(),true);
     await retryCancel.click();await filesPage.waitForFunction(()=>document.querySelector('#files-queue .transfer-state')?.textContent.startsWith('Cancelled'));
 
     // The native window close request must wait for the cancellation reply.
     holdWrites=true;await filesPage.locator('#files-input').setInputFiles({name:'close-paused.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5000,42)});
-    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.equal(heldWrites.length,1);
-    await filesPage.locator('#files-queue [data-transfer-action="pause"]').click();holdWrites=false;heldWrites.shift()();
+    for(let i=0;i<100&&!heldWrites.length;i++)await filesPage.waitForTimeout(20);assert.ok(heldWrites.length);
+    await filesPage.locator('#files-queue [data-transfer-action="pause"]').click();holdWrites=false;while(heldWrites.length)heldWrites.shift()();
     await filesPage.waitForFunction(()=>document.querySelector('#files-queue .transfer-state')?.textContent.startsWith('Paused'));
     holdCancels=true;await filesPage.evaluate(()=>window.dispatchEvent(new CustomEvent('yourdesk-request-close')));
     for(let i=0;i<100&&!heldCancels.length;i++)await filesPage.waitForTimeout(20);assert.equal(heldCancels.length,1);
@@ -290,7 +292,9 @@ async function main() {
 
     assert.deepEqual(errors,[]); assert.deepEqual(unexpected,[]);
     console.log('PASS: Browser mock UI smoke, 4 languages, station icon / capability / connection, bounded upload, cancellation ACK loss, stale rebind reply, bounded close lifecycle, native binding mock, parent entry and local destination picker.');
-    console.log('Screenshots:',path.relative(root,output));
+    // 通過時不留下截圖；要檢視畫面請以 FILES_SMOKE_OUTPUT 指定位置，失敗時則保留供檢查。
+    if (process.env.FILES_SMOKE_OUTPUT) console.log('Screenshots:',path.relative(root,output));
+    else fs.rmSync(output,{recursive:true});
     console.log('Not tested: real remote sessions, actual local directory bridge and filesystem access.');
   } finally {await browser.close();}
 }

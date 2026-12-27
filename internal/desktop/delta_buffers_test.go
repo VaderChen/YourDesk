@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"slices"
 	"testing"
 )
 
@@ -150,6 +151,55 @@ func BenchmarkDeltaDetection(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// 靜止時先逐排補完一輪，之後逐格；內容一變動就重新開始，並如實回報內容是否相同。
+func TestDeltaRefreshShrinksWhileUnchanged(t *testing.T) {
+	for _, budget := range []int{0, 1 << 20} {
+		src := image.NewRGBA(image.Rect(0, 0, 40, 25))
+		e := DeltaEncoder{TileSize: 16, Quality: 80, CompareBytes: budget}
+		next := func(force bool) Patch {
+			t.Helper()
+			patches, err := e.EncodeWithRefresh(src, force, true)
+			if err != nil || len(patches) != 1 {
+				t.Fatalf("%d 份，%v", len(patches), err)
+			}
+			return patches[0]
+		}
+		if p := next(false); !p.Keyframe || e.Unchanged() {
+			t.Fatal("第一張應為完整影格")
+		}
+		covered := func() (at []image.Rectangle) {
+			for range 2 + 6 + 1 {
+				p := next(false)
+				if p.Keyframe || !e.Unchanged() {
+					t.Fatal("補送被當成完整影格或變動")
+				}
+				at = append(at, image.Rect(p.X, p.Y, p.X+p.Width, p.Y+p.Height))
+			}
+			return at
+		}
+		want := []image.Rectangle{image.Rect(0, 0, 40, 16), image.Rect(0, 16, 40, 25),
+			image.Rect(0, 0, 16, 16), image.Rect(16, 0, 32, 16), image.Rect(32, 0, 40, 16),
+			image.Rect(0, 16, 16, 25), image.Rect(16, 16, 32, 25), image.Rect(32, 16, 40, 25), image.Rect(0, 0, 16, 16)}
+		if at := covered(); !slices.Equal(at, want) {
+			t.Fatal(at)
+		}
+		if p := next(true); !p.Keyframe || !e.Unchanged() {
+			t.Fatal("要求完整影格時應送出整張，且內容仍算相同")
+		}
+		src.Pix[src.PixOffset(33, 3)] = 200
+		if p := next(false); p.X != 32 || p.Y != 0 || e.Unchanged() {
+			t.Fatal("沒有優先送出變動")
+		}
+		if at := covered(); !slices.Equal(at, want) {
+			t.Fatal("變動後沒有重新逐排補送", at)
+		}
+		src.Pix[src.PixOffset(1, 1)] = 200
+		if p := next(true); !p.Keyframe || e.Unchanged() {
+			t.Fatal("完整影格遮蔽了變動")
 		}
 	}
 }

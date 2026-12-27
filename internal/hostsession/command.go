@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
-	"time"
 	"yourdesk/internal/filetransfer"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/remotedata"
@@ -14,13 +13,13 @@ import (
 
 // 同一個 Host 的無桌面分支，在建立任何圖像資源之前選用。
 func commandSession(ctx context.Context, sig *signaling.Client, options Options) error {
-	peer, err := p2p.NewHostWithTransport(ctx, sig, options.Transport, func(p2p.Control) {}, p2p.HostOptions{FilesOnly: !options.DisableRemoteData})
+	peer, err := p2p.NewHostWithTransport(ctx, sig, options.Transport, func(p2p.Control) {}, p2p.HostOptions{FilesOnly: !options.DisableRemoteData, Admit: func(bool) (p2p.Refusal, error) { return admit(true) }})
 	if err != nil {
 		return err
 	}
 	defer peer.Close()
 	if !activeSession.CompareAndSwap(false, true) {
-		return fmt.Errorf("Client 已有遠端工作階段")
+		return errBusy
 	}
 	defer activeSession.Store(false)
 	incomingPeer.Store(peer)
@@ -48,18 +47,13 @@ func commandSession(ctx context.Context, sig *signaling.Client, options Options)
 			fmt.Printf("YOURDESK_UI_EVENT {\"event\":\"host-disconnected\",\"session\":%d}\n", generation)
 		}
 	}()
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for !peer.Connected() {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-peer.Done():
-			return nil
-		case <-ticker.C:
-		}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-peer.Done():
+		return nil
+	case <-peer.Opened():
 	}
-	ticker.Stop()
 	connected = true
 	if options.OnState != nil {
 		options.OnState("connected")

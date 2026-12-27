@@ -10,11 +10,12 @@ var decodeOnce sync.Once
 var decodeReady = make(chan struct{})
 var decodeCaps []IntraCapability
 
-func startDecodeProbe() { decodeOnce.Do(func() { go probeDecodeCapabilities() }) }
+// StartDecodeProbe 在背景開始探測；重複呼叫沒有作用。連線前先呼叫，通道開啟時就能立即公告。
+func StartDecodeProbe() { decodeOnce.Do(func() { go probeDecodeCapabilities() }) }
 
 // CachedDecodeCapabilities 只驗證觀看端需要的解碼；與完整能力查詢共用快取。
 func CachedDecodeCapabilities() []IntraCapability {
-	startDecodeProbe()
+	StartDecodeProbe()
 	select {
 	case <-decodeReady:
 		return append([]IntraCapability(nil), decodeCaps...)

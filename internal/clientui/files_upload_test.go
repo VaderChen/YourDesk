@@ -21,7 +21,7 @@ type uploadedBlock struct {
 }
 
 func uploadParams(offset int64, data []byte) json.RawMessage {
-	raw, _ := json.Marshal(map[string]any{"id": "upload", "offset": offset, "data": data})
+	raw, _ := json.Marshal(map[string]any{"id": "upload", "offset": offset, "data": data, "block": uploadBlock})
 	return raw
 }
 
@@ -100,7 +100,8 @@ func TestWriteFileBlocksRejectsBadInput(t *testing.T) {
 	}
 	for name, raw := range map[string]json.RawMessage{
 		"空資料": uploadParams(0, nil), "過大": uploadParams(0, make([]byte, uploadBatch*uploadBlock+1)), "負位移": uploadParams(-1, []byte{1}),
-		"未知欄位": json.RawMessage(`{"id":"a","offset":0,"data":"AQ==","path":"x"}`), "非 base64": json.RawMessage(`{"id":"a","offset":0,"data":"*"}`), "缺少參數": nil,
+		"未知欄位": json.RawMessage(`{"id":"a","offset":0,"data":"AQ==","block":4096,"path":"x"}`), "非 base64": json.RawMessage(`{"id":"a","offset":0,"data":"*","block":4096}`), "缺少參數": nil,
+		"沒有區塊大小": json.RawMessage(`{"id":"a","offset":0,"data":"AQ=="}`), "區塊過大": json.RawMessage(`{"id":"a","offset":0,"data":"AQ==","block":11265}`),
 	} {
 		if _, err := writeFileBlocks(t.Context(), raw, never); err == nil {
 			t.Errorf("%s：未拒絕", name)
@@ -150,5 +151,30 @@ func TestFilesWritesReachHostAsSingleBlocks(t *testing.T) {
 	waitProcessInput(t, done)
 	if w.Code != 200 || !bytes.Equal(bytes.TrimSpace(w.Body.Bytes()), uploadReply(uploadBatch*uploadBlock).Result) {
 		t.Fatalf("回覆：%d %s", w.Code, w.Body.String())
+	}
+}
+
+// 被控端允許較大的區塊時，每塊的參數仍須放得進一次指令。
+func TestWriteFileBlocksSplitsAtOfferedSize(t *testing.T) {
+	data := make([]byte, uploadBatch*downloadMaxBlock-7)
+	for i := range data {
+		data[i] = byte(i*7 + i/uploadBlock)
+	}
+	raw, _ := json.Marshal(map[string]any{"id": "0123456789abcdef0123456789abcdef", "offset": 0, "data": data, "block": downloadMaxBlock})
+	var mu sync.Mutex
+	got, blocks := make([]byte, len(data)), 0
+	_, err := writeFileBlocks(t.Context(), raw, func(_ context.Context, raw json.RawMessage) (agentremote.Response, error) {
+		var block uploadedBlock
+		if err := json.Unmarshal(raw, &block); err != nil || len(raw) > 16384 || len(block.Data) > downloadMaxBlock {
+			t.Errorf("區塊過大：參數 %d、內容 %d、%v", len(raw), len(block.Data), err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		copy(got[block.Offset:], block.Data)
+		blocks++
+		return uploadReply(block.Offset + int64(len(block.Data))), nil
+	})
+	if err != nil || blocks != uploadBatch || !bytes.Equal(got, data) {
+		t.Fatalf("分為 %d 塊：%v", blocks, err)
 	}
 }

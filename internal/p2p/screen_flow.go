@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -108,6 +109,28 @@ func (p *Peer) screenWritable(dc *webrtc.DataChannel) bool {
 	return !p.controlBackpressure() && buffered <= maxScreenBuffer && p.screenQueue.delay(buffered, now) < limit
 }
 
+// WaitScreen 等到影像通道可以傳送；連線先結束時回傳 io.EOF。通道要經過數次網路來回才會開啟，
+// 在那之前編碼的影格只會被捨棄。它比 Opened 早約一次來回，因為不必等對端確認。
+func (p *Peer) WaitScreen(ctx context.Context) error {
+	ticker := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在連線建立期間執行。
+	defer ticker.Stop()
+	for {
+		p.mu.RLock()
+		dc := p.screen
+		p.mu.RUnlock()
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.Done():
+			return io.EOF
+		case <-ticker.C:
+		}
+	}
+}
+
 // waitScreenWritable 在分片之間等待佇列排空。影格一旦編碼就會成為後續影格的
 // 參考，短暫壅塞時等待比捨棄便宜；上游因此反壓，改為略過尚未編碼的畫面。
 func (p *Peer) waitScreenWritable(ctx context.Context, dc *webrtc.DataChannel) error {
@@ -119,6 +142,9 @@ func (p *Peer) waitScreenWritable(ctx context.Context, dc *webrtc.DataChannel) e
 		}
 		if p.screenWritable(dc) {
 			return nil
+		}
+		if ticker == nil {
+			p.screenPacer.lost(time.Now()) // 尾端整段遺失時沒有缺口可以判斷，只會看到佇列停滯。
 		}
 		if buffered := dc.BufferedAmount(); buffered < lowest {
 			lowest, progressed = buffered, time.Now()

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
@@ -138,7 +140,7 @@ func TestScreenFramesSurvivePacketLossInOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	for i := 1; i <= frames; i++ {
-		if err := p.SendFrameLimited(ctx, Frame{Sequence: uint64(i), Width: 64, Height: 64, JPEG: payload(i)}, 20_000_000); err != nil {
+		if err := p.SendFrameLimited(ctx, Frame{Sequence: uint64(i), Width: 64, Height: 64, JPEG: payload(i)}, func() int { return 20_000_000 }); err != nil {
 			t.Fatal(i, err)
 		}
 	}
@@ -163,7 +165,7 @@ func TestStalledScreenChannelStopsQueueingAndReportsDrop(t *testing.T) {
 	blocked.Store(true)
 	frame := Frame{Sequence: 1, Width: 64, Height: 64, JPEG: make([]byte, 4<<20)}
 	start := time.Now()
-	err := p.SendFrameLimited(t.Context(), frame, 12_000_000)
+	err := p.SendFrameLimited(t.Context(), frame, func() int { return 12_000_000 })
 	elapsed := time.Since(start)
 	if !errors.Is(err, ErrFrameDropped) {
 		t.Fatal("停滯的通道未放棄影格", err)
@@ -175,10 +177,56 @@ func TestStalledScreenChannelStopsQueueingAndReportsDrop(t *testing.T) {
 	if queued := dc.BufferedAmount(); queued == 0 || queued > 768<<10 {
 		t.Fatal("停滯期間仍持續累積資料", queued)
 	}
+	if !time.Now().Before(p.screenPacer.resume) {
+		t.Fatal("提早送出後停滯，卻沒有恢復平時的速度")
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start = time.Now()
-	if err := p.SendFrameLimited(ctx, frame, 12_000_000); !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+	if err := p.SendFrameLimited(ctx, frame, func() int { return 12_000_000 }); !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
 		t.Fatal("等待佇列時無法取消", err, time.Since(start))
 	}
+}
+
+// 調高上限時，正在傳送的影格不可繼續以舊上限慢慢送完。
+func TestSendFrameFollowsLimitChanges(t *testing.T) {
+	received := make(chan Frame, 1)
+	p, _ := screenFlowPeers(t, func(int, bool) bool { return false }, func(f Frame) { received <- f })
+	var limit atomic.Int64
+	limit.Store(1_000_000) // 1 MB 需要 8 秒。
+	time.AfterFunc(300*time.Millisecond, func() { limit.Store(100_000_000) })
+	start := time.Now()
+	if err := p.SendFrameLimited(t.Context(), Frame{Sequence: 1, Width: 64, Height: 64, JPEG: make([]byte, 1<<20)}, func() int { return int(limit.Load()) }); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond || elapsed > 4*time.Second {
+		t.Fatal("沒有採用新的上限", elapsed)
+	}
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("影格未送達")
+	}
+	if err := p.SendFrameLimited(t.Context(), Frame{Sequence: 2, Width: 64, Height: 64, JPEG: []byte{1}}, func() int { return 0 }); err == nil {
+		t.Fatal("接受了無效的上限")
+	}
+}
+
+// 通道開啟前就結束的連線，不可讓被控端一直等待。
+func TestWaitScreenEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &Peer{done: make(chan struct{})}
+		time.AfterFunc(time.Second, p.markClosed)
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := p.WaitScreen(ctx); !errors.Is(err, io.EOF) || time.Since(start) != time.Second {
+			t.Fatal("連線結束後仍在等待", err, time.Since(start))
+		}
+		cancelled, stop := context.WithCancel(t.Context())
+		stop()
+		if err := (&Peer{done: make(chan struct{})}).WaitScreen(cancelled); !errors.Is(err, context.Canceled) {
+			t.Fatal("取消後仍在等待", err)
+		}
+	})
 }

@@ -87,6 +87,7 @@ type Control struct {
 }
 
 type Peer struct {
+	negotiation      negotiation
 	sentBytes        atomic.Uint64
 	receivedBytes    atomic.Uint64
 	transportMode    peertransport.Mode
@@ -106,15 +107,20 @@ type Peer struct {
 	disconnectReason string
 	done             chan struct{}
 	doneOnce         sync.Once
+	closeOnce        sync.Once
+	closeErr         error // 由 closeOnce 保護
 	setupOnce        sync.Once
 	controlSender    orderedControlSender
 	pathDelay        networkDelay
 	tail             tailProbe
 }
 
+// 測試時清空，不連線到外部。
+var iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"}}}
+
 func config() webrtc.Configuration {
 	return webrtc.Configuration{
-		ICEServers:         []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"}}},
+		ICEServers:         iceServers,
 		ICETransportPolicy: webrtc.ICETransportPolicyAll,
 	}
 }
@@ -129,7 +135,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	}
 	p := &Peer{pc: pc, done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), audioInbox: make(chan []byte, 8)}
 	p.bindTransport(link, mode)
-	p.bindConnectionStates()
+	p.bindConnectionStates(pc)
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
@@ -240,7 +246,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		_ = pc.Close()
 		return nil, err
 	}
-	if err := pc.SetRemoteDescription(answer.SessionDescription); err != nil {
+	if err := remoteDescription(pc, answer.SessionDescription); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
@@ -251,6 +257,12 @@ func NewViewer(ctx context.Context, signal *signaling.Client, onFrame func(Frame
 	return NewViewerWithTransport(ctx, signal, peertransport.Native, onFrame, onControl...)
 }
 func NewViewerWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
+	return NewDesktopViewer(ctx, signal, mode, nil, onFrame, onControl...)
+}
+
+// NewDesktopViewer 另外公告可接收的影片格式：先附在 answer，控制通道開啟時再送一次給舊版被控端。
+// video 為 nil 時不公告。
+func NewDesktopViewer(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, video *VideoCapabilities, onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
 	description, selected, err := receiveTransportDescription(ctx, signal, mode)
 	if err != nil {
 		return nil, err
@@ -263,14 +275,49 @@ func NewViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			return nil, err
 		}
 	}
-	pc, link, err := newTransportPC(ctx, signal, mode, false, transportAddress)
-	if err != nil {
+	p := &Peer{done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), audioInbox: make(chan []byte, 8)}
+	// connect 依 offer 建立連線並回覆。第一次以外，準備好回覆後才取代原本的連線。
+	connect := func(offer transportDescription, first bool) error {
+		pc, link, err := newTransportPC(ctx, signal, mode, false, transportAddress)
+		if err != nil {
+			return err
+		}
+		if first {
+			p.pc = pc
+			p.bindTransport(link, mode)
+		}
+		p.bindConnectionStates(pc)
+		p.bindViewerChannels(pc, video, onFrame, onControl)
+		if err := prepareAnswer(ctx, pc, offer.SessionDescription); err != nil {
+			_ = pc.Close()
+			return err
+		}
+		if !first && !p.replace(pc) {
+			return pc.Close()
+		}
+		answer := transportDescription{SessionDescription: *pc.LocalDescription(), Video: video, OfferHash: offerHash(offer.SDP)}
+		if mode != peertransport.Native {
+			answer.Transport = &transportOffer{Version: 1, Mode: mode}
+		}
+		// 對端收到後可能在傳送完成前就已接通；這時訊號連線已釋放，傳送的錯誤不影響工作階段。
+		if err := signal.Send(ctx, signaling.KindAnswer, answer); err != nil && !p.reachedWith(pc) {
+			_ = pc.Close()
+			return err
+		}
+		return nil
+	}
+	if err := connect(description, true); err != nil {
 		return nil, err
 	}
-	p := &Peer{pc: pc, done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), audioInbox: make(chan []byte, 8)}
-	p.bindTransport(link, mode)
-	p.bindConnectionStates()
+	var renegotiate func(transportDescription) error
+	if mode == peertransport.Native && !signal.IsDirect() { // 直連沒有保存的 offer。
+		renegotiate = func(offer transportDescription) error { return connect(offer, false) }
+	}
+	p.followOffers(ctx, signal, description.SDP, renegotiate)
+	return p, nil
+}
 
+func (p *Peer) bindViewerChannels(pc *webrtc.PeerConnection, video *VideoCapabilities, onFrame func(Frame), onControl []func(Control)) {
 	var assembler frameAssembler
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
@@ -291,7 +338,13 @@ func NewViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			p.mu.Lock()
 			p.control = dc
 			p.mu.Unlock()
-			dc.OnOpen(func() { p.flushControl(); p.announceCommands() })
+			dc.OnOpen(func() {
+				if video != nil {
+					_ = p.SendControl(video.Control())
+				}
+				p.flushControl()
+				p.announceCommands()
+			})
 			p.onMessage(dc, func(m webrtc.DataChannelMessage) {
 				var c Control
 				if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) {
@@ -304,42 +357,28 @@ func NewViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			})
 		}
 	})
-	offerRemote := description.SessionDescription
-	if err := rejectRelay(offerRemote.SDP); err != nil {
-		_ = pc.Close()
-		return nil, err
+}
+
+// prepareAnswer 套用 offer 並收集本機位址，完成後可由 LocalDescription 取得回覆。
+func prepareAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer webrtc.SessionDescription) error {
+	if err := rejectRelay(offer.SDP); err != nil {
+		return err
 	}
-	if err := pc.SetRemoteDescription(offerRemote); err != nil {
-		_ = pc.Close()
-		return nil, err
+	if err := remoteDescription(pc, offer); err != nil {
+		return err
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
 	gathered := watchGather(pc)
 	if err = pc.SetLocalDescription(answer); err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
 	if err = gathered.wait(ctx, viewerGatherLimit); err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
-	if err := rejectRelay(pc.LocalDescription().SDP); err != nil {
-		_ = pc.Close()
-		return nil, err
-	}
-	answerDescription := transportDescription{SessionDescription: *pc.LocalDescription()}
-	if mode != peertransport.Native {
-		answerDescription.Transport = &transportOffer{Version: 1, Mode: mode}
-	}
-	if err := signal.Send(ctx, signaling.KindAnswer, answerDescription); err != nil {
-		_ = pc.Close()
-		return nil, err
-	}
-	return p, nil
+	return rejectRelay(pc.LocalDescription().SDP)
 }
 
 var ErrFrameDropped = errors.New("畫面傳輸壅塞，影格已捨棄")
@@ -449,7 +488,14 @@ func (p *Peer) flushControl() {
 // Done 在 P2P 工作階段失敗或結束時關閉，供上層統一處理生命週期。
 func (p *Peer) Done() <-chan struct{} { return p.done }
 func (p *Peer) markClosed()           { p.markClosedReason("") }
-func (p *Peer) Close() error          { p.markClosed(); return p.pc.Close() }
+
+// Close 通知對端並結束連線。同時有多個呼叫者時，每一個都等到通知送出才返回，
+// 程序隨後結束也不會丟失通知；遺失時，被控端約 7 秒後才會讓下一條連線進來。
+func (p *Peer) Close() error {
+	p.markClosed()
+	p.closeOnce.Do(func() { p.closeErr = p.rtc().Close() })
+	return p.closeErr
+}
 
 func rejectRelay(sdp string) error {
 	for _, line := range strings.Split(sdp, "\n") {
@@ -498,7 +544,7 @@ func (p *Peer) TrafficBytes() (sent, received uint64) {
 
 // RoundTripMS 只採用被選用的 ICE 連線；沒有有效量測時保留未知。
 func (p *Peer) RoundTripMS() *float64 {
-	for _, stat := range p.pc.GetStats() {
+	for _, stat := range p.rtc().GetStats() {
 		if pair, ok := stat.(webrtc.ICECandidatePairStats); ok && pair.Nominated && pair.State == webrtc.StatsICECandidatePairStateSucceeded && pair.CurrentRoundTripTime > 0 {
 			ms := pair.CurrentRoundTripTime * 1000
 			return &ms
@@ -508,4 +554,6 @@ func (p *Peer) RoundTripMS() *float64 {
 }
 
 // Connected 回報已建立的 P2P 連線，不把僅完成認證視為已連線。
-func (p *Peer) Connected() bool { return p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected }
+func (p *Peer) Connected() bool {
+	return p.rtc().ConnectionState() == webrtc.PeerConnectionStateConnected
+}

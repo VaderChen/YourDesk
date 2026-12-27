@@ -12,6 +12,7 @@ package remoteaudio
 import "C"
 import (
 	"errors"
+	"time"
 	"unsafe"
 )
 
@@ -35,6 +36,13 @@ func openNative(mode, codec, bitrate, preference int) (device, error) {
 	return &nativeDevice{ptr: p, hw: hw != 0}, nil
 }
 func (d *nativeDevice) hardware() bool { return d.hw }
+func (d *nativeDevice) queued() (time.Duration, bool) {
+	if d.ptr == nil {
+		return 0, false
+	}
+	frames := int(C.yd_audio_queued(d.ptr))
+	return time.Duration(frames) * time.Second / SampleRate, frames >= 0
+}
 func (d *nativeDevice) close() {
 	if d.ptr != nil {
 		C.yd_audio_close(d.ptr)

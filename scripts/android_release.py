@@ -13,9 +13,19 @@ import zipfile
 
 import android_core as core
 import android_native as native
+import go_licenses
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / 'android'
+
+
+MODULE_LICENSES = 'third_party/go-modules/' + go_licenses.FILE_NAME
+
+
+def write_module_licenses(assets=ANDROID / 'app/src/main/assets'):
+    # 列出相依模組不需要 NDK；bind/java 是 gomobile 編入 AAR 的部分。
+    env = dict(os.environ, GOOS='android', GOARCH='arm64', CGO_ENABLED='1', GOWORK='off')
+    return go_licenses.write(assets / MODULE_LICENSES, ['.', 'golang.org/x/mobile/bind/java'], core.CORE, env)
 
 
 def version():
@@ -65,6 +75,8 @@ def verify_apk(apk, build_tools):
         names = archive.namelist()
         if any('.bak' in Path(name).name or name.endswith(('.jks', '.keystore')) for name in names):
             raise ValueError('APK 含備份或簽章私鑰檔案')
+        if 'assets/' + MODULE_LICENSES not in names:
+            raise ValueError('APK 缺少 Go 模組授權')
         abis = {name.split('/')[1] for name in names if name.startswith('lib/') and name.endswith('.so')}
         if abis != {'arm64-v8a'}:
             raise ValueError('APK ABI 不符合目前的 arm64-v8a 發行範圍')
@@ -161,6 +173,7 @@ def build(args):
     os.environ['ANDROID_HOME'] = str(sdk)
     core.build()
     native.build()
+    write_module_licenses()
     wrapper = ANDROID / ('gradlew.bat' if os.name == 'nt' else 'gradlew')
     run([wrapper, '-p', ANDROID, ':app:lintRelease', ':app:assembleRelease', '--console=plain'])
     name, code = version()

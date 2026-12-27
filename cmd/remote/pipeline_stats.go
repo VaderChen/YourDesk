@@ -1,15 +1,13 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
 	"log/slog"
-	"os"
 	"sync/atomic"
 	"time"
 	"yourdesk/internal/authlog"
 	"yourdesk/internal/diagnostics"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 )
 
 // 收到的單位在 JPEG 模式可能是區塊，不能一律解讀為來源 FPS。
@@ -65,13 +63,14 @@ func (p *pipelineSample) report(s *viewerPipelineStats, g *game, peer *p2p.Peer)
 		if version, ok := g.remoteVersion.Load().(string); ok {
 			sample.RemoteVersion = version
 		}
-		data, err := json.Marshal(struct {
-			Event  string             `json:"event"`
-			Sample diagnostics.Sample `json:"sample"`
-		}{"diagnostic-sample", sample})
-		if err == nil {
-			fmt.Fprintln(os.Stdout, uiEventPrefix+string(data))
-		}
+		emitSample(sample)
 	}
 	*p = next
+}
+
+func emitSample(sample diagnostics.Sample) {
+	parentlink.EmitData(struct {
+		Event  string             `json:"event"`
+		Sample diagnostics.Sample `json:"sample"`
+	}{"diagnostic-sample", sample})
 }

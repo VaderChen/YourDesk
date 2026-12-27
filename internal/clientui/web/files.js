@@ -54,6 +54,7 @@
       if ([401,403,410].includes(response.status)) throw new F.FileError('interrupted');
       const out=await response.json();
       if(out?.code==='files_session_unavailable')throw new F.FileError('interrupted');
+      if(out?.code==='files_no_space')throw new F.FileError('noSpace');
       if (out?.partial === true && Number.isSafeInteger(out.removedCount) && out.removedCount >= 0) {const error=new F.FileError('partialRemove'); error.removedCount=out.removedCount; throw error;}
       if (!response.ok || !out || out.error) throw new F.FileError('failed');
       return out;
@@ -265,7 +266,11 @@
       else if(error.code==='interrupted'||item.control.interrupted){item.state='interrupted';item.error='';}
       // 上傳名額由所有連線共用；同時開始多個檔案時可能不足，單獨再試一次才算失敗。
       else if(item.shared&&!item.alone&&!item.transfer.acknowledged){item.alone=true;item.state='queued';}
-      else{item.state='error';item.error=error.code==='unknownDirectory'?'unknownDirectory':item.resuming?'resumeFailed':error.code||'failed';}
+      else{
+        // 空間不足時被控端已刪除這份上傳，「繼續」須重新開始；沿用原本的識別碼只會一直失敗。
+        if(error.code==='noSpace'){item.transfer=null;item.resuming=false;}
+        item.state='error';item.error=error.code==='unknownDirectory'?'unknownDirectory':item.resuming?'resumeFailed':error.code||'failed';
+      }
       if(error.code==='interrupted'&&activeInstance===instance)disconnected();
       if(item.directory&&item.state==='error')blockChildren(item);
       // Retain a failed cancellation for explicit retry/reconnection, but
@@ -306,7 +311,13 @@
   }
   async function enqueue(items,files) {
     if(state.closed||state.closing||state.initializing||!state.connected||state.mutating||virtualDirectory)return;
-    if(state.scanning||state.listing){status(t('busy'),true);return;}
+    // 前一批剛傳完時會自動重新整理清單；選好的檔案等整理完再加入，不要求重選。拖放的內容只能在事件當下讀取，無法等待。
+    const path=state.path;
+    while(files&&!items&&(state.scanning||state.listing)){
+      await new Promise(resolve=>setTimeout(resolve,20));
+      if(state.closed||state.closing||!state.connected||state.mutating)return;
+    }
+    if(state.scanning||state.listing||path!==state.path){status(t('busy'),true);return;}
     const scanInstance=instance;state.scanning=true;controls();status(t('scanning'));
     try{
       const pending=state.queue.filter(item=>!terminal(item)),bytes=pending.reduce((sum,item)=>sum+item.size,0);

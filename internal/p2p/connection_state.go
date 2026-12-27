@@ -8,25 +8,30 @@ import (
 const (
 	disconnectedMessage = "遠端連線已結束，請確認網路與遠端裝置後重試。"
 	iceFailureMessage   = "遠端網路連線恢復逾時，請重新連線。"
+	networkMovedMessage = "這台電腦的網路已變更，請重新連線。"
 	pingFailureMessage  = "遠端控制通道持續無回應，連線已結束。"
 )
 
-func (p *Peer) bindConnectionStates() {
-	p.pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+// bindConnectionStates 只處理 p 目前使用的連線；已被取代的連線結束時不影響工作階段。
+func (p *Peer) bindConnectionStates(pc *webrtc.PeerConnection) {
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		authlog.Event("peer-state", map[string]any{"state": state.String()})
-		if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed {
+		// 路徑檢查失敗由下方處理；這裡的失敗是加密連線中斷。
+		if p.rtc() == pc && (state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed && !p.awaitingOffer()) {
 			p.markClosedReason(disconnectedMessage)
 		}
 	})
-	p.pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		authlog.Event("ice-state", map[string]any{"state": state.String()})
 		// Disconnected 是可恢復狀態；ICE 持續送出檢查並保留恢復寬限。
-		// 只有底層確認 Failed 才結束，避免數秒的 Wi-Fi／UDP 中斷永久拆線。
-		if state == webrtc.ICEConnectionStateFailed {
-			p.markClosedReason(iceFailureMessage)
-			_ = p.pc.Close()
+		// 只有底層確認 Failed，或本機已換到另一個網路才結束，避免數秒的 Wi-Fi／UDP 中斷永久拆線。
+		if state == webrtc.ICEConnectionStateDisconnected && p.paths != nil && p.rtc() == pc {
+			go p.leaveLostNetwork(pc)
 		}
-		if state == webrtc.ICEConnectionStateConnected {
+		if state == webrtc.ICEConnectionStateFailed && p.rtc() == pc {
+			p.unreachable(pc)
+		}
+		if state == webrtc.ICEConnectionStateConnected && p.reach(pc) {
 			p.limitSetup()
 		}
 	})

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"image"
 	"image/png"
-	"os"
 	"time"
 	"yourdesk/internal/agentremote"
 	"yourdesk/internal/agentvideo"
+	"yourdesk/internal/parentlink"
 )
 
 type agentVideoResult struct {
@@ -69,8 +69,7 @@ func (g *game) applyAgentVideo(result agentVideoResult) {
 		g.finishCrop(result)
 		return
 	}
-	data, _ := json.Marshal(result.out)
-	fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
+	parentlink.Reply(result.out)
 }
 
 func (g *game) dispatchAgentVideo(r agentremote.Request) bool {
@@ -85,8 +84,7 @@ func (g *game) dispatchVideo(r agentremote.Request, local bool) bool {
 			g.finishCrop(agentVideoResult{local: true, out: agentremote.Response{Error: err.Error()}})
 			return
 		}
-		data, _ := json.Marshal(agentremote.Response{ID: r.ID, Error: err.Error()})
-		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
+		parentlink.Reply(agentremote.Response{ID: r.ID, Error: err.Error()})
 	}
 	if !g.controlEnabled || g.peer == nil || !g.peer.Connected() {
 		replyError(fmt.Errorf("遠端尚未連線或控制已停用"))
@@ -111,8 +109,7 @@ func (g *game) dispatchVideo(r agentremote.Request, local bool) bool {
 			return true
 		}
 		out := g.legacyAgentVideo(r, request)
-		data, _ := json.Marshal(out)
-		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
+		parentlink.Reply(out)
 		return true
 	}
 	if g.agentVideoBusy || (!local && g.crop.blockInput()) {
@@ -223,7 +220,15 @@ func (g *game) dispatchVideo(r agentremote.Request, local bool) bool {
 }
 
 // Host 註冊指令後會再次公告能力；等待公告，不將舊版 Host 誤認為已暫停。
+// 尚未接通時不計時：路徑較慢或改用新的連線資料時，可能超過 8 秒才開始公告。
 func (g *game) initializePausedVideo(parent context.Context) error {
+	select {
+	case <-g.peer.Opened():
+	case <-g.peer.Done():
+		return endedBeforePicture(g.peer.DisconnectReason())
+	case <-parent.Done():
+		return parent.Err()
+	}
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -237,7 +242,7 @@ func (g *game) initializePausedVideo(parent context.Context) error {
 			g.mu.Lock()
 			g.agentViewChanging = false
 			g.mu.Unlock()
-			emitUIEvent("video-compatibility", "舊版 Host 不支援暫停串流，已改用全螢幕串流；截圖使用最近收到的畫面。")
+			parentlink.Emit("video-compatibility", "舊版 Host 不支援暫停串流，已改用全螢幕串流；截圖使用最近收到的畫面。")
 			if g.peer.SupportsCommand("video.keyframe") {
 				requestCtx, done := context.WithTimeout(parent, 2*time.Second)
 				_, _ = g.peer.CallCommand(requestCtx, "video.keyframe")
@@ -245,7 +250,7 @@ func (g *game) initializePausedVideo(parent context.Context) error {
 			}
 			return nil
 		case <-g.peer.Done():
-			return fmt.Errorf("遠端連線已結束")
+			return endedBeforePicture(g.peer.DisconnectReason())
 		case <-ticker.C:
 		}
 	}

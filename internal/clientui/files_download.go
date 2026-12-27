@@ -129,6 +129,7 @@ type fileDownloadMetadata struct {
 	Size      int64  `json:"size"`
 	Modified  string `json:"modified"`
 	Directory bool   `json:"directory"`
+	Block     int64  `json:"block"` // 被控端允許的單次讀取上限；舊版沒有提供。
 }
 
 func sameDownloadMetadata(a, b fileDownloadMetadata) bool {
@@ -184,6 +185,9 @@ func (c *fileDownloadClient) downloadCheckpoint(ctx context.Context, control *fi
 		if expected != nil && !sameDownloadMetadata(*expected, meta) {
 			return meta, epoch, errors.New("來源檔案已變更，無法繼續原下載；請重新下載")
 		}
+		if expected != nil {
+			expected.Block = meta.Block // 重新連線後，被控端可能已換成其他版本。
+		}
 		if validated != nil {
 			*validated = epoch
 		}
@@ -207,6 +211,8 @@ func safeDownloadName(name string) bool {
 	return name != "." && name != ".."
 }
 
+var ensureDownloadSpace = filetransfer.EnsureSpace // 測試可替換。
+
 // 完成的下載直接保留於所選目錄；關閉視窗不刪除已完成檔案。
 func (c *fileDownloadClient) prepare(ctx context.Context, path string, progress func(fileProgress)) (out preparedFile, err error) {
 	return c.prepareWithControl(ctx, path, c.downloads, progress, nil)
@@ -223,6 +229,10 @@ func (c *fileDownloadClient) prepareControlledAt(control *fileDownloadControl, p
 
 func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, directory string, progress func(fileProgress), control *fileDownloadControl) (out preparedFile, err error) {
 	defer func() {
+		if filetransfer.NoSpace(err) {
+			err = filetransfer.ErrNoSpace
+			return
+		}
 		var pe *os.PathError
 		var le *os.LinkError
 		if errors.As(err, &pe) || errors.As(err, &le) {
@@ -248,6 +258,9 @@ func (c *fileDownloadClient) prepareWithControl(ctx context.Context, path, direc
 	if _, err := root.Lstat(name); err == nil {
 		return out, errors.New("下載檔名已存在，不會覆寫既有檔案")
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return out, err
+	}
+	if err = ensureDownloadSpace(root, meta.Size); err != nil {
 		return out, err
 	}
 	partial := ".yourdesk-part-" + rand.Text()

@@ -17,8 +17,11 @@ func (s *Sync) waitPasteTransfer(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.pasting.Add(1)
+	defer s.pasting.Add(-1)
 	s.mu.Lock()
 	job := s.pasteTransfer
+	joined := job != nil
 	if job == nil {
 		job = &pasteTransferJob{done: make(chan struct{})}
 		s.pasteTransfer = job
@@ -45,6 +48,11 @@ func (s *Sync) waitPasteTransfer(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-job.done:
+			if joined {
+				// 先前的貼上因失焦取消後，傳輸仍在背景繼續，之後本機可能已複製其他內容。
+				// 以目前的內容再確認一次；內容沒有改變時立即完成。
+				return s.waitPasteTransfer(ctx)
+			}
 			return job.err
 		case <-timer.C:
 			next := s.sendProgress.Load()

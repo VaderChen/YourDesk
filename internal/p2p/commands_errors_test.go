@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -124,5 +125,25 @@ func TestCommandFailureCodesAcrossLoopback(t *testing.T) {
 		a.commands.mu.Lock()
 		delete(a.commands.pending, id)
 		a.commands.mu.Unlock()
+	}
+}
+
+// 處理函式指定的代碼須原樣到達對端；未指定時仍為一般失敗。
+func TestCommandErrorCarriesHandlerCode(t *testing.T) {
+	a, b := clipboardTestPeers(t, nil)
+	for method, failure := range map[string]error{
+		"test.coded": fmt.Errorf("外層說明：%w", &CommandError{Code: "no_space", Message: "空間不足"}),
+		"test.plain": errors.New("空間不足"),
+	} {
+		if err := b.RegisterCommandParams(method, func(context.Context, json.RawMessage) (any, error) { return nil, failure }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clipboardEventually(t, func() bool { return a.SupportsCommand("test.coded") && a.SupportsCommand("test.plain") })
+	for method, want := range map[string]string{"test.coded": "no_space", "test.plain": "failed"} {
+		response, err := a.CallCommand(t.Context(), method)
+		if err == nil || errors.Is(err, ErrCommandInterrupted) || response.Code != want || !strings.Contains(response.Error, "空間不足") {
+			t.Fatalf("%s：%+v，%v", method, response, err)
+		}
 	}
 }

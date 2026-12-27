@@ -117,4 +117,5 @@ extern "C" void *yd_audio_open(int mode,int codec,int bitrate,int preference,int
  if(FAILED(e)){snprintf(error,length,"Windows audio (0x%08lX)",(unsigned long)e);return nullptr;}*hardware=d->hw;return d.release();
 }catch(...){snprintf(error,length,"Windows audio allocation failed");return nullptr;}
 extern "C" int yd_audio_process(void *handle,const void *input,int length,void *output,int capacity)try{int written=0;HRESULT e=((Audio*)handle)->process(input,length,output,capacity,written);return FAILED(e)?(int)e:written;}catch(...){return (int)E_OUTOFMEMORY;}
+extern "C" int yd_audio_queued(void *handle){Audio *d=(Audio*)handle;UINT32 queued=0;if(!d||d->mode!=4||!d->started||FAILED(d->client->GetCurrentPadding(&queued)))return -1;return (int)queued;}
 extern "C" void yd_audio_close(void *handle){delete (Audio*)handle;}

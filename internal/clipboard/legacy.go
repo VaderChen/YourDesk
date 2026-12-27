@@ -30,13 +30,12 @@ func (s *Sync) Handle(c p2p.Control) bool {
 	}
 	s.nativeMu.Lock()
 	defer s.nativeMu.Unlock()
-	if err := writeContent(content{Kind: "text", Data: c.Clipboard}); err != nil {
+	value := content{Kind: "text", Data: c.Clipboard}
+	if err := s.board.write(value); err != nil {
 		slog.Warn("舊版剪貼簿文字寫入失敗", "error", err)
 		return true
 	}
-	s.observed = nativeRevision()
-	s.sent = s.observed
-	s.sentValid = true
+	s.adoptLocked(0, value)
 	return true
 }
 func (s *Sync) transferForPaste(ctx context.Context) error {
@@ -51,7 +50,14 @@ func (s *Sync) transferForPaste(ctx context.Context) error {
 		}
 	}
 	if s.newChannelReady() {
-		return s.transfer(ctx, true)
+		err := s.transfer(ctx, true)
+		s.nativeMu.Lock()
+		crossed := s.order.retryDue()
+		s.nativeMu.Unlock()
+		if err == nil && crossed {
+			err = s.transfer(ctx, true) // 傳送期間收到舊版對端剛複製的內容，貼上的應是這一份。
+		}
+		return err
 	}
 	if s.legacyRemote.Load() {
 		err := s.transferLegacy(ctx, true)
@@ -73,26 +79,30 @@ func (s *Sync) transferLegacy(ctx context.Context, force bool) error {
 		return nil
 	}
 	s.nativeMu.Lock()
-	revision := nativeRevision()
-	if !force && (s.observed == revision || (s.sentValid && s.sent == revision)) {
+	revision := s.board.revision()
+	if !force && (s.observed == revision && !s.order.retryDue() || (s.sentValid && s.sent == revision)) {
 		s.nativeMu.Unlock()
 		return nil
 	}
 	s.nativeMu.Unlock()
-	value, readRevision, err := readStableContent(readLegacyText)
+	value, err := s.readStableContent(s.board.readText)
 	s.nativeMu.Lock()
 	defer s.nativeMu.Unlock()
-	revision = readRevision
-	if err != nil {
-		return err
-	}
-	if revision != nativeRevision() {
-		return errors.New("剪貼簿讀取期間已變更")
+	revision = value.revision
+	if revision != s.board.revision() {
+		return errReadChanged
 	}
 	if s.sentValid && s.sent == revision {
 		return nil
 	}
-	s.observed = revision
+	if s.observed != revision {
+		s.order.changed(revision, value.content)
+		s.observed = revision
+	}
+	s.order.finished(err, true)
+	if err != nil {
+		return err
+	}
 	if value.Kind != "text" {
 		if force && value.Kind != "" {
 			return errors.New("舊版備援只支援文字剪貼簿")
@@ -108,7 +118,6 @@ func (s *Sync) transferLegacy(ctx context.Context, force bool) error {
 	if err = s.peer.SendControl(p2p.Control{Type: "clipboard-text", Clipboard: value.Data}); err != nil {
 		return err
 	}
-	s.sent = revision
-	s.sentValid = true
+	s.sent, s.sentValid, s.order.shared = revision, true, look(value.content)
 	return nil
 }

@@ -1529,10 +1529,20 @@
     "接続パスワードを入力し、「記憶する」を選択できます。",
     "연결 비밀번호를 입력하고 기억하기를 선택할 수 있습니다."
   ],
-  "請到設定修改初始連線密碼。": [
-    "Please change your initial connection password in Settings.",
-    "設定で初期接続パスワードを変更してください。",
-    "설정에서 초기 연결 비밀번호를 변경하세요."
+  "初始連線密碼為隨機產生，可直接使用，也可以改成自己的密碼。": [
+    "Your initial connection password is random. You can keep it or set your own.",
+    "初期接続パスワードはランダムに生成されています。そのまま使うことも、変更することもできます。",
+    "초기 연결 비밀번호는 무작위로 생성되었습니다. 그대로 사용하거나 직접 변경할 수 있습니다."
+  ],
+  "隨機產生": [
+    "Generate",
+    "ランダム生成",
+    "무작위 생성"
+  ],
+  "密碼太簡單，可能被大量嘗試而猜出。建議按「隨機產生」，或使用 14 個以上混合英文與數字的字元。": [
+    "This password is too simple and could be guessed by repeated attempts. Select “Generate”, or use at least 14 characters mixing letters and numbers.",
+    "パスワードが単純すぎるため、総当たりで推測されるおそれがあります。「ランダム生成」を押すか、英字と数字を組み合わせた14文字以上にしてください。",
+    "비밀번호가 너무 단순하여 반복 시도로 추측될 수 있습니다. ‘무작위 생성’을 누르거나 영문과 숫자를 섞어 14자 이상 사용하세요."
   ],
   "修改密碼": [
     "Change password",
@@ -3090,6 +3100,11 @@
     "ターミナル入力の順序が不正です。再接続してください。",
     "터미널 입력 순서가 올바르지 않습니다. 다시 연결하세요."
   ],
+  "終端機輸出無法解讀，請重新連線。": [
+    "Terminal output could not be read. Please reconnect.",
+    "ターミナル出力を読み取れません。再接続してください。",
+    "터미널 출력을 읽을 수 없습니다. 다시 연결하세요."
+  ],
   "終端機輸出序號無效": [
     "Terminal output is out of order. Please reconnect.",
     "ターミナル出力の順序が不正です。再接続してください。",
@@ -3464,6 +3479,26 @@
     "The remote device was found, but the encrypted connection could not be set up. Check your firewall settings and try again.",
     "リモートデバイスは見つかりましたが、暗号化接続を確立できませんでした。ファイアウォールの設定を確認して、もう一度お試しください。",
     "원격 장치를 찾았지만 암호화된 연결을 설정하지 못했습니다. 방화벽 설정을 확인한 후 다시 시도하세요."
+  ],
+  "這台電腦的網路已變更，請重新連線。": [
+    "This computer switched to another network. Please reconnect.",
+    "このコンピューターのネットワークが変わりました。再接続してください。",
+    "이 컴퓨터의 네트워크가 변경되었습니다. 다시 연결하세요."
+  ],
+  "下載完成後不會自動安裝，需要時請按「開始更新」。": [
+    "The update will not install by itself after downloading. Press “Start update” when you are ready.",
+    "ダウンロードが完了しても自動ではインストールしません。準備ができたら「更新を開始」を押してください。",
+    "다운로드가 완료되어도 자동으로 설치하지 않습니다. 준비되면 '업데이트 시작'을 누르세요."
+  ],
+  "遠端電腦正由另一台裝置連線中，請稍後再試。": [
+    "Another device is connected to the remote computer. Please try again later.",
+    "別のデバイスがリモートコンピューターに接続中です。しばらくしてからもう一度お試しください。",
+    "다른 장치가 원격 컴퓨터에 연결되어 있습니다. 나중에 다시 시도하세요."
+  ],
+  "遠端電腦尚未允許 YourDesk 控制滑鼠與鍵盤，請先在遠端電腦開啟「輔助使用」權限。": [
+    "The remote computer has not allowed YourDesk to control the mouse and keyboard. Turn on the Accessibility permission on that computer first.",
+    "リモートコンピューターで、YourDesk によるマウスとキーボードの操作が許可されていません。先にリモートコンピューターで「アクセシビリティ」の権限を有効にしてください。",
+    "원격 컴퓨터에서 YourDesk의 마우스 및 키보드 제어가 허용되지 않았습니다. 먼저 원격 컴퓨터에서 '손쉬운 사용' 권한을 켜세요."
   ],
   "遠端控制通道持續無回應，連線已結束。": [
     "The remote control channel stopped responding. The connection ended.",

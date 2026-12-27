@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type sample struct {
@@ -73,16 +75,27 @@ func TestDamagedFileIsKeptAndDefaultsAreUsed(t *testing.T) {
 }
 
 func TestReplaceRetriesWhileFileIsBeingRead(t *testing.T) {
-	busy, calls := errors.New("使用中"), 0
-	if err := retry(func() error {
-		if calls++; calls < 4 {
-			return busy
+	synctest.Test(t, func(t *testing.T) {
+		busy := errors.New("使用中")
+		for _, test := range []struct{ scanned, patience, limit time.Duration }{
+			{0, 250 * time.Millisecond, 0},
+			{200 * time.Millisecond, 250 * time.Millisecond, 250 * time.Millisecond},
+			{4 * time.Second, 10 * time.Second, 5100 * time.Millisecond}, // 每次最多間隔 1 秒。
+		} {
+			started := time.Now()
+			err := retry(test.patience, func() error {
+				if time.Since(started) < test.scanned {
+					return busy
+				}
+				return nil
+			})
+			if used := time.Since(started); err != nil || used > test.limit {
+				t.Errorf("佔用 %v：%v 後 %v", test.scanned, used, err)
+			}
 		}
-		return nil
-	}); err != nil || calls != 4 {
-		t.Fatal(calls, err)
-	}
-	if err := retry(func() error { return busy }); !errors.Is(err, busy) {
-		t.Fatal(err)
-	}
+		started := time.Now()
+		if err := retry(10*time.Second, func() error { return busy }); !errors.Is(err, busy) || time.Since(started) != 10*time.Second {
+			t.Error("一直被佔用時應在期限後回報原因", time.Since(started), err)
+		}
+	})
 }

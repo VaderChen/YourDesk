@@ -70,7 +70,7 @@ func TestFilesSessionRejectsMediaSends(t *testing.T) {
 	if err := p.SendFrameChecked(Frame{JPEG: []byte{1}}); err == nil {
 		t.Fatal("screen send allowed")
 	}
-	if err := p.SendFrameLimited(context.Background(), Frame{JPEG: []byte{1}}, 1); err == nil {
+	if err := p.SendFrameLimited(context.Background(), Frame{JPEG: []byte{1}}, func() int { return 1 }); err == nil {
 		t.Fatal("limited screen send allowed")
 	}
 	if err := p.SendClipboard(context.Background(), []byte{1}); err == nil {

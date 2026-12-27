@@ -115,8 +115,8 @@ func TestEarlyBlockStopsWaiting(t *testing.T) {
 	})
 	t.Run("超出額度", func(t *testing.T) {
 		s, _ := testSession(t)
-		id := startUpload(t, s, "a", 64*ChunkSize)
-		if err := awaitWrite(t, earlyWrite(context.Background(), s, id, (chunkWindow+1)*ChunkSize, block)); err == nil {
+		id := startUpload(t, s, "a", 64*maxBlock)
+		if err := awaitWrite(t, earlyWrite(context.Background(), s, id, (chunkWindow+1)*maxBlock, block)); err == nil {
 			t.Fatal("接受了過早的區塊")
 		}
 	})

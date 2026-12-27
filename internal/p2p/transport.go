@@ -22,12 +22,29 @@ type transportDescription struct {
 	NegotiationVersion int                  `json:"transportNegotiation,omitempty"`
 	Capabilities       []peertransport.Mode `json:"transportCapabilities,omitempty"`
 	Transport          *transportOffer      `json:"transport,omitempty"`
+	Video              *VideoCapabilities   `json:"video,omitempty"`
+	OfferHash          string               `json:"offerHash,omitempty"` // answer 所依據的 offer；舊版不附。
+}
+
+// answersOther 判斷 answer 是否依據另一份 offer，例如重新註冊前的那一份；套用後無法連上，
+// 還會占住被控端 30 秒。舊版檢視端沒有附上時照常接受。
+func answersOther(e signaling.Envelope, offer transportDescription) bool {
+	var answer transportDescription
+	return e.Kind == signaling.KindAnswer && e.DecodePayload(&answer) == nil && answer.OfferHash != "" && answer.OfferHash != offerHash(offer.SDP)
+}
+
+// viewerOptions 的 video 在送出 answer 前呼叫；尚未確認可接收的格式時回傳 false。
+type viewerOptions struct {
+	filesOnly bool
+	video     func() (VideoCapabilities, bool)
 }
 
 // HostOptions enables explicit session negotiation. A host that advertises
 // FilesOnly must check Peer.FilesOnly before allocating desktop resources.
 type HostOptions struct {
 	FilesOnly bool
+	// Admit 在收到有效的回覆、開始接通之前決定是否接受；返回錯誤時將原因告知檢視端。
+	Admit func(filesOnly bool) (Refusal, error)
 }
 
 func (p *Peer) FilesOnly() bool { return p.filesOnly.Load() }
@@ -62,8 +79,11 @@ func baseSettings() webrtc.SettingEngine {
 	settings.SetPrflxAcceptanceMinWait(500 * time.Millisecond)
 	settings.SetICEMaxBindingRequests(pathCheckLimit)
 	settings.SetDTLSRetransmissionInterval(handshakeRetransmitInterval)
+	// 加密交握預設先來回一次，確認對方真的在所宣稱的位址。加密只在 ICE 選定路徑後開始，
+	// 而路徑檢查已用連線描述中的密碼確認過位址，回覆也只送往該路徑，不必重複確認。
+	settings.SetDTLSInsecureSkipHelloVerify(true)
 	// 將 SCTP 的初始參數放進已簽章的連線描述，省去兩次往返。對端未提供時自動改用一般交握，
-	// 可與舊版及 Android 互通。
+	// 可與舊版互通。
 	settings.EnableSctpSnap(true)
 	return settings
 }
@@ -92,6 +112,9 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 				network = &natKeepaliveNet{Net: network, waiting: waiting, interval: natKeepaliveInterval}
 			}
 			settings := baseSettings()
+			if avoidLinkLocal(network) {
+				settings.SetIPFilter(func(ip net.IP) bool { return !isLinkLocal(ip) })
+			}
 			if e := paths.apply(&settings, host); e != nil {
 				return nil, nil, e
 			}
@@ -117,6 +140,7 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 	}
 	return pc, link, nil
 }
+
 func (p *Peer) bindTransport(link peertransport.Link, mode peertransport.Mode) {
 	p.transportMode = mode
 	if link == nil {
@@ -143,16 +167,16 @@ const (
 )
 
 // closeConnection 通知對端並結束連線；虛擬傳輸須等通知離開本機才能關閉。
-// 在返回前等待，程序隨後結束也不會丟失通知。
+// 同時有多個呼叫者時，每一個都等到通知送出才返回，程序隨後結束也不會丟失通知。
 func (p *Peer) closeConnection() error {
-	// 同時有多個呼叫者時，只有第一個會真正送出通知，由它決定何時可以關閉傳輸。
-	first := p.transportFlushed != nil && p.transportClosing.CompareAndSwap(false, true)
-	err := p.pc.Close()
-	if first {
-		time.Sleep(transportLinger)
-		close(p.transportFlushed)
-	}
-	return err
+	p.closeOnce.Do(func() {
+		p.closeErr = p.rtc().Close()
+		if p.transportFlushed != nil {
+			time.Sleep(transportLinger)
+			close(p.transportFlushed)
+		}
+	})
+	return p.closeErr
 }
 
 func validateTransport(description transportDescription, mode peertransport.Mode) error {

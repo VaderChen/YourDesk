@@ -48,11 +48,12 @@ func TestMissingClipboardAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ack := make(chan error, 1)
 		start := time.Now()
-		if waitClipboardAck(context.Background(), ack, "text") == nil || time.Since(start) > time.Minute {
+		unchanged := func() error { return nil }
+		if waitClipboardAck(context.Background(), ack, "text", unchanged) == nil || time.Since(start) > time.Minute {
 			t.Fatal("確認遺失後未釋放傳輸")
 		}
 		time.AfterFunc(time.Minute, func() { ack <- nil })
-		if err := waitClipboardAck(context.Background(), ack, "image"); err != nil {
+		if err := waitClipboardAck(context.Background(), ack, "image", unchanged); err != nil {
 			t.Fatal(err)
 		}
 	})

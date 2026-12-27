@@ -179,7 +179,7 @@ func (p *Peer) CallCommandPatient(ctx context.Context, method string, params jso
 }
 
 func (p *Peer) callCommand(parent context.Context, method string, params json.RawMessage, patient bool) (CommandResponse, error) {
-	if len(params) > 8192 || (len(params) > 0 && !json.Valid(params)) {
+	if len(params) > maxCommandParams || (len(params) > 0 && !json.Valid(params)) {
 		return CommandResponse{}, errors.New("指令參數無效或過大")
 	}
 	if !p.SupportsCommand(method) {
@@ -361,6 +361,10 @@ func (p *Peer) handleCommand(c Control) bool {
 				}
 			}
 			if err != nil {
+				var coded *CommandError
+				if response.Code == "" && errors.As(err, &coded) {
+					response.Code = coded.Code
+				}
 				if response.Code == "" {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						response.Code = "expired"

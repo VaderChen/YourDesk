@@ -33,6 +33,9 @@ type GOPEncoder interface{ SetKeyframeInterval(int) }
 // 後端不支援，呼叫端須重建編碼器。
 type KeyframeEncoder interface{ RequestKeyframe() bool }
 
+// StillEncoder 告知接下來的影格是否與上一張內容相同，讓後端延後重送完整影格。
+type StillEncoder interface{ SetStill(bool) }
+
 // RateEncoder 設定平均位元率及影格時間；零位元率使用編碼器預設值。
 type RateEncoder interface {
 	SetRate(bitsPerSecond, fps int)
@@ -89,7 +92,7 @@ func IntraCapabilities() []IntraCapability {
 }
 func probeIntraCapabilities() {
 	defer close(intraReady)
-	startDecodeProbe()
+	StartDecodeProbe()
 	<-decodeReady
 	policy := optimization.Snapshot()
 	caps := append([]IntraCapability(nil), decodeCaps...)

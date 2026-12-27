@@ -64,6 +64,7 @@ typedef struct {
  int mode,codec;AudioConverterRef converter;YDAudioCapture *capture;
  const void *input;UInt32 inputLength;BOOL consumed;AudioStreamPacketDescription packet;
  AudioQueueRef playback;AudioQueueBufferRef buffers[8];atomic_bool busy[8];BOOL started;
+ UInt32 frames[8];_Atomic uint64_t played; // 各緩衝的取樣框數；最近一次播完的時間。
 } YDAudio;
 static OSStatus feed(AudioConverterRef converter,UInt32 *count,AudioBufferList *data,AudioStreamPacketDescription **description,void *context){
  YDAudio *d=context;
@@ -73,7 +74,7 @@ static OSStatus feed(AudioConverterRef converter,UInt32 *count,AudioBufferList *
  else {*count=1;data->mBuffers[0].mDataByteSize=d->inputLength;d->packet=(AudioStreamPacketDescription){0,1024,d->inputLength};if(description)*description=&d->packet;d->consumed=YES;}
  return noErr;
 }
-static void played(void *context,AudioQueueRef q,AudioQueueBufferRef b){YDAudio *d=context;for(int i=0;i<8;i++)if(d->buffers[i]==b){atomic_store(&d->busy[i],false);break;}}
+static void played(void *context,AudioQueueRef q,AudioQueueBufferRef b){YDAudio *d=context;for(int i=0;i<8;i++)if(d->buffers[i]==b){atomic_store(&d->played,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));atomic_store(&d->busy[i],false);break;}}
 static OSStatus createConverter(YDAudio *d,int preference,int *hardware){
  AudioStreamBasicDescription pcm=pcmFormat(),aac=aacFormat();
  AudioStreamBasicDescription *in=d->mode==1?&pcm:&aac,*out=d->mode==1?&aac:&pcm;
@@ -123,9 +124,12 @@ int yd_audio_process(void *handle,const void *input,int length,void *output,int 
  }
  if(d->mode==4){
   if(length<=0||length>8192||length%4)return -1;
+  BOOL idle=d->started;for(int i=0;i<8;i++)if(atomic_load(&d->busy[i]))idle=NO;
   int slot=-1;for(int i=0;i<8;i++){bool expected=false;if(atomic_compare_exchange_strong(&d->busy[i],&expected,true)){slot=i;break;}}
   if(slot<0)return 0; // 裝置壅塞時捨棄，絕不累積數秒的延遲。
-  AudioQueueBufferRef b=d->buffers[slot];memcpy(b->mAudioData,input,length);b->mAudioDataByteSize=length;
+  AudioQueueBufferRef b=d->buffers[slot];memcpy(b->mAudioData,input,length);b->mAudioDataByteSize=length;d->frames[slot]=length/4;
+  // 資料用盡後 AudioQueue 的時間仍繼續前進，之後排入的聲音會被當成過時而略過；重設後從這一包開始播放。
+  if(idle){AudioQueueReset(d->playback);atomic_store(&d->played,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));}
   OSStatus e=AudioQueueEnqueueBuffer(d->playback,b,0,NULL);if(e){atomic_store(&d->busy[slot],false);return e;}
   if(!d->started){e=AudioQueueStart(d->playback,NULL);if(e)return e;d->started=YES;}return 0;
  }
@@ -138,6 +142,18 @@ int yd_audio_process(void *handle,const void *input,int length,void *output,int 
  if(err&&err!=-2222)return err;
  return packets?list.mBuffers[0].mDataByteSize:0;
 }}
+int yd_audio_queued(void *handle){
+ YDAudio *d=handle;if(!d||d->mode!=4||!d->started)return -1;
+ uint64_t last;int64_t total;UInt32 longest;
+ do{ // 讀取途中播完一個緩衝時重讀，避免少算一整個緩衝。
+  last=atomic_load(&d->played);total=0;longest=0;
+  for(int i=0;i<8;i++)if(atomic_load(&d->busy[i])){total+=d->frames[i];longest=MAX(longest,d->frames[i]);}
+ }while(last!=atomic_load(&d->played));
+ if(!last)return -1; // 尚未播完第一個緩衝。
+ // 裝置以整個緩衝為單位回報；扣除目前這個緩衝已播放的時間。
+ int64_t elapsed=(int64_t)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-last)*48/1000000);
+ return (int)MAX(0,total-MIN(elapsed,(int64_t)longest));
+}
 void yd_audio_close(void *handle){@autoreleasepool{
  YDAudio *d=handle;if(!d)return;
  if(d->capture){[d->capture shutdown];[d->capture release];}

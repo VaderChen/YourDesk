@@ -120,17 +120,19 @@ func TestStillPictureDefersKeyframes(t *testing.T) {
 					}
 					return keys
 				}
-				if keys := count(keyframeSettle); keys != 3 {
-					t.Fatal("開始傳送時未依間隔重送", keys)
-				}
-				if keys := count(20 * time.Second); keys != 0 {
-					t.Fatal("靜止畫面仍重送完整影格", keys)
+				if keys := count(29 * time.Second); keys != 1 {
+					t.Fatal("靜止畫面除了第一張仍重送完整影格", keys)
 				}
 				if !encoder.(KeyframeEncoder).RequestKeyframe() {
 					t.Fatal("未接受補送要求")
 				}
 				if keys := count(time.Second); keys != 1 {
 					t.Fatal("未補送完整影格", keys)
+				}
+				// 先前的變動 30 秒後重送；之後內容相同，隔 30 秒一次，再隔 60 秒才有下一次。
+				encoder.(StillEncoder).SetStill(true)
+				if keys := count(110 * time.Second); keys != 2 {
+					t.Fatal("內容相同時沒有延長間隔", keys)
 				}
 			})
 		})

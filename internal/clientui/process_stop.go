@@ -8,6 +8,9 @@ import (
 // processStopGrace 內子程序應已通知遠端並結束，逾時才強制終止。
 const processStopGrace = 2 * time.Second
 
+// processStallGrace 較長：被控端在管道關閉後自行清理，最多需要 5 秒。
+const processStallGrace = 6 * time.Second
+
 // stop 要求連線程序自行結束，不等待。強制終止時遠端無從得知，約 30 秒後才判定斷線：
 // 檢視端的畫面在期間凍結，被控端則保留舊連線，也來不及放開按住的按鍵與刪除暫存檔。
 func (p *process) stop() {
@@ -37,6 +40,23 @@ func (p *process) stop() {
 			_ = p.cmd.Process.Kill()
 		}
 	}()
+}
+
+// endWhenStalled 終止不再讀取管道、關閉後也不結束的子程序。留著它，介面會一直顯示已連線，
+// 每個操作卻都立即失敗，也無法重新連線；終止後即依一般的意外中斷處理。
+func (p *process) endWhenStalled(input *processInput, grace time.Duration) {
+	select {
+	case <-p.done:
+		return
+	case <-input.stalled:
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+	case <-timer.C:
+		_ = p.cmd.Process.Kill()
+	}
 }
 
 // waitStopping 等待正在結束的程序離開 s.children，讓剛關閉的站台可以立即重新開啟。

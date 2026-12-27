@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"runtime"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/rawkey"
 	"yourdesk/internal/shortcut"
 )
@@ -11,7 +12,7 @@ import (
 // 每次點擊是一組完整按下／放開；修飾鍵只鎖定在 UI，不留在遠端。
 func (g *game) showVirtualKeyboard() {
 	if !g.rawSupported.Load() {
-		emitUIEvent("error", "遠端目前無法接受輸入。")
+		parentlink.Emit("error", "遠端目前無法接受輸入。")
 		return
 	}
 	if g.systemShortcut != nil {
@@ -102,7 +103,7 @@ func (g *game) sendVirtualKey(action int) {
 		c := p2p.Control{Type: "raw-key", RawKey: &e}
 		if err := g.sendControl(c); err != nil {
 			g.releaseRawKeys("虛擬鍵盤傳送失敗")
-			emitUIEvent("error", err.Error())
+			parentlink.Emit("error", err.Error())
 			return
 		}
 	}

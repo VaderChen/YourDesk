@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -83,7 +84,7 @@ func Register(peer *p2p.Peer, authorized func() bool) {
 		if err := decode(raw, &in); err != nil {
 			return nil, err
 		}
-		return map[string]any{"roots": []string{home}, "readOnly": true, "maxReadBytes": 4096, "maxSearchEntries": 20}, nil
+		return map[string]any{"roots": []string{home}, "readOnly": true, "maxReadBytes": readLimit, "maxSearchEntries": 20}, nil
 	})
 	register("files.search", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in Search
@@ -149,10 +150,10 @@ func read(ctx context.Context, home string, in Read) (any, error) {
 		return nil, errors.New("讀取位移無效")
 	}
 	if in.Length == 0 {
-		in.Length = 4096
+		in.Length = readLimit
 	}
-	if in.Length < 1 || in.Length > 4096 {
-		return nil, errors.New("每次最多讀取 4096 bytes")
+	if in.Length < 1 || in.Length > readLimit {
+		return nil, fmt.Errorf("每次最多讀取 %d bytes", readLimit)
 	}
 	name, err := relative(home, in.Path)
 	if err != nil {
@@ -241,7 +242,11 @@ func search(ctx context.Context, home string, in Search) (any, error) {
 	return s.result(err)
 }
 
-const searchResponse = 11000
+const (
+	searchResponse = 11000
+	// Base64 後為 12 KiB；加上最長的路徑仍在 16 KiB 的回覆上限內。
+	readLimit = 9 << 10
+)
 
 var (
 	searchTimeout = 2500 * time.Millisecond

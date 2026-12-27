@@ -48,7 +48,7 @@ func TestWaitOutputReturnsWhenOutputArrives(t *testing.T) {
 	s.mu.Unlock()
 	finish("輸出", first)
 	finish("同時等待", second)
-	out, err := s.readOutput(0, maxOutputChunk)
+	out, err := s.readOutput(0, maxOutputChunk, false)
 	if err != nil || string(out.Data) != "ok" || out.Sequence != 1 {
 		t.Fatalf("輸出遺失：%+v %v", out, err)
 	}
@@ -76,7 +76,7 @@ func TestLargestOutputFitsCommandResponse(t *testing.T) {
 	s := testOutputSession()
 	s.appendOutput(make([]byte, 64<<10))
 	s.sequence, s.failure = 1<<63, "命令列無法繼續執行，請確認遠端 Shell 狀態。"
-	out, err := s.readOutput(1<<63, maxOutputChunk)
+	out, err := s.readOutput(1<<63, maxOutputChunk, false)
 	out.Waited = true
 	raw, _ := json.Marshal(out)
 	if err != nil || len(out.Data) != maxOutputChunk || len(raw) > 16384 {

@@ -93,7 +93,7 @@ func TestHighLatencyIsNotCongestion(t *testing.T) {
 		if i%5 == 0 {
 			f := Frame{Sequence: uint64(i + 1), Width: 64, Height: 64, JPEG: make([]byte, 4000)}
 			sending := time.Now()
-			if err := p.SendFrameLimited(t.Context(), f, 20_000_000); err != nil {
+			if err := p.SendFrameLimited(t.Context(), f, func() int { return 20_000_000 }); err != nil {
 				t.Fatal(err)
 			}
 			blocked += time.Since(sending)

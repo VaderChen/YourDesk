@@ -29,7 +29,8 @@ type DeltaEncoder struct {
 	hashes        []uint64
 	changed       []bool
 	width, height int
-	refreshRow    int
+	refreshes     int  // 內容沒有變動時已補送的次數；有變動就重新計算。
+	unchanged     bool // 最近一次編碼的內容與前一張相同。
 }
 
 // Release 在改用影片編碼時釋放前一畫面；之後第一次編碼會送出完整影格。
@@ -48,7 +49,11 @@ func (e *DeltaEncoder) Encode(src image.Image, forceKeyframe bool) ([]Patch, err
 	return e.EncodeWithRefresh(src, forceKeyframe, false)
 }
 
-// EncodeWithRefresh 在畫面不變且到達更新期限時輪流編碼一排區塊。
+// Unchanged 表示最近一次編碼的內容與前一張相同，不受要求完整影格影響。
+func (e *DeltaEncoder) Unchanged() bool { return e.unchanged }
+
+// EncodeWithRefresh 在畫面不變且到達更新期限時補送一部分畫面：先逐排補完一輪，讓遺失的變動
+// 儘快復原，之後每次只補一格，維持更新頻率而不持續重送整個畫面。
 // 先比對整張來源，任何變動都照常傳送，完整關鍵幀仍依原排程重建基底。
 func (e *DeltaEncoder) EncodeWithRefresh(src image.Image, forceKeyframe, refresh bool) ([]Patch, error) {
 	src = nativeframe.Pixels(src)
@@ -85,14 +90,14 @@ func (e *DeltaEncoder) EncodeWithRefresh(src image.Image, forceKeyframe, refresh
 			r := image.Rect(x*tile, y*tile, min((x+1)*tile, w), min((y+1)*tile, h))
 			sourceRegion := r.Add(b.Min)
 			i := y*cols + x
-			different := reset || forceKeyframe
+			different := reset
 			if compare {
 				if !different {
 					different = !equalRegion(rgba, e.previousRGBA, sourceRegion, r)
 				}
 			} else {
 				hashes[i] = hashRegion(src, sourceRegion)
-				different = different || hashes[i] != e.previous[i]
+				different = reset || hashes[i] != e.previous[i]
 			}
 			if different {
 				changed[i] = true
@@ -120,17 +125,24 @@ func (e *DeltaEncoder) EncodeWithRefresh(src image.Image, forceKeyframe, refresh
 			e.previousRGBA = nil
 		}
 	}
-	if count == 0 {
+	if e.unchanged = count == 0; !e.unchanged {
+		e.refreshes = 0
+	}
+	if e.unchanged && !forceKeyframe {
 		if !refresh || rows == 0 || cols == 0 {
 			return nil, nil
 		}
-		row := e.refreshRow % rows
-		region := image.Rect(0, row*tile, w, min((row+1)*tile, h))
-		patch, err := e.encodePatch(src, region, rows == 1)
+		region := image.Rect(0, e.refreshes*tile, w, min((e.refreshes+1)*tile, h))
+		if e.refreshes >= rows {
+			i := (e.refreshes - rows) % (rows * cols)
+			x, y := i%cols, i/cols
+			region = image.Rect(x*tile, y*tile, min((x+1)*tile, w), min((y+1)*tile, h))
+		}
+		patch, err := e.encodePatch(src, region, region == image.Rect(0, 0, w, h))
 		if err != nil {
 			return nil, err
 		}
-		e.refreshRow = (row + 1) % rows
+		e.refreshes++
 		return []Patch{patch}, nil
 	}
 	if reset || forceKeyframe || count*100 >= len(changed)*35 {
@@ -234,10 +246,4 @@ func equalRegion(a, b *image.RGBA, ar, br image.Rectangle) bool {
 		}
 	}
 	return true
-}
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

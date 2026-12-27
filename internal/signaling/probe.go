@@ -30,6 +30,23 @@ type pinger interface {
 	CloseNow() error
 }
 
+// uninterrupted 執行 send，ctx 結束時立即返回，但讓 send 在 limit 內做完。寫入途中取消會關閉整條
+// WebSocket；收到回覆而停止待機時，被控端仍需要它重送 offer，並得知有新的檢視端等候。
+func uninterrupted(ctx context.Context, limit time.Duration, send func(context.Context) error) error {
+	result := make(chan error, 1)
+	go func() {
+		request, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		defer cancel()
+		result <- send(request)
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // 切換網路、休眠或路由器重啟後，TCP 可能維持半開：寫入仍進入系統緩衝而
 // 成功，讀取則永遠等待，Host 看似待機卻無法被連線。主動 Ping 以往返判定。
 // 首次成功前不判定失效，未回應 Pong 的舊 Server 維持原本行為。
@@ -38,9 +55,7 @@ func probeSignal(ctx context.Context, conn pinger, s probeSettings) error {
 	defer ticker.Stop()
 	confirmed, misses := false, 0
 	for {
-		request, cancel := context.WithTimeout(ctx, s.Timeout)
-		err := conn.Ping(request)
-		cancel()
+		err := uninterrupted(ctx, s.Timeout, conn.Ping)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

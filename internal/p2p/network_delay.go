@@ -37,10 +37,11 @@ func (d *networkDelay) reset() {
 
 func (p *Peer) networkDelay(now time.Time) time.Duration {
 	return p.pathDelay.get(now, func() time.Duration {
-		if p.pc == nil || p.pc.SCTP() == nil {
+		pc := p.rtc()
+		if pc == nil || pc.SCTP() == nil {
 			return 0
 		}
-		stats, ok := p.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePairStats()
+		stats, ok := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePairStats()
 		if !ok {
 			return 0
 		}

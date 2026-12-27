@@ -21,10 +21,13 @@ func (r *CommandRequest) setTimeout(deadline time.Time, relative bool) error {
 	return nil
 }
 
+// 參數與回覆的上限相同；舊版對端只接受 8 KiB，超過時須先由對端告知可接受的大小。
+const maxCommandParams = 16384
+
 // 本機期限保留單調時鐘；不得將對端 Unix 時間當成本機的到期時間。
 // 舊版維持原有期限檢查，不默默重新執行已逾時或結果未知的操作。
 func commandDeadline(r CommandRequest, now time.Time) (time.Time, string, string) {
-	if len(r.Params) > 8192 || len(r.Method) > 64 || r.Expires <= 0 {
+	if len(r.Params) > maxCommandParams || len(r.Method) > 64 || r.Expires <= 0 {
 		return time.Time{}, "invalid_request", "指令格式無效"
 	}
 	if r.TimeoutMS != nil {

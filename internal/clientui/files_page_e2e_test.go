@@ -21,7 +21,7 @@ import (
 func TestFilesPageEndToEnd(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" || os.Getenv("YOURDESK_PLAYWRIGHT_MODULE") == "" {
-		t.Skip("需指定 Remote binary 與 Playwright 模組")
+		t.Skip("需指定 Client binary 與 Playwright 模組")
 	}
 	e := newFilesEndToEnd(t, binary, 8*time.Minute) // 舊版被控端逐塊傳送，需要較長時間。
 	if err := os.WriteFile(filepath.Join(e.home, "existing.txt"), []byte("existing"), 0600); err != nil {

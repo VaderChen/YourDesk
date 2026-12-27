@@ -42,6 +42,10 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		filesSessionUnavailable(w)
 		return
 	}
+	switch in.Action {
+	case "begin", "resume", "read", "write", "writes", "commit":
+		s.transferAwake.Touch("file transfer")
+	}
 	awaitStall(w)
 	call := func(ctx context.Context, action string, params json.RawMessage) (agentremote.Response, error) {
 		return s.callRemoteAgent(ctx, mcpAction{expectedProcess: p, patient: true, Session: in.Session, Action: "xfer." + action, Params: params})
@@ -72,6 +76,10 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		}
 		if out.Code == agentremote.CodeRequestInterrupted {
 			respond(w, http.StatusBadRequest, map[string]string{"code": "files_request_interrupted", "error": "檔案操作暫時中斷或對端忙碌；請確認連線後繼續"})
+			return
+		}
+		if out.Code == agentremote.CodeNoSpace {
+			respond(w, http.StatusBadRequest, map[string]string{"code": "files_no_space", "error": err.Error()})
 			return
 		}
 		fail(w, err)

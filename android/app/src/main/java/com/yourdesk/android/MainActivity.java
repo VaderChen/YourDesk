@@ -203,6 +203,7 @@ public final class MainActivity extends ComponentActivity {
   private int composedDisplay = Integer.MIN_VALUE;
   private long composedSequence;
   private final FramePolicy jpegPolicy = new FramePolicy();
+  private final DisplayGate displayGate = new DisplayGate();
   private long statsLastSampleNanos;
   private long statsLastTrafficNanos;
   private long statsFrameCount;
@@ -1035,6 +1036,7 @@ public final class MainActivity extends ComponentActivity {
     composedDisplay = Integer.MIN_VALUE;
     composedSequence = 0;
     jpegPolicy.reset();
+    displayGate.reset();
     resetStats();
     if (nativeScreen != null) nativeScreen.clearFrame();
     pendingVideoFrame = null;
@@ -1055,6 +1057,8 @@ public final class MainActivity extends ComponentActivity {
     videoSequence = 0;
     videoDecoder.resetSession();
     disabledVideoCodecs = videoDecoder.failedCodecMask();
+    // 解碼器先前已失效時，連線公告可能仍包含這些格式；必須再通知，否則收到的影格都會被捨棄。
+    capabilityUpdatePending = disabledVideoCodecs != 0;
     if (nativeVideo != null) nativeVideo.setVisibility(View.GONE);
   }
 
@@ -1140,8 +1144,8 @@ public final class MainActivity extends ComponentActivity {
     capabilityUpdateInFlight = true;
     lastCapabilityUpdateMs = now;
     final int sentMask = disabledVideoCodecs;
-    byte[] supported = filterVideoCodecs(DecoderSupport.supportedWireCodecs());
-    byte[] hardware = filterVideoCodecs(DecoderSupport.hardwareWireCodecs());
+    byte[] supported = filterVideoCodecs(DecoderSupport.supportedWireCodecs(), sentMask);
+    byte[] hardware = filterVideoCodecs(DecoderSupport.hardwareWireCodecs(), sentMask);
     final Viewer session = viewer;
     final int epoch = generation;
     io.execute(() -> {
@@ -1161,9 +1165,9 @@ public final class MainActivity extends ComponentActivity {
     });
   }
 
-  private byte[] filterVideoCodecs(byte[] codecs) {
+  private static byte[] filterVideoCodecs(byte[] codecs, int disabled) {
     java.io.ByteArrayOutputStream result = new java.io.ByteArrayOutputStream();
-    for (byte codec : codecs) if ((disabledVideoCodecs & (1 << codec)) == 0) result.write(codec);
+    for (byte codec : codecs) if ((disabled & (1 << codec)) == 0) result.write(codec);
     return result.toByteArray();
   }
 
@@ -1217,6 +1221,11 @@ public final class MainActivity extends ComponentActivity {
         pumpRenderedFrames = 0;
         updateDisplayState(session);
         sendPendingVideoCapabilities();
+        if (displayGate.missed(displayKnown, displayPending, hostDisplay)) {
+          jpegPolicy.invalidate();
+          videoDecoder.recover();
+          requestVideoKeyframe();
+        }
         if (session.consumeFrameRecoveryRequest()) {
           jpegPolicy.invalidate();
           videoDecoder.noteDroppedFrame();
@@ -1364,7 +1373,7 @@ public final class MainActivity extends ComponentActivity {
       int codec = o.optInt("codec", -1);
       long sequence = o.optLong("sequence", 0);
       int display = o.optInt("display", -1);
-      if (displayPending || (displayKnown && (hostDisplay < 0 || display != hostDisplay))) return false;
+      if (!displayGate.accept(display, displayKnown, displayPending, hostDisplay)) return false;
       int fullWidth = o.optInt("width", 0);
       int fullHeight = o.optInt("height", 0);
       int x = o.optInt("x", 0);
@@ -1854,14 +1863,16 @@ public final class MainActivity extends ComponentActivity {
             org.json.JSONObject in = new org.json.JSONObject(payload);
             String mode = in.getString("mode");
             if (!mode.equals("shell") && !mode.equals("desktop")) throw new Exception("模式無效");
+            if (mode.equals("desktop")) {
+              // 讓 Host 只選擇 Android 已實際找到的 decoder；JPEG 永遠保留備援。
+              // 必須在連線前設定，格式才能隨交握送達，不必等連線完成後再公告。
+              int failed = videoDecoder.failedCodecMask();
+              session.prepareVideoCapabilities(filterVideoCodecs(DecoderSupport.supportedWireCodecs(), failed),
+                  filterVideoCodecs(DecoderSupport.hardwareWireCodecs(), failed));
+            }
             if (epoch != generation) return;
             session.connect(SignalingAddress.validate(in.optString("signal", "")), in.getString("room"), in.getString("secret"));
             if (epoch != generation) { session.close(); return; }
-            if (mode.equals("desktop")) {
-              // 讓 Host 只選擇 Android 已實際找到的 decoder；JPEG 永遠保留備援。
-              session.sendVideoCapabilities(DecoderSupport.supportedWireCodecs(),
-                  DecoderSupport.hardwareWireCodecs());
-            }
             TerminalSession opened = null;
             if (mode.equals("shell")) { opened = session.terminal(); opened.open(80, 24); }
             final TerminalSession ready = opened;
@@ -1886,11 +1897,12 @@ public final class MainActivity extends ComponentActivity {
                   .hideSoftInputFromWindow(web.getWindowToken(), 0);
             });
           } catch (Exception e) {
+            final String reason = org.json.JSONObject.quote(session.refusal());
             session.close();
             runOnUiThread(() -> { if (epoch == generation && !isDestroyed()) {
               updateConnecting = false;
               refreshAppUpdater();
-              web.evaluateJavascript("window.connectionFailed&&window.connectionFailed()", null);
+              web.evaluateJavascript("window.connectionFailed&&window.connectionFailed(" + reason + ")", null);
             } });
           }
         });

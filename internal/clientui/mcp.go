@@ -7,8 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -173,7 +175,7 @@ func (s *server) mcpServer() *mcp.Server {
 
 const (
 	agentPendingLimit = 8
-	filePendingLimit  = 40 // 上傳與下載各自同時保有多個區塊，另留給目錄操作。
+	agentCallLimit    = 35 * time.Second // 單次 MCP 操作最久的時間；回應的期限須更長，才能說明逾時。
 
 	// 網路中斷約 30 秒後才判定斷線，之前恢復即可繼續。檔案與命令列視窗的操作都等到那時，
 	// 由連線本身決定是否中斷；本機各層的期限必須更長。
@@ -193,6 +195,8 @@ func (p *process) stalled(now time.Time) bool {
 	return false
 }
 
+var errRemoteEnded = errors.New("遠端連線已結束")
+
 // awaitStall 放寬單一本機要求的期限；讀取期限也會取消處理中的要求，須一併放寬。
 func awaitStall(w http.ResponseWriter) {
 	control, deadline := http.NewResponseController(w), time.Now().Add(stallResponse)
@@ -203,7 +207,7 @@ func awaitStall(w http.ResponseWriter) {
 func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote.Response, error) {
 	timeout := 10 * time.Second
 	if in.Action == "video.snapshot" || in.Action == "screenshot" {
-		timeout = 35 * time.Second
+		timeout = agentCallLimit
 	} else if in.patient {
 		timeout = stallTimeout
 	}
@@ -237,11 +241,13 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 	if p.agentPending == nil {
 		p.agentPending = make(map[string]chan agentremote.Response)
 	}
-	limit := agentPendingLimit
+	var slot chan struct{}
 	if p.fileConnection {
-		limit = filePendingLimit
-	}
-	if len(p.agentPending) >= limit {
+		if p.fileSlots == nil {
+			p.fileSlots = newFileSlots()
+		}
+		slot = p.fileSlots.of(in.Action)
+	} else if len(p.agentPending) >= agentPendingLimit {
 		s.mu.Unlock()
 		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("操作佇列已滿")
 	}
@@ -264,19 +270,57 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 		p.stdin = input
 	}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(p.agentPending, id); delete(p.patientSince, id); s.mu.Unlock() }()
-	err = input.Send(ctx, append(data, '\n'))
+	finish := func() { s.mu.Lock(); delete(p.agentPending, id); delete(p.patientSince, id); s.mu.Unlock() }
+	if slot != nil {
+		if err := acquireSlot(ctx, slot, p.done); err != nil {
+			finish()
+			return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("無法傳送操作：%w", err)
+		}
+	}
+	release := func() {
+		finish()
+		if slot != nil {
+			<-slot
+		}
+	}
+	sent, err := input.enqueue(ctx, append(data, '\n'))
+	settled := slot == nil || err != nil // 子程序不再持有這項操作，或不需要計算名額。
+	defer func() {
+		if settled {
+			release()
+			return
+		}
+		s.mu.Lock()
+		delete(p.patientSince, id)
+		s.mu.Unlock()
+		deadline, _ := ctx.Deadline()
+		go func() {
+			awaitAbandoned(deadline, sent, ch, p.done, input.done)
+			release()
+		}()
+	}()
+	if err == nil {
+		select {
+		case err = <-sent:
+			sent, settled = nil, settled || err != nil
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-input.done:
+			err = io.ErrClosedPipe
+		}
+	}
 	if err != nil {
 		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("無法傳送操作：%w；請確認遠端狀態，勿直接重送", err)
 	}
 	select {
 	case out := <-ch:
+		settled = true
 		if out.Error != "" {
 			return out, fmt.Errorf("%s", out.Error)
 		}
 		return out, nil
 	case <-p.done:
-		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("遠端連線已結束")
+		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, errRemoteEnded
 	case <-input.done:
 		return agentremote.Response{Code: agentremote.CodeRequestInterrupted}, fmt.Errorf("子程序控制管線已關閉；請確認遠端狀態，勿直接重送")
 	case <-ctx.Done():
@@ -352,7 +396,7 @@ func (s *server) startMCP(ctx context.Context) (func(), error) {
 		r.Body = http.MaxBytesReader(w, r.Body, 65536)
 		transport.ServeHTTP(w, r)
 	})
-	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: agentCallLimit + 5*time.Second, IdleTimeout: 60 * time.Second}
 	go func() { _ = httpServer.Serve(listener) }()
 	go func() { <-ctx.Done(); _ = httpServer.Close() }()
 	fmt.Println("MCP：http://0.0.0.0:12345/mcp；Token 檔案：", tokenPath)

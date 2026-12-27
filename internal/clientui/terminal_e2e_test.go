@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/security"
 	"yourdesk/internal/signaling"
@@ -24,7 +25,7 @@ import (
 func TestTerminalBrowserEndToEnd(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" || os.Getenv("YOURDESK_PLAYWRIGHT_MODULE") == "" {
-		t.Skip("需指定 Remote binary 與 Playwright")
+		t.Skip("需指定 Client binary 與 Playwright")
 	}
 	t.Setenv("SHELL", "/bin/sh")
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -70,7 +71,7 @@ func TestTerminalBrowserEndToEnd(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		app.mu.Lock()
-		e = app.start("viewer", id, binary, []string{"-room", address, "-secret-stdin", "-terminal"})
+		e = app.start("viewer", id, binary, []string{commandsession.Argument, "-room", address, "-secret-stdin", "-terminal"})
 		if e != nil {
 			app.mu.Unlock()
 			t.Fatal(e)

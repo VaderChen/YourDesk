@@ -81,6 +81,25 @@ func TestProcessStopKillsUnresponsiveProcess(t *testing.T) {
 	}
 }
 
+// 子程序不再讀取管道時須終止，否則介面會一直顯示已連線；仍在執行的不受影響。
+func TestStalledProcessIsEnded(t *testing.T) {
+	p, healthy := startStopHelper(t, "stuck"), startStopHelper(t, "stuck")
+	input := p.stdin.(*processInput)
+	go p.endWhenStalled(input, 100*time.Millisecond)
+	go healthy.endWhenStalled(healthy.stdin.(*processInput), 0)
+	close(input.stalled)
+	select {
+	case <-p.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("沒有回應的子程序未被終止")
+	}
+	select {
+	case <-healthy.done:
+		t.Fatal("終止了正常的子程序")
+	default:
+	}
+}
+
 // 回覆代表程序已結束，呼叫端可以立即重新啟動；等待期間不得占住鎖而卡住其他要求。
 func TestStopRequestWaitsWithoutHoldingLock(t *testing.T) {
 	p := startStopHelper(t, "stuck")
@@ -156,7 +175,7 @@ func TestProcessInputHoldsEveryPendingFileRequest(t *testing.T) {
 	pipe := newStalledProcessPipe()
 	input := newProcessInput(pipe)
 	defer input.Close()
-	for i := range filePendingLimit {
+	for i := range 2*fileBlockLimit + fileOtherLimit {
 		if _, err := input.Write([]byte("{}\n")); err != nil {
 			t.Fatalf("第 %d 個要求被拒絕：%v", i+1, err)
 		}

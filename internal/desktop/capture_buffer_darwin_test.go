@@ -11,7 +11,7 @@ import (
 )
 
 func TestNativeCaptureBufferOwnership(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute) // 包含編譯；電腦忙碌時可能超過 30 秒。
 	defer cancel()
 	binary := filepath.Join(t.TempDir(), "capture-buffer-test")
 	cmd := exec.CommandContext(ctx, "xcrun", "clang", "testdata/capture_buffer_darwin.m", "-o", binary,

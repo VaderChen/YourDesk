@@ -129,6 +129,14 @@ try {
   assert.equal(await evaluate('sent.every(value=>atob(value).length<=2048)'), true);
   pass('Shell large UTF-8 paste preserves all bytes with bounded writes');
 
+  await evaluate(`window.realTimeout=window.setTimeout;window.setTimeout=(run,ms,...rest)=>realTimeout(run,ms===7000?20:ms,...rest);
+    window.stalledRead=noticeStall(new Promise(resolve=>{window.endStall=resolve;}));window.setTimeout=realTimeout;0`);
+  await delay(80);
+  assert.equal(await evaluate("document.getElementById('status').textContent"), '網路暫時中斷，恢復後會自動繼續。');
+  await evaluate('endStall({});stalledRead.then(()=>0)');
+  assert.equal(await evaluate("document.getElementById('status').textContent"), 'Shell 已連線');
+  pass('Shell shows a network stall and clears it once the reply arrives');
+
   await evaluate(`sent=[];window.quickReply=window.shellReply;window.shellReply=out=>setTimeout(()=>quickReply(out),60);
     for(const c of 'echo 0123456789')term.input(c)`);
   assert.equal(await shellText(), 'echo 0123456789');
@@ -318,6 +326,11 @@ try {
   assert.equal((await evaluate('connections[1]')).signal, '');
   pass('Selected site signaling survives payload and does not leak into a different room');
 
+  await evaluate("window.connectionFailed('遠端電腦正由另一台裝置連線中，請稍後再試。')");
+  assert.equal(await evaluate("document.getElementById('connect-status').textContent"), '遠端電腦正由另一台裝置連線中，請稍後再試。');
+  await evaluate("window.connectionFailed('')");
+  assert.match(await evaluate("document.getElementById('connect-status').textContent"), /^連線失敗/);
+  pass('Connection failure shows the reason given by the host, or the general message');
   await evaluate(`window.connectionFailed();openConnection('quick-peer','desktop');document.getElementById('connect-secret').value='fixture-only';document.getElementById('connection-form').dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));`);
   assert.equal((await evaluate('connections[2]')).signal, '');
   pass('Quick connection uses the native default signaling');

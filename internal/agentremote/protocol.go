@@ -35,3 +35,6 @@ const Prefix = "YOURDESK_AGENT_EVENT "
 // CodeRequestInterrupted means execution/result delivery was interrupted or
 // temporarily busy. It is not evidence of a permanent source-file failure.
 const CodeRequestInterrupted = "request_interrupted"
+
+// CodeNoSpace 表示目的磁碟放不下這個檔案，重試或重新連線都無法解決。
+const CodeNoSpace = "no_space"

@@ -26,6 +26,7 @@ type Client struct {
 	room    string
 	role    Role
 	secret  []byte
+	clock   peerClock
 	// 驗證失敗時由呼叫端取得密碼，保留同一份 offer 與 WebSocket。
 	ResolveSecret func(context.Context) ([]byte, error)
 
@@ -79,8 +80,8 @@ func Dial(ctx context.Context, url, room string, role Role, secret []byte) (*Cli
 		}
 		return nil, fmt.Errorf("連接 signaling: %w", err)
 	}
-	c := &Client{conn: conn, room: room, role: role, secret: secret}
-	join, err := NewEnvelope(room, role, KindJoin, joinPayload(ctx, role), secret)
+	c := &Client{conn: conn, room: room, role: role, secret: secret, clock: measureClock(resp.Header)}
+	join, err := newEnvelope(room, role, KindJoin, joinPayload(ctx, role), secret, c.clock.now())
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "join failed")
 		return nil, err
@@ -93,7 +94,7 @@ func Dial(ctx context.Context, url, room string, role Role, secret []byte) (*Cli
 }
 
 func (c *Client) Send(ctx context.Context, kind Kind, payload any) error {
-	e, err := NewEnvelope(c.room, c.role, kind, payload, c.secret)
+	e, err := newEnvelope(c.room, c.role, kind, payload, c.secret, c.clock.now())
 	if err != nil {
 		return err
 	}
@@ -109,12 +110,21 @@ func (c *Client) Send(ctx context.Context, kind Kind, payload any) error {
 }
 
 func (c *Client) Receive(ctx context.Context) (Envelope, error) {
+	var expired int64 // 略過的 offer 的簽署時間。
 	for {
 		e, err := c.receiveOne(ctx)
 		// 中央服務可能先送出待機／休眠前的快取；只略過過去的 offer。
 		// 未來時間、answer、直連及驗證錯誤仍照常回報，不放寬驗證。
-		if !c.IsDirect() && c.role == RoleViewer && errors.Is(err, ErrMessageTime) && e.Kind == KindOffer && e.Role == RoleHost && time.Now().Unix()-e.Timestamp > 300 {
+		if !c.IsDirect() && c.role == RoleViewer && errors.Is(err, ErrMessageTime) && e.Kind == KindOffer && e.Role == RoleHost && c.clock.now().Unix()-e.Timestamp > 300 {
+			// 待機中的被控端每分鐘重新簽署；更新後仍然過期，表示對方的時鐘不準，再等也沒有結果。
+			if expired != 0 && e.Timestamp > expired {
+				return e, err
+			}
+			expired = e.Timestamp
 			continue
+		}
+		if expired != 0 && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w，等待更新逾時：%w", ErrMessageTime, err)
 		}
 		return e, err
 	}
@@ -148,7 +158,7 @@ func (c *Client) receiveOne(ctx context.Context) (Envelope, error) {
 		if err := ctx.Err(); err != nil {
 			return Envelope{}, err
 		}
-		err := e.Verify(c.secret)
+		err := c.verify(e)
 		if err == nil {
 			return e, nil
 		}

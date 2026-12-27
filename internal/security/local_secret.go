@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+
+	"yourdesk/internal/settingsfile"
 )
 
 type localSecret struct {
@@ -66,20 +68,5 @@ func SaveLocalSecret(secret string, needsChange bool) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".client-secret-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if err = json.NewEncoder(file).Encode(localSecret{Secret: secret, NeedsChange: needsChange, Version: localSecretVersion}); err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
+	return settingsfile.Save(path, localSecret{Secret: secret, NeedsChange: needsChange, Version: localSecretVersion})
 }

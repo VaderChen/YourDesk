@@ -267,6 +267,17 @@ function renderHostStatus() {
  if(managed&&version&&version!==state.info.version)details.push(i18n.t('服務 Host 版本：{0}').replace('{0}',version),i18n.t('服務版本與 APP 不同；手動替換 ZIP 不會更新已安裝的服務副本。'));
  badge.dataset.tooltip=details.join('\n');
 }
+// 密碼可能被離線大量嘗試，因此以可能的組合數量判斷，不只看長度。
+function isWeakSecret(value) {
+  const pool = [[/[a-z]/, 26], [/[A-Z]/, 26], [/[0-9]/, 10], [/[^a-zA-Z0-9\u0080-\uffff]/, 32], [/[\u0080-\uffff]/, 2000]]
+    .reduce((total, [pattern, size]) => total + (pattern.test(value) ? size : 0), 0);
+  const characters = [...value];
+  return Math.min(characters.length, new Set(characters).size * 2) * Math.log2(pool || 1) < 64;
+}
+function renderSecretNote() {
+  const secret = $('#new-local-secret').value || $('#local-secret').value;
+  $('#weak-secret-note').hidden = !secret || !isWeakSecret(secret);
+}
 function renderDevice() {
  $('#stop-incoming').hidden=!state.incomingConnected;
   const { info } = state;
@@ -276,6 +287,7 @@ function renderDevice() {
   $('#local-secret').value = managed ? '' : info.secret;
  $('#local-secret').placeholder=managed?i18n.t('服務模式使用啟用時的密碼'):'';
  $('#toggle-secret').disabled=managed;
+  renderSecretNote();
   $('#password-reminder').hidden = info.passwordNeedsChange !== 'true' || passwordReminderDismissed;
   renderHostStatus();
 
@@ -1264,7 +1276,13 @@ $('#save-local-password').addEventListener('click', () => action(async () => {
   await updateRunning();
   toast(i18n.t('連線密碼已更新'));
 }));
-$('#settings-dialog').addEventListener('close', () => { $('#new-local-secret').value = ''; });
+$('#new-local-secret').addEventListener('input', renderSecretNote);
+$('#generate-local-password').addEventListener('click', () => {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  $('#new-local-secret').value = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => letters[byte & 31]).join('');
+  renderSecretNote();
+});
+$('#settings-dialog').addEventListener('close', () => { $('#new-local-secret').value = ''; renderSecretNote(); });
 
 $('#export-config').addEventListener('click', () => action(async () => {
   const result = await api('library/export', 'POST');
@@ -1471,7 +1489,9 @@ async function cancelUpdateCountdown(){
   state.updates.notesTest=false;
   state.updates.notes=null;
  }else{
+  const downloading=!!state?.updates?.downloading;
   await api('updates/cancel','POST');
+  if(downloading) toast('下載完成後不會自動安裝，需要時請按「開始更新」。');
  }
  if(state?.updates)state.updates.installAt=0;
  $('#release-dialog').close();

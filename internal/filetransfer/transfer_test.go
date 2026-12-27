@@ -240,7 +240,7 @@ func TestUploadLimitsAndOffsets(t *testing.T) {
 	for _, in := range []map[string]any{
 		{"id": id, "offset": -1, "data": "eA=="}, {"id": id, "offset": 1, "data": "eA=="},
 		{"id": id, "offset": 0, "data": ""}, {"id": id, "offset": 0, "data": "!!!!"},
-		{"id": id, "offset": 0, "data": base64.StdEncoding.EncodeToString(make([]byte, ChunkSize+1))},
+		{"id": id, "offset": 0, "data": base64.StdEncoding.EncodeToString(make([]byte, maxBlock+1))},
 		{"id": id, "offset": 0, "data": "eHh4eA=="},
 	} {
 		if _, err := call(s, "write", in); err == nil {
@@ -265,7 +265,7 @@ func TestReadVersionAndBounds(t *testing.T) {
 	}
 	info := mustCall(t, s, "stat", map[string]string{"path": "source"}).(Entry)
 	base := map[string]any{"path": "source", "size": info.Size, "modified": info.Modified, "offset": 0, "length": 1}
-	for _, change := range []map[string]any{{"offset": -1}, {"offset": info.Size + 1}, {"length": ChunkSize + 1}, {"length": -1}, {"size": info.Size + 1}, {"size": MaxFileSize + 1}, {"modified": ""}, {"modified": "bad"}} {
+	for _, change := range []map[string]any{{"offset": -1}, {"offset": info.Size + 1}, {"length": maxBlock + 1}, {"length": -1}, {"size": info.Size + 1}, {"size": MaxFileSize + 1}, {"modified": ""}, {"modified": "bad"}} {
 		in := map[string]any{}
 		for k, v := range base {
 			in[k] = v

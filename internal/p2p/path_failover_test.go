@@ -146,7 +146,7 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 	}
 }
 
-// twoPathPeers 的兩端各有兩個位址；cut 指定的位址不再收送任何封包。
+// twoPathPeers 的兩端各有兩個位址；cut 指定的位址不再收送任何封包，"*" 代表全部。
 func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer, paths *pathFailover) {
 	t.Helper()
 	check := func(err error) {
@@ -170,15 +170,16 @@ func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer
 		pc, err := newAPI(settings).NewPeerConnection(webrtc.Configuration{})
 		check(err)
 		p := &Peer{pc: pc, done: make(chan struct{})}
-		p.watchPath(paths)
-		p.bindConnectionStates()
+		p.paths = paths
+		p.watchPath(pc)
+		p.bindConnectionStates(pc)
 		t.Cleanup(func() { _ = p.Close() })
 		return p, paths
 	}
 	host, paths = peer(true, "10.0.0.1", "10.0.0.11")
 	viewer, _ = peer(false, "10.0.0.2", "10.0.0.12")
 	router.AddChunkFilter(func(c vnet.Chunk) bool {
-		if ip := cut.Load(); ip != nil && (strings.HasPrefix(c.SourceAddr().String(), *ip+":") || strings.HasPrefix(c.DestinationAddr().String(), *ip+":")) {
+		if ip := cut.Load(); ip != nil && (*ip == "*" || strings.HasPrefix(c.SourceAddr().String(), *ip+":") || strings.HasPrefix(c.DestinationAddr().String(), *ip+":")) {
 			return false
 		}
 		return true

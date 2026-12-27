@@ -15,7 +15,7 @@ import (
 )
 
 // gate 與送影格階段共用，暫停確認後不再排入影格；已在途影格由 ViewID 丟棄。
-// view 狀態由 session 的 displayMu 保護，截圖快取由 gate 保護。
+// view 由 desktopView 的鎖保護，截圖快取由 gate 保護。
 type agentVideo struct {
 	gate    sync.Mutex
 	sendMu  sync.Mutex

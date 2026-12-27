@@ -54,7 +54,7 @@ func TestLoopbackDataChannelTransferContract(t *testing.T) {
 				return
 			}
 			request := control.CommandRequest
-			if request == nil || request.Version != p2p.CommandVersion || len(request.Params) > 8192 || !strings.HasPrefix(request.Method, "xfer.") {
+			if request == nil || request.Version != p2p.CommandVersion || len(request.Params) > 16384 || !strings.HasPrefix(request.Method, "xfer.") {
 				report(fmt.Errorf("invalid test command"))
 				return
 			}

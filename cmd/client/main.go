@@ -19,6 +19,7 @@ import (
 	"yourdesk/internal/autostart"
 	"yourdesk/internal/clientui"
 	"yourdesk/internal/clipboard"
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/deviceid"
 	"yourdesk/internal/filetransfer"
 	"yourdesk/internal/hardwareprobe"
@@ -43,6 +44,9 @@ func main() {
 			fatal(err)
 		}
 		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == commandsession.Argument {
+		os.Exit(commandsession.Main(os.Args[2:]))
 	}
 	if hardwareprobe.HandleHelper(os.Args[1:]) {
 		return

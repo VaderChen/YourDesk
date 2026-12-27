@@ -17,7 +17,7 @@ func TestMain(m *testing.M) {
 func TestBackgroundDetectorSmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(3*((len(probeJobs())+Workers-1)/Workers)*8+10)*time.Second)
 	defer cancel()
-	Start(ctx)
+	Start(context.Background()) // 整個程序只啟動一次；不可使用測試結束就取消的期限，否則無法重複執行。
 	select {
 	case <-done:
 	case <-ctx.Done():

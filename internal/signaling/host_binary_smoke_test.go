@@ -23,10 +23,17 @@ func TestHostBinaryAuthenticationSmoke(t *testing.T) {
 	if binary == "" {
 		t.Skip("set YOURDESK_HOST_SMOKE_BINARY to test a real host executable")
 	}
+	t.Run("same clock", func(t *testing.T) { hostBinarySmoke(t, binary, 0) })
+	t.Run("clock eight hours slow", func(t *testing.T) { hostBinarySmoke(t, binary, 8*time.Hour) })
+}
+
+// skew 是伺服器與本機時鐘的差距。
+func hostBinarySmoke(t *testing.T, binary string, skew time.Duration) {
 	password := "local-binary-smoke-password"
 	key, _ := security.DecodeSecret(password)
 	result := make(chan error, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", time.Now().Add(skew).UTC().Format(http.TimeFormat))
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"yourdesk.local"}})
 		if err != nil {
 			result <- err
@@ -43,7 +50,7 @@ func TestHostBinaryAuthenticationSmoke(t *testing.T) {
 			}
 			var e Envelope
 			if err = json.Unmarshal(raw, &e); err == nil {
-				err = e.Verify(key)
+				err = e.verify(key, time.Now().Add(skew))
 			}
 			if err != nil {
 				result <- fmt.Errorf("%s verification: %w", kind, err)

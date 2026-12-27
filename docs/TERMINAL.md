@@ -9,7 +9,7 @@
 - 本機 UI 使用 `@xterm/xterm 6.0.0` 與 `@xterm/addon-fit 0.11.0`，程式、CSS 與 MIT 授權檔一併內嵌，不依賴 CDN。配合 xterm.js 的動態樣式，內部網頁允許 inline style，JavaScript 仍只允許同源載入。
 - Mac/Linux 使用 PTY，Windows 使用 ConPTY；Windows 缺少 ConPTY、WinPE，以及 root／系統服務執行環境不提供此功能。這次沒有實作登入畫面的系統權限 Shell。
 - 使用既有加密 P2P 控制通道傳送 `terminal.open/read/write/resize/close`，由雙方交換能力清單，不另開 Shell 服務埠。傳輸沿用既有連線後端。
-- 每個已驗證的 Peer 管理獨立終端機。輸入以序號防止重複，輸出使用確認序號；輸出緩衝區滿時等待消化，xterm.js 完成寫入後才讀下一批。
+- 每個已驗證的 Peer 管理獨立終端機。輸入以序號防止重複，輸出使用確認序號；輸出緩衝區滿時等待消化，xterm.js 完成寫入後才讀下一批。連線端正在讀取時，被控端只保留約兩次讀取的量；超過 2 秒沒有讀取（例如網路中斷）才放寬到 256 KB。命令列視窗與 Android 的讀取會要求壓縮，舊版被控端忽略這個欄位。
 - 終端機建立後暫停桌面擷取；近端不建立桌面視窗、解碼器或剪貼簿同步。遠端仍沿用 Host 工作階段初始化。
 - 斷線會關閉 PTY／ConPTY；Unix 結束仍在執行的 Shell 程序群組，Windows 透過 Job Object 結束程序樹。刻意脫離 Unix 程序群組的背景程序不保證一併結束。
 - 另提供 MCP 互動終端機工具，詳見 MCP 文件。遠端輸出直接交給終端機解析，不插入 HTML，也未啟用連結或剪貼簿 addon。
@@ -34,8 +34,8 @@ Client 以 `POST /presence` 傳入 `{"rooms":["裝置 ID"],"details":true}` 查�
 
 ```sh
 YOURDESK_TERMINAL_SMOKE=1 go test ./internal/terminal -run TestLocalP2PTerminalSmoke -v -count=1
-go build -o /tmp/yourdesk-terminal-smoke-remote ./cmd/remote
-YOURDESK_TERMINAL_SMOKE_BINARY=/tmp/yourdesk-terminal-smoke-remote go test ./cmd/remote -run TestTerminalHelperSmoke -v -count=1
+go build -o /tmp/yourdesk-terminal-smoke-client ./cmd/client
+YOURDESK_TERMINAL_SMOKE_BINARY=/tmp/yourdesk-terminal-smoke-client go test ./internal/commandsession -run TestTerminalHelperSmoke -v -count=1
 ```
 
 

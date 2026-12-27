@@ -22,7 +22,7 @@ func (p *Peer) dispatchControl(c Control, handler func(Control)) {
 			authlog.Event("control-worker-stalled", nil)
 			authlog.Stacks()
 			p.markClosedReason("遠端控制事件處理逾時，連線已結束。")
-			go p.pc.Close()
+			go p.rtc().Close()
 		})
 	})
 	select {
@@ -40,7 +40,7 @@ func (p *Peer) dispatchControl(c Control, handler func(Control)) {
 		p.controlOverflowOnce.Do(func() {
 			slog.Error("控制事件工作者佇列已滿，結束連線以釋放輸入狀態")
 			p.markClosedReason("遠端控制事件佇列已滿，連線已結束。")
-			go p.pc.Close()
+			go p.rtc().Close()
 		})
 	}
 }

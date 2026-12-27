@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/peertransport"
 	retry "yourdesk/internal/reconnect"
 	"yourdesk/internal/signaling"
@@ -61,7 +62,7 @@ func newViewerReconnect(parent context.Context, g *game, url, room string, secre
 				case <-attempt.Done():
 					err = attempt.Err()
 				case <-next.peer.Done():
-					err = errors.New("重連在收到畫面前結束")
+					err = endedBeforePicture(next.peer.DisconnectReason())
 				case <-next.ready:
 					if attempt.Err() == nil && next.peer.Connected() {
 						connected = next
@@ -84,6 +85,23 @@ func newViewerReconnect(parent context.Context, g *game, url, room string, secre
 	return r
 }
 
+// endedBeforePicture 保留可直接顯示的原因。
+func endedBeforePicture(reason string) error {
+	if reason != "" {
+		return parentlink.Error(reason)
+	}
+	return errors.New("連線在收到畫面前結束")
+}
+
+// knownReason 返回可直接顯示的失敗原因；沒有時保留原本的斷線提示。
+func knownReason(err error) string {
+	var known parentlink.Error
+	if errors.As(err, &known) {
+		return string(known)
+	}
+	return ""
+}
+
 // 只由 UI 執行緒切換目前連線；舊連線資源已清理完成。
 func (g *game) updateReconnect() error {
 	r := g.reconnect
@@ -100,7 +118,7 @@ func (g *game) updateReconnect() error {
 	if !r.running {
 		g.mu.Lock()
 		g.displayKnown, g.displayPending = false, false
-		g.displayRequest = 0
+		g.displayRequest, g.skippedDisplay = 0, 0
 		g.agentViewID, g.displayedViewID = 0, 0
 		g.agentPaused, g.agentViewChanging = false, false
 		g.mu.Unlock()
@@ -110,13 +128,16 @@ func (g *game) updateReconnect() error {
 		g.enhancementSupported.Store(false)
 		g.pixelScroll.Store(false)
 		r.begin(g.connection)
-		emitUIEvent("reconnecting", "")
+		parentlink.Emit("reconnecting", "")
 	}
 	select {
 	case result := <-r.results:
 		r.running = false
 		if result.err != nil {
-			slog.Warn("背景重連三次失敗，關閉遠端視窗")
+			slog.Warn("背景重連三次失敗，關閉遠端視窗", "error", result.err)
+			if reason := knownReason(result.err); reason != "" {
+				parentlink.Emit("disconnected", reason) // 取代原本的斷線提示，例如遠端正由另一台裝置連線中。
+			}
 			return ebiten.Termination
 		}
 		g.mu.Lock()
@@ -136,7 +157,7 @@ func (g *game) updateReconnect() error {
 		g.ml.reset()
 		g.interpolation.reset()
 		ebiten.SetWindowTitle(g.windowTitle)
-		emitUIEvent("reconnected", "")
+		parentlink.Emit("reconnected", "")
 	default:
 	}
 	return nil

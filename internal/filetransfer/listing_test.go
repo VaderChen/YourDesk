@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -14,16 +15,17 @@ func TestListingFoldersFirstAndHiddenAcrossPages(t *testing.T) {
 	s, home := testSession(t)
 	// 刻意以反向順序建立，資料夾數超過一頁，檔名又排在資料夾之前。
 	want := []string{}
-	for i := 19; i >= 0; i-- {
-		if err := os.Mkdir(filepath.Join(home, fmt.Sprintf("Folder %02d", i)), 0700); err != nil {
+	folders := pageSize + 4
+	for i := folders - 1; i >= 0; i-- {
+		if err := os.Mkdir(filepath.Join(home, fmt.Sprintf("Folder %03d", i)), 0700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(home, fmt.Sprintf(".hidden-%02d", i)), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 20; i++ {
-		want = append(want, fmt.Sprintf("Folder %02d", i))
+	for i := range folders {
+		want = append(want, fmt.Sprintf("Folder %03d", i))
 	}
 	for _, name := range []string{"Zulu.txt", "Bravo.txt", "alpha.txt"} {
 		if err := os.WriteFile(filepath.Join(home, name), nil, 0600); err != nil {
@@ -48,7 +50,7 @@ func TestListingFoldersFirstAndHiddenAcrossPages(t *testing.T) {
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("清單順序或隱藏過濾不符：%v", names)
 	}
-	if out := mustCall(t, s, "list", map[string]any{"offset": 24}).(listResult); len(out.Entries) != 0 || out.NextOffset != -1 {
+	if out := mustCall(t, s, "list", map[string]any{"offset": len(want) + 1}).(listResult); len(out.Entries) != 0 || out.NextOffset != -1 {
 		t.Fatalf("清單結尾不符：%+v", out)
 	}
 }
@@ -110,5 +112,33 @@ func TestListingOrdinaryNamesAcrossPages(t *testing.T) {
 	}
 	if len(seen) != len(want) {
 		t.Fatalf("正常名稱漏列：找到 %v，預期 %v", seen, want)
+	}
+}
+
+// 使用者每次「顯示更多」只取得一頁；一般檔名應盡量放滿單次回覆，長檔名則不可超過上限。
+func TestListingFillsReply(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		pages int // 0 表示不限頁數。
+	}{
+		{"IMG_%04d.jpg", 80, 1},
+		{"%04d" + strings.Repeat("&", 200), 40, 0}, // 每個 & 在 JSON 中佔 6 個位元組。
+	} {
+		s, home := testSession(t)
+		for i := range tc.count {
+			if err := os.WriteFile(filepath.Join(home, fmt.Sprintf(tc.name, i)), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pages, total := 0, 0
+		for offset := 0; offset != -1; pages++ {
+			out := mustCall(t, s, "list", map[string]any{"offset": offset}).(listResult) // 一併檢查回覆大小。
+			total += len(out.Entries)
+			offset = out.NextOffset
+		}
+		if total != tc.count || tc.pages != 0 && pages != tc.pages {
+			t.Errorf("%s：分 %d 頁列出 %d 項，應為 %d 項", tc.name, pages, total, tc.count)
+		}
 	}
 }

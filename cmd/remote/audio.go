@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"time"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/remoteaudio"
 )
 
@@ -39,7 +40,7 @@ func (c *viewerConnection) startAudio(ctx context.Context, g *game) {
 	report := func(message string) {
 		slog.Warn("遠端聲音", "error", message)
 		nativeShowInputNotice("遠端聲音：" + message)
-		emitUIEvent("audio-error", "遠端聲音："+message)
+		parentlink.Emit("audio-error", "遠端聲音："+message)
 	}
 	c.workers.Add(1)
 	go func() {
@@ -89,7 +90,16 @@ func (c *viewerConnection) startAudio(ctx context.Context, g *game) {
 			}
 		}
 		var muted bool
+		// 接通前不計時：連線較慢時會誤判對方不支援，整個工作階段都沒有聲音。
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.peer.Done():
+			return
+		case <-c.peer.Opened():
+		}
 		started := time.Now()
+		var automaticAt time.Time // 詢問失敗後，下次嘗試的時間。
 		for {
 			select {
 			case <-ctx.Done():
@@ -119,15 +129,16 @@ func (c *viewerConnection) startAudio(ctx context.Context, g *game) {
 				muted = false
 			}
 			if s.Codec == "auto" {
-				if s.Enabled && !automaticTried && (c.peer.SupportsCommand("audio.capabilities") || time.Since(started) > 5*time.Second) {
-					automaticTried = true
+				if supported := c.peer.SupportsCommand("audio.capabilities"); s.Enabled && !automaticTried && (supported && !time.Now().Before(automaticAt) || !supported && time.Since(started) > 5*time.Second) {
 					var err error
-					if !c.peer.SupportsCommand("audio.capabilities") {
+					if !supported { // 公告可能因掉包而較晚收到，之後仍會詢問。
 						err = fmt.Errorf("對方尚未支援自動聲音編碼，請更新對方的 YourDesk。")
 					} else {
 						var source []remoteaudio.Capability
 						reply, callErr := c.peer.CallCommand(ctx, "audio.capabilities")
 						err = callErr
+						automaticTried = err == nil
+						automaticAt = time.Now().Add(5 * time.Second)
 						if err == nil {
 							err = json.Unmarshal(reply.Result, &source)
 						}
@@ -135,7 +146,7 @@ func (c *viewerConnection) startAudio(ctx context.Context, g *game) {
 							automaticCodec, err = remoteaudio.AutomaticCodec(source, remoteaudio.CachedCapabilities())
 						}
 					}
-					if err != nil && ctx.Err() == nil {
+					if err != nil && ctx.Err() == nil && err.Error() != lastError {
 						lastError = err.Error()
 						report(lastError)
 					}

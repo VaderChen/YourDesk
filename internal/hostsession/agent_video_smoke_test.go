@@ -110,7 +110,7 @@ func agentVideoHelperSmoke(t *testing.T, legacy bool) {
 					if e == nil {
 						seq++
 						bounds := state.Region.Bounds(source.Bounds())
-						_ = peer.SendFrameLimited(c, p2p.Frame{ViewID: state.ViewID, Sequence: seq, Display: 0, Width: uint32(bounds.Dx()), Height: uint32(bounds.Dy()), Keyframe: true, JPEG: payload}, 12000000)
+						_ = peer.SendFrameLimited(c, p2p.Frame{ViewID: state.ViewID, Sequence: seq, Display: 0, Width: uint32(bounds.Dx()), Height: uint32(bounds.Dy()), Keyframe: true, JPEG: payload}, func() int { return 12_000_000 })
 					}
 				}
 				v.gate.Unlock()

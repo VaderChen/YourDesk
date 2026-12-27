@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -131,3 +132,19 @@ func runShell(ctx context.Context, in Shell) (any, error) {
 }
 
 func openDirectory(root *os.Root, name string) (*os.File, error) { return root.Open(name) }
+
+const oemCodePage = 1 // CP_OEMCP：主控台程式的預設編碼，繁體中文為 950。
+
+func decodeLegacy(line []byte) string { return decodeCodePage(oemCodePage, line) }
+
+func decodeCodePage(page uint32, data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	wide := make([]uint16, len(data)) // UTF-16 的單位數不會多於位元組數。
+	n, err := windows.MultiByteToWideChar(page, 0, &data[0], int32(len(data)), &wide[0], int32(len(wide)))
+	if err != nil {
+		return string(data)
+	}
+	return string(utf16.Decode(wide[:n]))
+}

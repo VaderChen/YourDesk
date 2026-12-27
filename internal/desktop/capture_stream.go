@@ -16,6 +16,14 @@ type LiveCapturer interface {
 	Close()
 }
 
+// DisplayID 傳回螢幕的識別名稱，螢幕增減或更換主螢幕後不變；無法辨識時為空字串。
+func DisplayID(capturer LiveCapturer, display int) string {
+	if value, ok := capturer.(interface{ DisplayID(int) string }); ok {
+		return value.DisplayID(display)
+	}
+	return ""
+}
+
 // Snapshot 向系統重新取得目前畫面。擷取器有自己的取樣方式時優先使用，
 // 讓靜止畫面與持續擷取的影格保持相同的格式與顏色。
 func Snapshot(capturer LiveCapturer, display int) (image.Image, error) {

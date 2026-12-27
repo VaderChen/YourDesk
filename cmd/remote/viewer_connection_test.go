@@ -61,3 +61,12 @@ func TestViewerShutdownStopsWaitingWithoutFreeingBusyDecoder(t *testing.T) {
 		}
 	})
 }
+
+func TestCanAnnounce(t *testing.T) {
+	if canAnnounce(nil, true) {
+		t.Fatal("探測期間不應公告空的清單，被控端會因此改用 JPEG")
+	}
+	if !canAnnounce(nil, false) || !canAnnounce([]byte{1}, true) {
+		t.Fatal("只接受 JPEG，或已確認部分格式時，應立即公告")
+	}
+}

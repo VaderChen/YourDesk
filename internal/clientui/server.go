@@ -25,17 +25,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"yourdesk/internal/authlog"
-	"yourdesk/internal/childprocess"
-	"yourdesk/internal/remoteaudio"
-
 	"yourdesk/internal/agentremote"
+	"yourdesk/internal/authlog"
+	"yourdesk/internal/awake"
+	"yourdesk/internal/childprocess"
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/deviceid"
 	"yourdesk/internal/diagnostics"
 	"yourdesk/internal/frameinterp"
 	"yourdesk/internal/hardwareprobe"
 	"yourdesk/internal/hostguard"
 	"yourdesk/internal/prelogin"
+	"yourdesk/internal/remoteaudio"
 	"yourdesk/internal/security"
 	"yourdesk/internal/settingsfile"
 	"yourdesk/internal/signaling"
@@ -73,6 +74,7 @@ type process struct {
 	mcpOwned                     bool
 	mcpVisible                   bool
 	agentPending                 map[string]chan agentremote.Response
+	fileSlots                    *fileSlots           // 傳檔連線的操作名額，第一次操作時建立。
 	patientSince                 map[string]time.Time // 可撐過網路中斷的操作的開始時間，用來提示目前正在等待。
 	passwordProof                string
 	diagnostic                   *diagnosticRun
@@ -167,6 +169,7 @@ type server struct {
 	startupNotices                        []string // 啟動時設定檔損壞的說明；只在啟動時寫入。
 	hostConflict                          *hostguard.Owner
 	hostConflictPreflight                 bool
+	transferAwake                         awake.Lease // 傳檔期間防止這台電腦休眠。
 }
 
 func Run(ctx context.Context, options Options) error {
@@ -628,7 +631,11 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		if request.Terminal {
 			args = append(args, "-terminal")
 		}
-		if err := s.start("quick", "", s.viewerBinary(), args); err != nil {
+		binary := s.viewerBinary()
+		if request.Terminal {
+			binary, args = s.commandSession(args)
+		}
+		if err := s.start("quick", "", binary, args); err != nil {
 			fail(w, err)
 			return
 		}
@@ -741,6 +748,9 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Files {
 			args = append(args, "-file-transfer")
+		}
+		if request.Terminal || request.Files {
+			binary, args = s.commandSession(args)
 		}
 		if request.Diagnostics {
 			args = append(args, "-diagnostic")
@@ -857,7 +867,9 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 		return err
 	}
 	if p.stdin != nil {
-		p.stdin = newProcessInput(p.stdin)
+		input := newProcessInput(p.stdin)
+		p.stdin = input
+		go p.endWhenStalled(input, processStallGrace)
 	}
 	s.children[key] = p
 	s.trayChange()
@@ -1190,6 +1202,11 @@ func (s *server) keepHostRunning(ctx context.Context) {
 		case <-timer.C:
 		}
 	}
+}
+
+// commandSession 改由本執行檔建立命令列與檔案連線，不必載入遠端畫面的繪圖引擎。
+func (s *server) commandSession(args []string) (string, []string) {
+	return s.executable, append([]string{commandsession.Argument}, args...)
 }
 
 func (s *server) viewerBinary() string {

@@ -168,12 +168,12 @@ func TestWriteFailureRetainsUnconfirmedCleanup(t *testing.T) {
 
 func TestUploadDecodeBufferBoundary(t *testing.T) {
 	s, home := testSession(t)
-	id := startUpload(t, s, "upload", ChunkSize)
+	id := startUpload(t, s, "upload", maxBlock)
 	for _, data := range []string{
-		base64.StdEncoding.EncodeToString(make([]byte, ChunkSize+1)),
-		// The largest admitted encoded length can decode to ChunkSize+2 bytes.
-		strings.Repeat("A", base64.StdEncoding.EncodedLen(ChunkSize)),
-		strings.Repeat("A", base64.StdEncoding.EncodedLen(ChunkSize)-1) + "!",
+		base64.StdEncoding.EncodeToString(make([]byte, maxBlock+1)),
+		// The largest admitted encoded length can decode to maxBlock+2 bytes.
+		strings.Repeat("A", base64.StdEncoding.EncodedLen(maxBlock)),
+		strings.Repeat("A", base64.StdEncoding.EncodedLen(maxBlock)-1) + "!",
 	} {
 		if _, err := call(s, "write", map[string]any{"id": id, "offset": 0, "data": data}); err == nil {
 			t.Fatal("invalid or oversized decoded chunk accepted")
@@ -182,7 +182,7 @@ func TestUploadDecodeBufferBoundary(t *testing.T) {
 			t.Fatal("rejected chunk advanced the offset")
 		}
 	}
-	want := bytes.Repeat([]byte{0x73}, ChunkSize)
+	want := bytes.Repeat([]byte{0x73}, maxBlock)
 	writeChunk(t, s, id, 0, want)
 	mustCall(t, s, "commit", map[string]string{"id": id})
 	got, err := os.ReadFile(filepath.Join(home, "upload"))

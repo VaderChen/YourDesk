@@ -27,12 +27,14 @@ type Sync struct {
 	pull              *pullState
 	remotePull        atomic.Bool
 	pasteTransfer     *pasteTransferJob
+	pasting           atomic.Int32 // 正在等待內容送達才能貼上的工作數。
 	sendProgress      atomic.Uint64
 	remoteDirectories atomic.Bool
 	mu                sync.Mutex
 	nativeMu          sync.Mutex
 	transferGate      chan struct{}
-	peer              *p2p.Peer
+	board             board
+	peer              link
 	ctx               context.Context
 	clipCtx           context.Context
 	generation        uint64
@@ -44,8 +46,8 @@ type Sync struct {
 	legacyRemote      atomic.Bool
 	started           time.Time
 	observed          int64
-	retryPending      bool
-	retryAfter        time.Time
+	order             order
+	viewer            bool // 連線端；建立後不再變更。
 	packets           chan []byte
 	sent              int64
 	sentValid         bool
@@ -53,8 +55,20 @@ type Sync struct {
 	acks              map[string]chan error
 }
 
-func New() *Sync {
-	return &Sync{pull: newPullState(), packets: make(chan []byte, 256), observed: nativeRevision(), transferGate: make(chan struct{}, 1), keys: newInputQueue(), acks: make(map[string]chan error), held: make(map[string]p2p.Control)}
+// New 建立被控端的同步。
+func New() *Sync { return newSync(systemBoard{}) }
+
+// NewViewer 建立連線端的同步；只有連線端會按下貼上。
+func NewViewer() *Sync {
+	s := New()
+	s.viewer = true
+	return s
+}
+
+func newSync(b board) *Sync {
+	s := &Sync{pull: newPullState(), packets: make(chan []byte, 256), board: b, observed: b.revision(), transferGate: make(chan struct{}, 1), keys: newInputQueue(), acks: make(map[string]chan error), held: make(map[string]p2p.Control)}
+	s.order.start(s.observed)
+	return s
 }
 
 func newInputQueue() *eventqueue.Queue[keyJob] {
@@ -66,6 +80,10 @@ func newInputQueue() *eventqueue.Queue[keyJob] {
 // Run 僅在工作階段驗證完成後啟動；剪貼簿通道失敗不關閉操作通道。
 func (s *Sync) Run(ctx context.Context, peer *p2p.Peer) {
 	removeLeftovers()
+	s.run(ctx, peer)
+}
+
+func (s *Sync) run(ctx context.Context, peer link) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	clipCtx, cancelClip := context.WithCancel(ctx)
@@ -78,8 +96,9 @@ func (s *Sync) Run(ctx context.Context, peer *p2p.Peer) {
 	s.mu.Unlock()
 	// 以實際建立連線時的剪貼簿作為基準，握手期間的舊內容不主動覆寫對方。
 	s.nativeMu.Lock()
-	s.observed = nativeRevision()
+	s.observed = s.board.revision()
 	s.sentValid = false
+	s.order.start(s.observed)
 	s.nativeMu.Unlock()
 	var wg sync.WaitGroup
 	for _, worker := range []func(context.Context){s.routePackets, s.receive, s.pullWorker, s.pullWorker, s.pullWorker, s.pullWorker} {
@@ -119,8 +138,11 @@ func (s *Sync) watch(ctx context.Context) {
 		s.reapPull()
 		if time.Since(lastHello) > time.Second {
 			if s.peer.ClipboardReady() && s.clipCtx.Err() == nil {
+				s.nativeMu.Lock()
+				clock := s.order.clock()
+				s.nativeMu.Unlock()
 				helloCtx, cancel := context.WithTimeout(ctx, time.Second)
-				_ = s.sendPacket(helloCtx, packet{Type: "hello", Version: 1, Directories: true, Pull: nativePullSupported()})
+				_ = s.sendPacket(helloCtx, packet{Type: "hello", Version: 1, Directories: true, Pull: nativePullSupported(), Clock: clock})
 				cancel()
 			}
 			if !s.newChannelReady() {
@@ -291,7 +313,7 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 			s.pasteCancel = cancel
 			s.mu.Unlock()
 			var err error
-			if !copied || nativeRevision() != copyRevision {
+			if !copied || s.board.revision() != copyRevision {
 				err = s.waitPasteTransfer(pasteCtx)
 			}
 
@@ -327,7 +349,7 @@ func (s *Sync) keyboardWithSender(ctx context.Context, send func(p2p.Control) er
 		}
 		s.mu.Unlock()
 		if job.copyIntent {
-			copyRevision = nativeRevision()
+			copyRevision = s.board.revision()
 		}
 		err := send(c)
 		if job.copyIntent {

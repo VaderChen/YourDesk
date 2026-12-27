@@ -62,8 +62,11 @@ func available(format uintptr) bool {
 func readGlobal(format uintptr, limit uintptr) ([]byte, error) {
 	h, _, _ := getData.Call(format)
 	size, _, _ := globalSize.Call(h)
-	if h == 0 || size == 0 || size > limit {
+	if h == 0 || size == 0 {
 		return nil, fmt.Errorf("剪貼簿資料大小無效")
+	}
+	if size > limit {
+		return nil, contentError{fmt.Errorf("剪貼簿內容過大")}
 	}
 	ptr, _, _ := globalLock.Call(h)
 	if ptr == 0 {
@@ -87,8 +90,11 @@ func readNativeContent(textOnly bool) (content, error) {
 	if available(15) {
 		h, _, _ := getData.Call(15)
 		count, _, _ := dragQueryFile.Call(h, 0xffffffff, 0, 0)
-		if count == 0 || count > MaxFiles {
-			return content{}, fmt.Errorf("剪貼簿檔案數量超過限制")
+		if count == 0 {
+			return content{}, fmt.Errorf("無法讀取剪貼簿檔案清單")
+		}
+		if count > MaxFiles {
+			return content{}, contentError{fmt.Errorf("剪貼簿檔案數量超過限制")}
 		}
 		paths := make([]string, 0, count)
 		for i := uintptr(0); i < count; i++ {
@@ -114,7 +120,7 @@ func readNativeContent(textOnly bool) (content, error) {
 		}
 		img, err := decodeDIB(data)
 		if err != nil {
-			return content{}, err
+			return content{}, contentError{err}
 		}
 		var output bytes.Buffer
 		if err = png.Encode(&output, img); err != nil {

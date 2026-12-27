@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -25,13 +24,16 @@ import (
 	"yourdesk/internal/branding"
 	"yourdesk/internal/buildinfo"
 	"yourdesk/internal/clipboard"
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/framepool"
 	"yourdesk/internal/idleclose"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/rawkey"
 	"yourdesk/internal/signaling"
 	"yourdesk/internal/streamconfig"
+	"yourdesk/internal/video"
 )
 
 type game struct {
@@ -92,6 +94,8 @@ type game struct {
 	quality                         int
 	qualitySize                     [2]int
 	qualityChangedAt, qualitySentAt time.Time
+	hiddenSince, agentUsedAt        time.Time
+	unwatchedSent                   bool // 最近一次送出的設定是否為看不到視窗時的設定。
 	qualitySent                     int
 
 	uiEvents, firstPresented       bool
@@ -99,6 +103,7 @@ type game struct {
 	displayRequest                 uint64
 	display, displayCount          int
 	displayKnown, displayPending   bool
+	skippedDisplay                 int // 尚未收到切換通知就略過的影格，其螢幕編號加 1；0 表示沒有。
 	frameDisplay, displayedDisplay int
 
 	mode                         viewMode
@@ -177,14 +182,18 @@ func (g *game) Update() (err error) {
 				g.disconnected = true
 				g.releaseRawKeys("遠端連線已結束")
 				g.clipboard.CancelKeys("遠端連線已結束")
-				emitUIEvent("disconnected", g.peer.DisconnectReason())
+				parentlink.Emit("disconnected", g.peer.DisconnectReason())
 				ebiten.SetWindowTitle(g.windowTitle + " · ⏹")
 			}
 			if time.Since(g.disconnectedChecked) > time.Second {
 				refreshViewerLanguage("")
 				g.disconnectedChecked = time.Now()
 			}
-			if viewerAutoReconnect.Load() || (g.reconnect != nil && g.reconnect.running) {
+			reconnecting := g.reconnect != nil && g.reconnect.running
+			if !reconnecting && !g.firstPresented && g.peer.Refused() {
+				return ebiten.Termination // 主介面正在等候第一張畫面，結束後立即顯示原因。
+			}
+			if viewerAutoReconnect.Load() || reconnecting {
 				if action := g.windowShortcut(false); action != 0 {
 					return g.executeWindowShortcut(action)
 				}
@@ -543,7 +552,7 @@ func (g *game) exitWhenAsked(quit <-chan struct{}) {
 func (g *game) announceFirstFrame() {
 	if g.uiEvents && !g.firstPresented {
 		g.firstPresented = true
-		emitUIEvent("frame", "")
+		parentlink.Emit("frame", "")
 	}
 }
 
@@ -555,7 +564,6 @@ func (g *game) Layout(outW, outH int) (int, int) {
 func main() {
 	authlog.Start(buildinfo.Current(), "viewer")
 	defer nativeCloseTitlebar()
-	framepool.LimitGarbage()
 	signalURL := flag.String("signal", "wss://127.0.0.1:8080/ws", "rendezvous WebSocket URL")
 	name := flag.String("name", "", "遠端顯示 顯示名稱")
 	room := flag.String("room", "", "pairing room")
@@ -593,26 +601,23 @@ func main() {
 	if *filesMode && (*terminalMode || *backgroundDiagnostic) {
 		fatal(fmt.Errorf("檔案傳輸不能與其他連線模式同時啟用"))
 	}
-	if *filesMode {
-		if err := runCommandSession(*signalURL, *room, peertransport.Mode(*transport), true); err != nil {
+	// 主介面改由主程式的執行檔負責這兩種連線；此處供更新前仍在執行的舊版主介面使用。
+	if *filesMode || *terminalMode {
+		if err := commandsession.Run(*signalURL, *room, peertransport.Mode(*transport), *filesMode); err != nil {
 			fatal(err)
 		}
 		return
 	}
-	if *terminalMode {
-		if err := runTerminal(*signalURL, *room, peertransport.Mode(*transport)); err != nil {
-			fatal(err)
-		}
-		return
-	}
+	framepool.LimitGarbage()
 	if *backgroundDiagnostic {
 		if err := runBackgroundDiagnostic(*signalURL, *room, *codec, peertransport.Mode(*transport)); err != nil {
 			fatal(err)
 		}
 		return
 	}
-	passwords := newPasswordInput()
-	secret, err := passwords.read(context.Background(), false)
+	passwords := parentlink.NewInput()
+	passwords.ProbeFPS = probeFPS
+	secret, err := passwords.Read(context.Background(), false)
 	if err != nil {
 		fatal(err)
 	}
@@ -621,11 +626,15 @@ func main() {
 	connected := make(chan struct{})
 	go func() {
 		select {
-		case <-passwords.quit:
+		case <-passwords.Quit:
 			stop()
 		case <-connected:
 		}
 	}()
+	// 撥號期間先偵測可解碼的格式，通道開啟時就能立即公告。
+	if !softwareCodecOnly(*codec) {
+		video.StartDecodeProbe()
+	}
 	var sig *signaling.Client
 	if address, direct := signaling.DirectAddress(*room); direct {
 		sig, err = signaling.DialDirect(ctx, address, secret)
@@ -637,7 +646,7 @@ func main() {
 	}
 	defer sig.Close()
 	if *interactiveAuth {
-		resolve := passwords.resolver()
+		resolve := passwords.Resolver()
 		sig.ResolveSecret = func(ctx context.Context) ([]byte, error) {
 			value, err := resolve(ctx)
 			if err == nil {
@@ -661,7 +670,7 @@ func main() {
 	if enhancer != nil {
 		defer enhancer.Close()
 	}
-	g := &game{agentViewChanging: *mcpPaused, agentHeadless: *mcpHidden, agentRequests: passwords.agent, rawHeld: make(map[int]rawkey.Event), quality: 1, qualitySent: -1, uiEvents: *interactiveAuth, clipboard: clipboard.New(), scaler: scaler, ml: ml, enhancer: enhancer, lastButtons: make(map[ebiten.MouseButton]bool), lastKeys: make(map[ebiten.Key]bool), controlEnabled: true}
+	g := &game{agentViewChanging: *mcpPaused, agentHeadless: *mcpHidden, agentRequests: passwords.Requests, rawHeld: make(map[int]rawkey.Event), quality: 1, qualitySent: -1, uiEvents: *interactiveAuth, clipboard: clipboard.NewViewer(), scaler: scaler, ml: ml, enhancer: enhancer, lastButtons: make(map[ebiten.MouseButton]bool), lastKeys: make(map[ebiten.Key]bool), controlEnabled: true}
 	defer g.interpolation.reset()
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, 90*time.Second)
 	defer cancelHandshake()
@@ -683,8 +692,8 @@ func main() {
 	g.clipboard = connection.clipboard
 	g.mu.Unlock()
 	close(connected)
-	go g.exitWhenAsked(passwords.quit)
-	emitUIEvent("authenticated", "")
+	go g.exitWhenAsked(passwords.Quit)
+	parentlink.Emit("authenticated", "")
 	defer func() {
 		g.mu.RLock()
 		connection := g.connection
@@ -721,7 +730,7 @@ func main() {
 			return
 		}
 		if g.agentPaused {
-			emitUIEvent("agent-ready", "")
+			parentlink.Emit("agent-ready", "")
 		}
 	}
 	if *mcpHidden && !g.runAgentHidden(ctx) {
@@ -749,46 +758,15 @@ func main() {
 		fatal(err)
 	}
 }
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// userError 的內容已是可直接顯示的說明，介面有對應的翻譯。
-type userError string
-
-func (e userError) Error() string { return string(e) }
-
-func failureMessage(err error, tailcat bool) string {
-	var known userError
-	if errors.As(err, &known) {
-		return string(known)
-	}
-	message := "遠端連線失敗，請確認遠端 Client 與網路狀態後再試。"
-	if strings.Contains(err.Error(), "時間超出") {
-		message = "遠端握手資料已過期，請重新啟動遠端 Client，並確認雙方系統時間正確。"
-	} else if strings.Contains(err.Error(), "deadline exceeded") {
-		message = "等待遠端握手逾時；Client 已註冊，但尚未完成連線。請更新或重新啟動遠端 Client 後再試。"
-	} else if strings.Contains(err.Error(), "signaling") || strings.Contains(err.Error(), "IP 直連") {
-		message = "無法完成連線服務握手，請檢查網路與遠端 Client 狀態。"
-	}
-	// 只在本次連線選用 Tailcat 時提供相容性提醒，不直接判定失敗原因。
-	if tailcat {
-		message += " 對方可能尚未支援 Tailcat，請更新對方的 YourDesk，或關閉 Tailcat 後重試。"
-	}
-	return message
-}
 
 func fatal(err error) {
-	if quitRequested.Load() {
+	if parentlink.QuitRequested() {
 		clipboard.ReleaseOffers()
 		os.Exit(0)
 	}
 	mode := flag.Lookup("transport")
-	message := failureMessage(err, mode != nil && mode.Value.String() == string(peertransport.Tailcat))
-	emitUIEvent("error", message)
+	message := parentlink.Message(err, mode != nil && mode.Value.String() == string(peertransport.Tailcat))
+	parentlink.Emit("error", message)
 	fmt.Fprintln(os.Stderr, "yourdesk-remote:", err)
 	clipboard.ReleaseOffers()
 	os.Exit(1)

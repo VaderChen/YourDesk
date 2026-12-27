@@ -9,7 +9,7 @@ import (
 
 // 進入 遠端顯示 時修飾鍵可能已按住，依事件快照補齊遠端狀態。
 // 保留來源修飾鍵狀態；跨平台修飾鍵映射由注入層處理。
-func reconcileRawModifiers(event rawkey.Event, held map[string]rawkey.Event) {
+func reconcileRawModifiers(controller input.Controller, event rawkey.Event, held map[string]rawkey.Event) {
 	name := rawkey.Name(event.Platform, event.Code)
 	for _, modifier := range []struct {
 		bit         uint64
@@ -29,14 +29,14 @@ func reconcileRawModifiers(event rawkey.Event, held map[string]rawkey.Event) {
 				key.Down = false
 				key.Repeat = false
 				key.Modifiers = event.Modifiers
-				_ = injectRawKey(key, held)
+				_ = injectRawKey(controller, key, held)
 				delete(held, id)
 			}
 		}
 		if !present && event.Modifiers&modifier.bit != 0 {
 			if code, ok := rawkey.Code(event.Platform, modifier.left); ok {
 				key := rawkey.Event{DisableMapping: event.DisableMapping, Platform: event.Platform, Code: code, Modifiers: event.Modifiers, Down: true}
-				if injectRawKey(key, held) == nil {
+				if injectRawKey(controller, key, held) == nil {
 					held[fmt.Sprintf("%s/%d", key.Platform, key.Code)] = key
 				}
 			}
@@ -45,7 +45,7 @@ func reconcileRawModifiers(event rawkey.Event, held map[string]rawkey.Event) {
 }
 
 // 多個來源鍵可能對應同一個遠端修飾鍵，最後一個來源鍵放開才放開遠端鍵。
-func injectRawKey(event rawkey.Event, held map[string]rawkey.Event) error {
+func injectRawKey(controller input.Controller, event rawkey.Event, held map[string]rawkey.Event) error {
 	if event.Platform != runtime.GOOS {
 		target, err := rawkey.TranslateEvent(event, runtime.GOOS)
 		if err != nil {
@@ -64,5 +64,5 @@ func injectRawKey(event rawkey.Event, held map[string]rawkey.Event) error {
 			}
 		}
 	}
-	return (input.Native{}).RawKey(event)
+	return controller.RawKey(event)
 }

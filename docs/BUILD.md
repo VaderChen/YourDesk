@@ -223,6 +223,10 @@ macOS DMG 使用 ULMO（LZMA）壓縮，支援範圍涵蓋產品要求的 macOS 
 
 本輪保留編解碼、AI 模型、第三方授權、精確來源封存與重建腳本；未刪除功能。已完成映像校驗與內容比對、版號注入一致性，以及 FFmpeg／TurboJPEG 顯示區域 和管理介面 Smoke。體積比較映像只用於驗證，尚未重新簽章、公證或發布正式套件。
 
+### 第三方授權
+
+建置時由 `scripts/go_licenses.py` 依各平台實際編入的 Go 模組產生 `ThirdPartyLicenses/Go-modules-LICENSES.txt`；模組缺少授權檔時停止建置。Android 的同名檔案位於 `android/app/src/main/assets/third_party/go-modules`，由 `android_release.py build` 更新並納入版本控制；更新相依套件後若未重新產生，`scripts/test_go_licenses.py` 會失敗。
+
 ### Windows Portable 發行政策
 
 目前 Windows x64／ARM64 公開下載均使用 `-portable.zip`。首次安裝請完整解壓後執行 `YourDesk.exe`。新版 APP 偵測更新後會下載、驗證 GitHub 雜湊與套件清單／架構，退出後備份、解壓替換並重新啟動；失敗時嘗試還原，保留使用者額外檔案。已啟用的登入前服務沿用服務更新交接。舊 APP／舊服務尚不支援 Portable 協定時，第一次升級需手動處理。ZIP 內的 Windows EXE 仍未簽章。

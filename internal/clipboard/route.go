@@ -33,7 +33,9 @@ func (s *Sync) routePackets(ctx context.Context) {
 						s.mu.Unlock()
 						if ack != nil {
 							var err error
-							if m.Error != "" {
+							if m.Newer {
+								err = errRemoteNewer
+							} else if m.Error != "" {
 								err = fmt.Errorf("接收端：%s", m.Error)
 							}
 							select {

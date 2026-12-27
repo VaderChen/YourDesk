@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"yourdesk/internal/parentlink"
 )
 
 type viewMode int
@@ -75,7 +76,7 @@ func (g *game) updateToolbar() (bool, error) {
 		}
 		switch action {
 		case 18:
-			emitUIEvent("remote-audio-toggle", "")
+			parentlink.Emit("remote-audio-toggle", "")
 		case 56:
 			g.showVirtualKeyboard()
 			return true, nil

@@ -66,7 +66,12 @@ func testNativeFrameStream(t *testing.T, w, h int) {
 					t.Fatal(err)
 				}
 				encoder.Close()
-				img, err := DecodeIntra(wire, streams[i])
+				decoder, err := newIntraDecoder(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				img, err := decoder.Decode(streams[i])
+				_ = decoder.Close()
 				if err != nil {
 					t.Fatal(err)
 				}

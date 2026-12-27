@@ -4,6 +4,8 @@ const YourDeskFiles = (() => {
   const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096;
   // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢；每次要求最多合併 4 塊，才能用滿被控端的 16 塊。
   const WINDOW = 16, REQUESTS = 5, BATCH = 4;
+  // 被控端允許時，每塊可放大到此大小；編碼後仍在單次指令的上限內。
+  const MAX_CHUNK = 11 * 1024;
   // 不超過此大小的檔案可同時傳送數個；總量不超過單一檔案原本可用的 16 塊。
   const SMALL = 4 * CHUNK;
   // 同時傳送的小檔案合計約需的上傳時間（毫秒）。超過時會拖慢同一條網路上的鍵鼠與影像。
@@ -92,22 +94,38 @@ const YourDeskFiles = (() => {
   function writeWindow(out) {
     return Number.isSafeInteger(out.window) && out.window > 1 ? Math.min(WINDOW,out.window) : 1;
   }
-  // 依回覆時間調整在途區塊數，規則與下載的 blockWindow 相同。回覆時間明顯高於最低值代表資料已在途中排隊，
+  function writeChunk(out) {
+    return Number.isSafeInteger(out.block) && out.block > CHUNK ? Math.min(MAX_CHUNK,out.block) : CHUNK;
+  }
+  // 依回覆時間調整在途資料量，規則與下載的 blockWindow 相同。回覆時間明顯高於最低值代表資料已在途中排隊，
   // 再增加只會拖慢同一條網路上的影像。首次排隊前每次確認加一，之後每輪加一；每輪最多縮小一次。
-  function blockWindow(limit) {
-    let size = Math.min(limit,2), fastest = Infinity, queued = false, hold = 0, confirmed = 0;
+  // 用滿 limit 塊而被控端允許較大的區塊時，改為放大每一塊；整輪最快的回覆也比最低值慢 10 毫秒以上就縮小。
+  function blockWindow(limit, chunk = CHUNK) {
+    const most = Math.floor(limit * chunk / CHUNK);
+    let size = Math.min(limit,2), fastest = Infinity, round = Infinity, queued = false, hold = 0, confirmed = 0;
+    const requests = () => Math.min(limit,size);
+    const shrink = least => {hold = requests(); size = Math.max(least,size >> 1); queued = true; confirmed = 0; round = Infinity;};
     return {
-      size:() => size,
+      size:requests,
+      length:() => Math.max(CHUNK,Math.floor(size * CHUNK / limit / 1024) * 1024),
       observe(elapsed, blocks) {
         hold = Math.max(0,hold - blocks);
         // 單獨送出的區塊沒有自己造成的排隊；仍然偏慢表示路徑已改變，須逐步上調基準，否則會一直停在一塊。
         fastest = Math.min(elapsed,size === 1 && !hold ? fastest * 1.25 + 1 : fastest);
         if (elapsed > 1.5 * fastest + 60) {
-          if (!hold) {hold = size; size = Math.max(1,size >> 1); queued = true; confirmed = 0;}
+          if (!hold) shrink(1);
           return;
         }
-        confirmed += blocks;
-        if (!queued || confirmed >= size) {size = Math.min(limit,size + 1); confirmed = 0;}
+        if (size < limit) {
+          confirmed += blocks;
+          if (!queued || confirmed >= size) {size++; confirmed = 0;}
+          return;
+        }
+        if (hold || most <= limit) return;
+        round = Math.min(round,elapsed);
+        if ((confirmed += blocks) < limit) return;
+        if (round <= fastest + 10) {size = Math.min(most,size + (queued ? 1 : 4)); confirmed = 0; round = Infinity;}
+        else shrink(limit);
       },
     };
   }
@@ -128,10 +146,12 @@ const YourDeskFiles = (() => {
       fits:(count, bytes) => count < lanes.size() && (cost ? bytes * cost <= SHARED_TIME : bytes <= SMALL),
     };
   }
+  // 傳檔時每秒需編碼數百次；較新的系統元件內建編碼，舊系統沿用原本的寫法。
+  const base64 = bytes => typeof bytes.toBase64 === 'function' ? bytes.toBase64() : btoa(String.fromCharCode(...bytes));
   // 多塊同時送出，但只依檔案順序確認；record.offset 永遠是連續且已確認的位置。
   // 任何情況都等在途區塊有結果才返回，呼叫端接著取消或續傳時不會與舊寫入交錯。
   async function writeBlocks(item, record, call, progress, check) {
-    const window = blockWindow(record.window), pending = [];
+    const window = blockWindow(record.window,record.chunk), pending = [];
     let next = record.offset, flying = 0;
     // 依序讀檔並在送出前確認狀態；暫停後不會留下缺少前一塊的寫入，讓被控端空等。
     const read = async (offset, size) => {
@@ -141,8 +161,9 @@ const YourDeskFiles = (() => {
       return bytes;
     };
     // 新版被控端接受提前抵達的區塊，由本機伺服器把一次要求拆成多塊同時送出。
-    const send = async (offset, bytes) => {
-      const started = Date.now(), out = await call(record.window > 1 ? 'writes' : 'write',{id:record.id,offset,data:btoa(String.fromCharCode(...bytes))});
+    const send = async (offset, bytes, block) => {
+      const params = {id:record.id,offset,data:base64(bytes)};
+      const started = Date.now(), out = await (record.window > 1 ? call('writes',{...params,block}) : call('write',params));
       if (out.nextOffset !== offset + bytes.length) throw new FileError('invalidReply');
       return {end:out.nextOffset,elapsed:Date.now() - started};
     };
@@ -156,7 +177,7 @@ const YourDeskFiles = (() => {
         while (flying < window.size() && pending.length < REQUESTS && next < item.size) {
           // 在途數量少時一次只送一塊，慢速網路仍可逐塊調整；小檔案一次送完，同時傳送數個時不會用盡瀏覽器連線。
           const blocks = item.size <= SMALL ? Math.min(BATCH,record.window) : Math.min(BATCH,Math.ceil(window.size() / (REQUESTS - 1)),window.size() - flying);
-          const bytes = await read(next,blocks * CHUNK), reply = send(next,bytes); reply.catch(()=>{});
+          const block = window.length(), bytes = await read(next,blocks * block), reply = send(next,bytes,block); reply.catch(()=>{});
           pending.push({blocks,reply}); flying += blocks; next += bytes.length;
         }
         await confirm();
@@ -190,7 +211,7 @@ const YourDeskFiles = (() => {
     }
     if (record.acknowledged) {
       const out = confirmed(await call('resume',{id:record.id,token:record.token,path:item.path,size:item.size}),item.size);
-      record.offset = out.nextOffset; record.window = writeWindow(out); progress(record.offset,item.size);
+      record.offset = out.nextOffset; record.window = writeWindow(out); record.chunk = writeChunk(out); progress(record.offset,item.size);
       if (out.state === 'complete') {record.complete = true; return;}
       check();
     } else {
@@ -199,7 +220,7 @@ const YourDeskFiles = (() => {
       const out = confirmed(await call('begin',{path:item.path,size:item.size,token:record.token}),item.size);
       if (out.id !== record.id || out.resumeToken !== record.token) throw new FileError('invalidReply');
       record.acknowledged = true;
-      record.offset = out.nextOffset; record.window = writeWindow(out); progress(record.offset,item.size);
+      record.offset = out.nextOffset; record.window = writeWindow(out); record.chunk = writeChunk(out); progress(record.offset,item.size);
       if (out.state === 'complete') {record.complete = true; return;}
       check();
     }

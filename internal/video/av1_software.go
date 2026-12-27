@@ -22,7 +22,7 @@ func newSoftwareAV1Encoder() (IntraEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &softwareAV1Encoder{encoder: e, fps: 30, keyframes: keyframeSchedule{interval: 1, restarted: time.Now()}}, nil
+	return &softwareAV1Encoder{encoder: e, fps: 30, keyframes: keyframeSchedule{interval: 1}}, nil
 }
 func (e *softwareAV1Encoder) Backend() string { return "FFmpeg / libaom AV1 CPU" }
 func (e *softwareAV1Encoder) SetRate(rate, fps int) {
@@ -39,8 +39,13 @@ func (e *softwareAV1Encoder) SetKeyframeInterval(gop int) {
 func (e *softwareAV1Encoder) RequestKeyframe() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.keyframes.restart(time.Now())
+	e.keyframes.request()
 	return true
+}
+func (e *softwareAV1Encoder) SetStill(still bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.keyframes.still = still
 }
 func (e *softwareAV1Encoder) Close() error {
 	e.mu.Lock()

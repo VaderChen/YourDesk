@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"yourdesk/internal/awake"
 )
 
 const pullReadSize = 256 * 1024
@@ -57,6 +59,7 @@ type pullResult struct {
 type pullOffer struct {
 	last     atomic.Int64
 	revision int64
+	stamp    int64
 	id       string
 	entries  []pullEntry
 	s        *Sync
@@ -108,7 +111,7 @@ func (s *Sync) closePull() {
 		v.close()
 	}
 }
-func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) error {
+func (s *Sync) offerFiles(ctx context.Context, revision, stamp int64, paths []string, awaited func() bool) error {
 	p := s.pull
 	p.Lock()
 	snap := p.snapshots[p.current]
@@ -139,8 +142,11 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	var err error
 	if snap == nil {
 		created, err := prepareTree(ctx, paths, func() { s.sendProgress.Add(1) })
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			return err
+			return snapshotError{err}
 		}
 		keep := false
 		defer func() {
@@ -151,13 +157,13 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 		snap = created
 		snap.id, snap.revision, snap.last = pullID(), revision, time.Now()
 		if err := validatePullEntries(snap.entries); err != nil {
-			return err
+			return contentError{err}
 		}
 		if len(snap.entries) == 0 {
-			return errors.New("剪貼簿快照沒有項目")
+			return contentError{errors.New("剪貼簿快照沒有項目")}
 		}
 		s.nativeMu.Lock()
-		changed := nativeRevision() != revision
+		changed := s.board.revision() != revision
 		s.nativeMu.Unlock()
 		if changed {
 			return errors.New("快照建立期間已複製其他內容，請重新複製")
@@ -174,7 +180,7 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	s.mu.Unlock()
 	traceClipboard("offer-send", snap.id, map[string]any{"entries": len(snap.entries)})
 	defer func() { s.mu.Lock(); delete(s.acks, snap.id); s.mu.Unlock() }()
-	if err = s.sendPacket(ctx, packet{Type: "offer-start", ID: snap.id}); err != nil {
+	if err = s.sendPacket(ctx, packet{Type: "offer-start", ID: snap.id, Stamp: stamp}); err != nil {
 		return err
 	}
 	for _, entry := range snap.entries {
@@ -186,16 +192,14 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	if err = s.sendPacket(ctx, packet{Type: "offer-end", ID: snap.id}); err != nil {
 		return err
 	}
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	select {
-	case err = <-ack:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errors.New("遠端公布可貼上項目逾時")
-	}
-	if err != nil {
+	if err = waitClipboardAck(ctx, ack, "files", func() error {
+		s.nativeMu.Lock()
+		defer s.nativeMu.Unlock()
+		if !awaited() && s.board.revision() != revision {
+			return errSourceChanged
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	p.Lock()
@@ -204,6 +208,10 @@ func (s *Sync) offerFiles(ctx context.Context, revision int64, paths []string) e
 	slog.Info("剪貼簿快照已就緒，等待真正貼上", "項目", len(snap.entries), "快照", snap.id)
 	return nil
 }
+
+// transferAwake 防止貼上大型檔案時任一端的電腦休眠；遠端桌面的連線端平時不處理。
+var transferAwake = new(awake.Lease)
+
 func (o *pullOffer) read(index int, offset int64, out []byte) (int, error) {
 	n, _, err := o.fetch(index, offset, out)
 	return n, err
@@ -228,6 +236,7 @@ func (o *pullOffer) fetch(index int, offset int64, out []byte) (int, time.Durati
 	if n == 0 {
 		return 0, 0, nil
 	}
+	transferAwake.Touch("clipboard transfer")
 	if offset == 0 && n <= smallFile && int64(n) == o.entries[index].Size {
 		return o.readSmall(index, out[:n])
 	}
@@ -299,9 +308,9 @@ func (s *Sync) handlePull(ctx context.Context, m packet) bool {
 			return true
 		}
 		s.nativeMu.Lock()
-		revision := nativeRevision()
+		revision := s.board.revision()
 		s.nativeMu.Unlock()
-		s.pull.receiving = &pullOffer{id: m.ID, s: s, revision: revision}
+		s.pull.receiving = &pullOffer{id: m.ID, s: s, revision: revision, stamp: m.Stamp}
 		traceClipboard("offer-received", m.ID, map[string]any{"revision": revision})
 		return true
 	case "offer-entry":
@@ -331,24 +340,22 @@ func (s *Sync) handlePull(ctx context.Context, m packet) bool {
 		}
 		s.pull.Unlock()
 		if err == nil {
-			s.nativeMu.Lock()
-			if nativeRevision() != o.revision {
-				err = errors.New("本機已複製新內容，不覆寫剪貼簿")
+			if o.revision, err = s.awaitOrder(ctx, o.stamp, o.revision); err != nil {
 				traceClipboard("offer-rejected", o.id, map[string]any{"reason": "local-clipboard-changed"})
 			} else {
 				traceClipboard("publish-start", o.id, nil)
-				err = nativePublishOffer(o)
+				err = s.board.publish(o)
 				traceClipboard("publish-finished", o.id, map[string]any{"success": err == nil})
+				if err == nil {
+					s.adoptLocked(o.stamp, content{Kind: "files"})
+				}
+				s.nativeMu.Unlock()
 			}
-			if err == nil {
-				s.observed = nativeRevision()
-				s.sent = s.observed
-				s.sentValid = true
-			}
-			s.nativeMu.Unlock()
 		}
 		reply := packet{Type: "ack", ID: m.ID}
-		if err != nil {
+		if errors.Is(err, errRemoteNewer) {
+			reply.Newer = true
+		} else if err != nil {
 			reply.Error = err.Error()
 			slog.Warn("無法公布遠端貼上項目", "error", err)
 		} else {
@@ -403,6 +410,7 @@ func (s *Sync) servePull(parent context.Context, m packet) {
 				slog.Info("開始依貼上要求傳輸快照內容", "快照", m.Offer, "項目", m.Index)
 			}
 			v.last = time.Now()
+			transferAwake.Touch("clipboard transfer")
 			data = make([]byte, m.Length)
 			_, err = v.readAt(e, data, m.Offset)
 		}

@@ -55,7 +55,7 @@ func DialDirect(ctx context.Context, address string, secret []byte) (*Client, er
 					return errors.New("直連缺少 TLS 憑證")
 				}
 				cert := state.PeerCertificates[0]
-				if time.Now().Before(cert.NotBefore) || time.Now().After(cert.NotAfter) {
+				if !certificateCurrent(cert, time.Now()) {
 					return errors.New("直連 TLS 憑證已失效")
 				}
 				return cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature)
@@ -78,11 +78,13 @@ func DialDirect(ctx context.Context, address string, secret []byte) (*Client, er
 	defer cancel()
 	defer transport.CloseIdleConnections()
 	var conn *websocket.Conn
+	var clock peerClock
 	for {
 		var response *http.Response
 		var err error
 		conn, response, err = websocket.Dial(dialCtx, "wss://"+address+"/direct", &websocket.DialOptions{HTTPClient: httpClient})
 		if err == nil {
+			clock = measureClock(response.Header)
 			break
 		}
 		if response != nil && response.Body != nil {
@@ -101,7 +103,7 @@ func DialDirect(ctx context.Context, address string, secret []byte) (*Client, er
 		case <-timer.C:
 		}
 	}
-	client := &Client{conn: conn, room: "direct", role: RoleViewer, secret: secret, binding: binding}
+	client := &Client{conn: conn, room: "direct", role: RoleViewer, secret: secret, binding: binding, clock: clock}
 	if err := client.Send(ctx, KindJoin, nil); err != nil {
 		conn.CloseNow()
 		return nil, err

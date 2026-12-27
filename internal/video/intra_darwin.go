@@ -76,8 +76,13 @@ func (e *nativeIntraEncoder) SetKeyframeInterval(n int) {
 func (e *nativeIntraEncoder) RequestKeyframe() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.keyframes.restart(time.Now())
+	e.keyframes.request()
 	return true
+}
+func (e *nativeIntraEncoder) SetStill(still bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.keyframes.still = still
 }
 func (e *nativeIntraEncoder) SetRate(bitsPerSecond, fps int) {
 	e.mu.Lock()
@@ -120,7 +125,7 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 			return nil, fmt.Errorf("VideoToolbox 建立硬體編碼器失敗：%d", status)
 		}
 		e.sequence = 0
-		e.keyframes.restart(time.Now())
+		e.keyframes.request()
 		e.width, e.height = pw, ph
 		e.appliedBitrate, e.appliedFPS, e.appliedQuality = 0, 0, 0
 	}
@@ -193,16 +198,6 @@ func (e *nativeIntraEncoder) releaseConverted() {
 	}
 }
 
-func DecodeIntra(codec WireCodec, payload []byte) (image.Image, error) {
-	d, err := newIntraDecoder(codec)
-	if err != nil {
-		return nil, err
-	}
-	defer d.Close()
-	img, err := d.Decode(payload)
-	return img, err
-}
-
 type platformDecoder struct {
 	native C.yd_decoder
 	codec  WireCodec
@@ -247,20 +242,6 @@ func (d *platformDecoder) Decode(payload []byte) (image.Image, error) {
 	im, mode, err := d.decode(payload)
 	d.mode = mode
 	return im, err
-}
-func decodeIntraStatus(codec WireCodec, payload []byte) (image.Image, string, error) {
-	if codec == WireAV1 {
-		d, err := newIntraDecoder(codec)
-		if err != nil {
-			return nil, "unknown", err
-		}
-		defer d.Close()
-		im, err := d.Decode(payload)
-		return im, "software", err
-	}
-	d := &platformDecoder{codec: codec}
-	defer d.Close()
-	return d.decode(payload)
 }
 func (d *platformDecoder) decode(payload []byte) (image.Image, string, error) {
 	codec := d.codec

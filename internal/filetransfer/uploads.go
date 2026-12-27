@@ -31,8 +31,8 @@ type transferHub struct {
 	now         func() time.Time
 	maintenance sync.Once
 	// Commands hold mu through decoding and the synchronous file write. The
-	// two extra bytes accommodate unpadded input before enforcing ChunkSize.
-	writeBuffer [ChunkSize + 2]byte
+	// two extra bytes accommodate unpadded input before enforcing maxBlock.
+	writeBuffer [maxBlock + 2]byte
 }
 
 type transferIdentity struct {
@@ -144,6 +144,9 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 	if _, err = r.Lstat(base); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("目的檔案已存在或無法存取；不會覆寫")
 	}
+	if err = EnsureSpace(r, in.Size); err != nil {
+		return nil, err
+	}
 	// 確認目的地可用後才回收，避免註定失敗的要求犧牲其他上傳。
 	if !s.reclaim(in.Size) {
 		return nil, errUploadQuota
@@ -160,7 +163,7 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 	s.uploads[id] = &upload{transferIdentity: transferIdentity{filesystem: s.filesystem != nil, owner: s, home: s.homeInfo, path: name, size: in.Size, tokenHash: sha256.Sum256([]byte(token))}, parent: r, file: f, stageInfo: stageInfo, temp: temp, name: base, touched: s.now()}
 	s.reserved += in.Size
 	keep = true
-	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0), "window": chunkWindow}, nil
+	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0), "window": chunkWindow, "block": maxBlock}, nil
 }
 
 func validResumeToken(token string) bool {
@@ -250,7 +253,7 @@ func (s *session) resume(raw json.RawMessage) (any, error) {
 	u.owner = s
 	u.touched = s.now()
 	u.detached = time.Time{}
-	return map[string]any{"state": "uploading", "nextOffset": u.offset, "window": chunkWindow}, nil
+	return map[string]any{"state": "uploading", "nextOffset": u.offset, "window": chunkWindow, "block": maxBlock}, nil
 }
 
 // awaitTurn 等待較早的區塊寫入。同時送出的區塊由不同 goroutine 處理，抵達順序不等於執行順序。
@@ -261,7 +264,7 @@ func (s *session) awaitTurn(ctx context.Context, id string, offset int64) (*uplo
 		if u == nil || u.owner != s {
 			return nil, errors.New("傳輸不存在、未續接或已逾時")
 		}
-		if offset <= u.offset || offset-u.offset > chunkWindow*ChunkSize {
+		if offset <= u.offset || offset-u.offset > chunkWindow*maxBlock {
 			return u, nil
 		}
 		if u.changed == nil {
@@ -295,7 +298,7 @@ func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := decode(raw, &in); err != nil {
 		return nil, err
 	}
-	if len(in.ID) != 32 || len(in.Data) > base64.StdEncoding.EncodedLen(ChunkSize) {
+	if len(in.ID) != 32 || len(in.Data) > base64.StdEncoding.EncodedLen(maxBlock) {
 		return nil, errors.New("傳輸資料無效或過大")
 	}
 	u := s.uploads[in.ID]
@@ -309,13 +312,16 @@ func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
 		}
 	}
 	n, err := base64.StdEncoding.Strict().Decode(s.writeBuffer[:], []byte(in.Data))
-	if err != nil || n < 1 || n > ChunkSize || in.Offset != u.offset || int64(n) > u.size-u.offset {
+	if err != nil || n < 1 || n > maxBlock || in.Offset != u.offset || int64(n) > u.size-u.offset {
 		return nil, errors.New("傳輸資料或連續位移無效")
 	}
 	written, err := u.file.Write(s.writeBuffer[:n])
 	if err != nil || written != n {
 		if cleanupErr := s.removeUpload(in.ID); cleanupErr != nil {
 			return nil, errors.New("寫入失敗，暫存尚未清理；請重試取消此上傳")
+		}
+		if NoSpace(err) {
+			return nil, ErrNoSpace
 		}
 		return nil, errors.New("寫入失敗，已取消此上傳")
 	}
@@ -549,6 +555,7 @@ func (s *session) detach() {
 			c.owner = nil
 		}
 	}
+	s.closeSources()
 	s.root.Close()
 }
 
@@ -562,6 +569,7 @@ func (s *session) close() {
 	}
 	s.closed = true
 	s.cancelAllLocked()
+	s.closeSources()
 	s.root.Close()
 }
 

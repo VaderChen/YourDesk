@@ -57,6 +57,7 @@ func (c *packetCounts) record(n, capacity int, err error, write bool) {
 
 type diagnosticUDP struct {
 	transport.UDPConn
+	send   boundedSender
 	number uint64
 	mu     sync.Mutex
 	tx, rx packetCounts
@@ -162,7 +163,7 @@ func (d *diagnosticUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, a, e
 }
 func (d *diagnosticUDP) WriteTo(b []byte, a net.Addr) (int, error) {
-	n, e := d.UDPConn.WriteTo(b, a)
+	n, e := d.send.writeTo(d.UDPConn, b, a)
 	if n > 0 {
 		diagnosticUDPSent.Add(uint64(n))
 	}

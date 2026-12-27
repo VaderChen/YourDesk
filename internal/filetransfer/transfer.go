@@ -22,12 +22,15 @@ import (
 )
 
 const (
-	ChunkSize           = 4096
+	ChunkSize = 4096
+	// 單次讀寫的上限；編碼後仍在指令參數與回覆的 16 KiB 以內。由 stat、begin 與 resume 告知連線端，
+	// 舊版連線端維持 4 KiB。
+	maxBlock            = 11 * 1024
 	MaxFileSize   int64 = 2 << 30
 	maxUploads          = 4
 	maxPathBytes        = 1024
 	maxNameBytes        = 255
-	pageSize            = 16
+	pageSize            = 100 // 一般檔名會先達到單次回覆的大小上限。
 	maxListOffset       = 100000
 	uploadIdle          = 24 * time.Hour
 	// 斷線超過此時間的上傳仍可續傳，但額度不足時會讓給新的上傳。續傳憑證只存在
@@ -46,6 +49,7 @@ type Entry struct {
 	Size        int64  `json:"size"`
 	Modified    string `json:"modified"`
 	Root        bool   `json:"root,omitempty"`
+	Block       int    `json:"block,omitempty"` // 單次讀取的上限；只在 stat 回覆檔案時提供。
 }
 
 type listResult struct {
@@ -63,7 +67,10 @@ type session struct {
 	allowed    func() bool
 	alive      func() bool
 	filesystem *filesystemScope
+	sources    map[string]*sourceFile // 下載中的來源檔；以要求的路徑為鍵。
 }
+
+var errSourceChanged = errors.New("來源檔案已變更，請重新傳輸")
 
 // Available reports whether this interactive account may offer file transfers.
 func Available() bool {
@@ -151,7 +158,7 @@ func decode(raw json.RawMessage, out any) error {
 	if len(raw) == 0 {
 		raw = []byte("{}")
 	}
-	if len(raw) > 8192 {
+	if len(raw) > 16384 {
 		return errors.New("參數過大")
 	}
 	if !utf8.Valid(raw) || len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '{' {
@@ -320,7 +327,11 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 		if !info.IsDir() && !info.Mode().IsRegular() {
 			return nil, errors.New("僅支援一般檔案與目錄")
 		}
-		return entry(name, info), nil
+		out := entry(name, info)
+		if !out.Directory {
+			out.Block = maxBlock
+		}
+		return out, nil
 	case "read":
 		return s.read(ctx, raw)
 	case "begin":
@@ -348,6 +359,7 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 		}
 		return map[string]bool{"ok": true}, nil
 	case "remove":
+		s.closeSources() // Windows 上仍開啟的檔案會使刪除延後完成。
 		return s.remove(ctx, raw)
 	default:
 		return nil, errors.New("不支援的檔案傳輸指令")
@@ -417,35 +429,12 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (any, error) {
 	if in.Length == 0 {
 		in.Length = ChunkSize
 	}
-	if in.Length < 1 || in.Length > ChunkSize || in.Offset < 0 || in.Offset > in.Size || in.Size < 0 || in.Size > MaxFileSize || in.Modified == "" {
+	if in.Length < 1 || in.Length > maxBlock || in.Offset < 0 || in.Offset > in.Size || in.Size < 0 || in.Size > MaxFileSize || in.Modified == "" {
 		return nil, errors.New("讀取大小、位移或版本無效")
 	}
-	r, base, err := s.parent(in.Path)
+	f, err := s.source(in.Path, in.Size, in.Modified)
 	if err != nil {
 		return nil, err
-	}
-	defer r.Close()
-	before, err := r.Lstat(base)
-	if err != nil {
-		return nil, err
-	}
-	if !before.Mode().IsRegular() {
-		return nil, errors.New("僅支援一般檔案")
-	}
-	f, err := openRegular(r, base)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	valid := func(info os.FileInfo) bool {
-		return info.Mode().IsRegular() && os.SameFile(before, info) && info.Size() == in.Size && info.ModTime().UTC().Format(time.RFC3339Nano) == in.Modified
-	}
-	if !valid(info) {
-		return nil, errors.New("來源檔案已變更，請重新傳輸")
 	}
 	data := make([]byte, min(int64(in.Length), in.Size-in.Offset))
 	n, err := f.ReadAt(data, in.Offset)
@@ -455,12 +444,10 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	after, err := f.Stat()
-	if err != nil {
+	if ok, err := f.matches(in.Size, in.Modified); err != nil {
 		return nil, err
-	}
-	if !valid(after) || int64(n) != int64(len(data)) {
-		return nil, errors.New("來源檔案已變更，請重新傳輸")
+	} else if !ok || n != len(data) {
+		return nil, errSourceChanged
 	}
 	return map[string]any{"data": base64.StdEncoding.EncodeToString(data[:n]), "bytes": n, "nextOffset": in.Offset + int64(n), "eof": in.Offset+int64(n) == in.Size}, nil
 }

@@ -23,7 +23,7 @@
 | Linux x64／arm64 無 GUI Host | 編譯通過 |
 | Windows x64、Linux x64／arm64 Server | 編譯通過 |
 
-測試來源：`internal/terminal/smoke_test.go`、`cmd/remote/terminal_smoke_test.go`、`internal/clientui/presence_smoke_test.go`、`internal/signaling/host_binary_smoke_test.go`、`internal/runtimeenv/desktop_test.go`、`scripts/smoke-terminal-ui.cjs`。Server 測試位於其專案的 `internal/signaling/capabilities_test.go`。
+測試來源：`internal/terminal/smoke_test.go`、`internal/commandsession/smoke_test.go`、`internal/clientui/presence_smoke_test.go`、`internal/signaling/host_binary_smoke_test.go`、`internal/runtimeenv/desktop_test.go`、`scripts/smoke-terminal-ui.cjs`。Server 測試位於其專案的 `internal/signaling/capabilities_test.go`。
 
 尚未涵蓋 Windows ConPTY 執行、Linux 實機、跨機網路，以及完整正式 Client UI 到真實 Shell 的單一端到端測試；本輪分別驗證真實傳輸／Shell 與瀏覽器渲染。Server 修改尚未部署，GitHub 與 Release 未更新。
 

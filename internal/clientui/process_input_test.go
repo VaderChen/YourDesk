@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -63,10 +64,84 @@ func TestProcessInputBoundedAndCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("取消未解除等待")
 	}
+	input.Close()
 	waitProcessInput(t, input.stopped)
 	if len(input.queue) != 0 {
 		t.Fatal("writer 結束仍保留訊息")
 	}
+}
+
+// 呼叫端取消（例如暫停下載）時，寫到一半的訊息必須寫完；關閉管線會讓整條連線結束。
+func TestProcessInputSurvivesCancelledWrite(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	input := newProcessInput(writer)
+	defer input.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- input.Send(ctx, []byte("cancelled\n")) }()
+	data := make([]byte, len("cancelled\nnext\n"))
+	if _, err := io.ReadFull(reader, data[:4]); err != nil { // 只讀取前半，寫入仍在進行。
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("取消錯誤：%v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消未解除等待")
+	}
+	next, err := input.enqueue(context.Background(), []byte("next\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(reader, data[4:]); err != nil {
+		t.Fatal("取消後管線被關閉：", err)
+	}
+	if err := <-next; err != nil || string(data) != "cancelled\nnext\n" {
+		t.Fatalf("取消後的內容不正確：%q %v", data, err)
+	}
+}
+
+// 子程序不再讀取時，管線須在期限後關閉；期限從開始寫入計算，等候期間不得提前關閉。
+func TestProcessInputClosesStalledPipe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		input := newProcessInput(newStalledProcessPipe())
+		if _, err := input.Write([]byte("stalled\n")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(processInputTimeout - time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-input.stopped:
+			t.Fatal("期限之前就關閉")
+		case <-input.stalled:
+			t.Fatal("期限之前就視為沒有回應")
+		default:
+		}
+		waiting, err := input.enqueue(context.Background(), []byte("waiting\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-input.stopped:
+		default:
+			t.Fatal("阻塞的管線沒有關閉")
+		}
+		select {
+		case <-input.stalled:
+		default:
+			t.Fatal("沒有通知子程序已無回應")
+		}
+		if err := <-waiting; err == nil {
+			t.Fatal("沒有寫出的訊息不得成功")
+		}
+	})
 }
 
 func TestProcessInputDeadlineUnblocksRealPipe(t *testing.T) {
@@ -159,6 +234,7 @@ func TestAgentPipeCancellationReleasesGlobalMutexAndPending(t *testing.T) {
 	input := p.stdin.(*processInput)
 	remaining := len(p.agentPending)
 	s.mu.Unlock()
+	input.Close()
 	waitProcessInput(t, input.stopped)
 	if remaining != 0 {
 		t.Fatalf("取消後仍有 %d 筆 pending", remaining)
@@ -191,15 +267,13 @@ func TestAgentPipeClosureFailsAlreadySentRequests(t *testing.T) {
 		}
 	}()
 	waitProcessInput(t, pipe.first)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	secondDone := make(chan struct{})
 	go func() {
 		defer close(secondDone)
-		_, _ = s.callRemoteAgent(ctx, mcpAction{Session: "viewer:test", Action: "show"})
+		_, _ = s.callRemoteAgent(context.Background(), mcpAction{Session: "viewer:test", Action: "show"})
 	}()
 	waitProcessInput(t, pipe.entered)
-	cancel()
+	pipe.Close() // 子程序已結束，寫入失敗。
 	waitProcessInput(t, secondDone)
 	waitProcessInput(t, firstDone)
 	s.mu.Lock()

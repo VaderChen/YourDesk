@@ -2,18 +2,15 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"image"
 	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"yourdesk/internal/diagnostics"
-	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/peertransport"
 	"yourdesk/internal/signaling"
 	"yourdesk/internal/streamconfig"
@@ -27,15 +24,20 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	passwords := newPasswordInput()
+	passwords := parentlink.NewInput()
+	passwords.ProbeFPS = probeFPS
 	go func() {
 		select {
-		case <-passwords.quit:
+		case <-passwords.Quit:
 			cancel()
 		case <-ctx.Done():
 		}
 	}()
-	secret, err := passwords.read(ctx, false)
+	softwareOnly := softwareCodecOnly(codec)
+	if !softwareOnly {
+		video.StartDecodeProbe()
+	}
+	secret, err := passwords.Read(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -49,61 +51,21 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 		return err
 	}
 	defer sig.Close()
-	sig.ResolveSecret = passwords.resolver()
+	sig.ResolveSecret = passwords.Resolver()
 	refreshViewerLanguage("")
 	jpeg, _ := video.NewJPEGDecoderForCodec(codec)
-	defer jpeg.Close()
-	var decoder video.DecodeSession
-	defer decoder.Close()
-	var stats viewerPipelineStats
+	decoder := newDiagnosticDecoder(jpeg)
+	defer decoder.close()
+	stats := &decoder.stats
+	var settings diagnosticSettings
 	var capabilities atomic.Pointer[streamconfig.Capabilities]
 	var applied atomic.Pointer[streamconfig.Result]
-	var failed atomic.Bool
 	var remoteVersion atomic.Value
-	var previous uint64
-	var display int
-	first := make(chan struct{}, 1)
-	worker := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, func(f p2p.Frame) {
-		started := time.Now()
-		defer func() { stats.decodeNanos.Add(uint64(time.Since(started))); stats.attempts.Add(1) }()
-		var img image.Image
-		var err error
-		if f.Codec == 0 {
-			decoder.Close()
-			previous = 0
-			img, err = jpeg.Decode(f.JPEG)
-		} else {
-			if previous != 0 && f.Display != display {
-				decoder.Close()
-				stats.gaps.Add(1)
-			} else if previous != 0 && f.Sequence != previous+1 {
-				decoder.Interrupt()
-				stats.gaps.Add(1)
-			}
-			previous, display = f.Sequence, f.Display
-			img, err = decoder.Decode(video.WireCodec(f.Codec), f.JPEG)
-			key, _ := video.IsKeyframe(video.WireCodec(f.Codec), f.JPEG)
-			if errors.Is(err, video.ErrNeedKeyframe) || (err != nil && !key) {
-				stats.waiting.Add(1)
-				return
-			}
-			if err != nil {
-				failed.Store(true)
-			}
-		}
-		if err != nil {
-			stats.failed.Add(1)
-			return
-		}
-		stats.decoded.Add(1)
-		framepool.Put(img)
-		select {
-		case first <- struct{}{}:
-		default:
-		}
-	})
+	worker := streampipeline.NewBurstConsumer(ctx, decodeBurstSlots, decodeBurstDelay, decoder.decode)
 	defer worker.Close()
-	peer, err := p2p.NewViewerWithTransport(ctx, sig, mode, func(f p2p.Frame) { stats.received.Add(1); stats.wire.Store(uint32(f.Codec)); worker.TrySubmit(f) }, func(c p2p.Control) {
+	// 隨回覆公告可接收的格式。沒有公告時，被控端會等待 0.5 秒並先送 JPEG，再以影片格式重送。
+	decodable := func() (p2p.VideoCapabilities, bool) { return decoder.announcement(softwareOnly) }
+	peer, err := p2p.NewDesktopViewer(ctx, sig, mode, decodable, func(f p2p.Frame) { decoder.receive(f, worker.TrySubmit) }, func(c p2p.Control) {
 		if c.Type == "desktop-unavailable" {
 			fatal(fmt.Errorf("此裝置沒有桌面環境，請改用命令列連線。"))
 			return
@@ -122,7 +84,14 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 		return err
 	}
 	defer func() { worker.Close(); peer.Close() }()
-	emitUIEvent("authenticated", "")
+	go decoder.recover(ctx, peer)
+	parentlink.Emit("authenticated", "")
+	announce := func() {
+		if capabilities, ok := decodable(); ok {
+			_ = peer.SendControl(capabilities.Control())
+		}
+	}
+	opened, probed := peer.Opened(), video.DecodeCapabilitiesReady()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	life := time.NewTimer(45 * time.Second)
@@ -136,30 +105,24 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-peer.Done():
-			return fmt.Errorf("背景診斷連線已中斷")
+			return endedBeforePicture(peer.DisconnectReason())
 		case <-life.C:
 			return nil
-		case <-first:
+		case <-decoder.first:
 			if !connected {
 				connected = true
-				emitUIEvent("frame", "")
+				parentlink.Emit("frame", "")
 			}
+		case <-opened:
+			opened = nil
+			announce()
+		case <-probed: // 剛確認可解碼的格式，不等下一秒才公告。
+			probed = nil
+			announce()
 		case <-ticker.C:
-			var advertised []byte
-			if codec != "software" && codec != "software-jpeg" {
-				advertised = video.ReceiverCodecs()
-			}
-			if failed.Load() {
-				advertised = nil
-			}
-			_ = peer.SendControl(p2p.Control{Type: "video-capabilities", Codecs: advertised, HardwareDecodeCodecs: video.ReceiverHardwareCodecs(advertised), KeyframeInterval: 10})
+			announce()
 			if cap := capabilities.Load(); cap != nil {
-				request := streamconfig.Compose("standard", 8192, 8192, false)
-				applySourceFPSLimit(&request, cap)
-				applyKeyframeInterval(&request, cap)
-				request.SessionID = cap.SessionID
-				request.Revision = 1
-				_ = peer.SendControl(p2p.Control{Type: "stream-config", StreamConfig: &request})
+				_ = peer.SendControl(p2p.Control{Type: "stream-config", StreamConfig: settings.next(cap)})
 			}
 			now := time.Now()
 			elapsed := now.Sub(at).Seconds()
@@ -178,11 +141,7 @@ func runBackgroundDiagnostic(url, room, codec string, mode peertransport.Mode) e
 			if result := applied.Load(); result != nil && result.Accepted {
 				sample.FPSLimit = result.Effective.FPS
 			}
-			data, _ := json.Marshal(struct {
-				Event  string             `json:"event"`
-				Sample diagnostics.Sample `json:"sample"`
-			}{"diagnostic-sample", sample})
-			fmt.Fprintln(os.Stdout, uiEventPrefix+string(data))
+			emitSample(sample)
 			at, lastBytes = now, receivedBytes
 			lastReceived, lastDecoded, lastErrors, lastGaps, lastNanos, lastAttempts = received, decoded, failures, gaps, nanos, attempts
 		}

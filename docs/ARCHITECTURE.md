@@ -204,7 +204,7 @@ Windows 透過共用 Media Foundation／D3D11 後端偵測 NVIDIA、Intel、AMD 
 
 Windows H.264 與 macOS H.264／HEVC 支援協商 GOP，預設間隔 10 張；GOP 1 用於逐張關鍵影格相容模式。macOS 與 AV1 軟體編碼在變動很少時延後重送，見[重送完整影格的規則](KEYFRAME-SCHEDULE-2026-12-25.md)。新版明確串流設定優先套用來源 FPS、目標碼率及 GOP；未協商的舊版沿用原畫質控制。品質控制或硬體編解碼失敗時可退回 JPEG。
 
-待機 Client 每分鐘更新中央服務的握手 offer，避免長時間開啟後超過五分鐘有效期限；遠端顯示 可略過舊 offer 等待更新。更新需包含來源 Client；原有時間與 HMAC 驗證保留。
+待機 Client 每分鐘更新中央服務的握手 offer，避免長時間開啟後超過五分鐘有效期限；遠端顯示 可略過舊 offer 等待更新。更新需包含來源 Client；原有時間與 HMAC 驗證保留。本機時鐘與連線服務相差 30 秒到 26 小時時，依服務回應的時間修正後再簽署與檢查，見[時鐘不準的電腦](STRUCTURE-REVIEW-2026-12-25.md#時鐘不準的電腦無法連線2026-12-27)。檢視端在路徑接通前若收到內容不同的 offer，會改用新的連線（`internal/p2p/newer_offer.go`）。
 
 編碼狀態泡泡採兩欄排列：`來源編碼： 硬體 · H.264`、`接收解碼： 硬體`，軟體路徑對應顯示軟體。Windows 啟動器、Client 子程序與 PowerShell 硬體識別查詢共用無主控台啟動設定，避免開啟 YourDesk.exe 時跳出 PowerShell。
 

@@ -136,7 +136,7 @@ func TestIdleConnectionRecoversTemporaryNetworkLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := &Peer{pc: pc, done: make(chan struct{})}
-		p.bindConnectionStates()
+		p.bindConnectionStates(pc)
 		t.Cleanup(func() { _ = p.Close() })
 		return p, network
 	}

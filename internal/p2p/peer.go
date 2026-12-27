@@ -95,9 +95,11 @@ type Control struct {
 }
 
 type Peer struct {
+	negotiation         negotiation
 	transportSamples    transportSampler
 	transportFlushed    chan struct{} // 只有虛擬傳輸使用；結束通知送出後關閉。
-	transportClosing    atomic.Bool
+	closeOnce           sync.Once
+	closeErr            error // 由 closeOnce 保護
 	clipboardFlow       clipboardFlowState
 	clipboardPacer      clipboardPacer // 由 clipboardWriteMu 保護
 	controlDispatchOnce sync.Once
@@ -119,6 +121,7 @@ type Peer struct {
 	screen              *webrtc.DataChannel
 	screenQueue         screenQueue
 	lossPause           lossPause // 只由影像的傳送工作者使用。
+	screenPacer         screenPacer
 	audioQueue          screenQueue
 	audioSent           time.Time // 最近一次送出聲音；以下三項由 audioWriteMu 保護。
 	audioResume         time.Time // 在此之前先保留聲音。
@@ -139,15 +142,20 @@ type Peer struct {
 	disconnectReason    string
 	done                chan struct{}
 	doneOnce            sync.Once
+	opened              chan struct{} // 控制通道開啟後關閉。
+	openOnce            sync.Once
 	setupOnce           sync.Once
 	controlSender       orderedControlSender
 	controlCongested    atomic.Bool
 	lastBusyMove        atomic.Int64
 }
 
+// 測試時清空，不連線到外部。
+var iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"}}}
+
 func config() webrtc.Configuration {
 	return webrtc.Configuration{
-		ICEServers:         []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"}}},
+		ICEServers:         iceServers,
 		ICETransportPolicy: webrtc.ICETransportPolicyAll,
 	}
 }
@@ -166,10 +174,10 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	if err != nil {
 		return nil, err
 	}
-	p := &Peer{pc: pc, done: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
+	p := &Peer{pc: pc, paths: paths, done: make(chan struct{}), opened: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.bindTransport(link, mode)
-	p.watchPath(paths)
-	p.bindConnectionStates()
+	p.watchPath(pc)
+	p.bindConnectionStates(pc)
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
@@ -183,16 +191,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 			p.mu.Unlock()
 			p.onMessage(dc, nil)
 		case ControlChannel:
-			p.mu.Lock()
-			p.control = dc
-			p.mu.Unlock()
-			dc.OnOpen(func() { p.flushControl(); p.announceCommands(); p.startLiveness() })
-			p.onMessage(dc, func(m webrtc.DataChannelMessage) {
-				var c Control
-				if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) && onControl != nil {
-					p.dispatchControl(c, onControl)
-				}
-			})
+			p.bindControl(dc, onControl)
 		}
 	})
 	// Host creates channels so their semantics are explicit on both peers.
@@ -201,7 +200,8 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		return nil, err
 	}
 	p.onMessage(p.screen, nil)
-	if p.control, err = pc.CreateDataChannel(ControlChannel, &webrtc.DataChannelInit{Ordered: boolPtr(true)}); err != nil {
+	control, err := pc.CreateDataChannel(ControlChannel, &webrtc.DataChannelInit{Ordered: boolPtr(true)})
+	if err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
@@ -218,14 +218,8 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	}
 	p.bindAudio(audio)
 	// This channel is created locally by the host, so OnDataChannel is not
-	// invoked for it. Bind the receive callback explicitly.
-	p.onMessage(p.control, func(m webrtc.DataChannelMessage) {
-		var c Control
-		if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) && onControl != nil {
-			p.dispatchControl(c, onControl)
-		}
-	})
-	p.control.OnOpen(func() { p.flushControl(); p.announceCommands(); p.startLiveness() })
+	// invoked for it. Bind the callbacks explicitly.
+	p.bindControl(control, onControl)
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		_ = pc.Close()
@@ -262,6 +256,9 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	}
 	reply, replied := directReply(waiting, signal, link != nil)
 	e, err := signal.OfferAndReceive(reply, description)
+	for err == nil && answersOther(e, description) {
+		e, err = signal.OfferAndReceive(reply, description) // 重新送出 offer，讓對端改用它。
+	}
 	replied()
 	stopWaiting(nil)
 	if err != nil {
@@ -302,11 +299,26 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 		_ = pc.Close()
 		return nil, err
 	}
-	if err := pc.SetRemoteDescription(answer.SessionDescription); err != nil {
+	if len(options) > 0 && options[0].Admit != nil {
+		if reason, err := options[0].Admit(p.FilesOnly()); err != nil {
+			_ = pc.Close()
+			refuse(signal, reason)
+			return nil, err
+		}
+	}
+	if answer.Video != nil && onControl != nil {
+		onControl(answer.Video.Control())
+	}
+	if err := remoteDescription(pc, answer.SessionDescription); err != nil {
 		_ = pc.Close()
 		return nil, err
 	}
-	if contended := signal.Contended(); contended != nil {
+	go hastenPath(pc, p.Done())
+	contended := signal.Contended()
+	if !signal.IsDirect() {
+		contended = p.watchContenders(signal, e)
+	}
+	if contended != nil {
 		go p.yieldWhenStale(contended)
 	}
 	return p, nil
@@ -316,22 +328,30 @@ func NewViewer(ctx context.Context, signal *signaling.Client, onFrame func(Frame
 	return NewViewerWithTransport(ctx, signal, peertransport.Native, onFrame, onControl...)
 }
 func NewViewerWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
-	return newViewerWithTransport(ctx, signal, mode, false, onFrame, onControl...)
+	return newViewerWithTransport(ctx, signal, mode, viewerOptions{}, onFrame, onControl...)
+}
+
+// NewDesktopViewer 另外在 answer 中附上可接收的影片格式。
+func NewDesktopViewer(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, video func() (VideoCapabilities, bool), onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
+	return newViewerWithTransport(ctx, signal, mode, viewerOptions{video: video}, onFrame, onControl...)
 }
 
 // NewFilesViewerWithTransport fails closed against older Hosts: silently
 // falling back to a desktop peer would capture and transmit their screen.
 func NewFilesViewerWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode) (*Peer, error) {
-	return newViewerWithTransport(ctx, signal, mode, true, nil)
+	return newViewerWithTransport(ctx, signal, mode, viewerOptions{filesOnly: true}, nil)
 }
 
-func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, filesOnly bool, onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
+var errFilesUnsupported = errors.New("對端不支援獨立檔案傳輸工作階段，請更新遠端程式")
+
+func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, options viewerOptions, onFrame func(Frame), onControl ...func(Control)) (*Peer, error) {
+	filesOnly := options.filesOnly
 	description, selected, err := receiveTransportDescription(ctx, signal, mode)
 	if err != nil {
 		return nil, err
 	}
 	if filesOnly && description.FilesVersion != 1 {
-		return nil, errors.New("對端不支援獨立檔案傳輸工作階段，請更新遠端程式")
+		return nil, errFilesUnsupported
 	}
 	mode = selected
 	transportAddress := ""
@@ -341,17 +361,65 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			return nil, err
 		}
 	}
-	paths := newPathFailover()
-	pc, link, err := newTransportPC(ctx, nil, signal, mode, false, transportAddress, paths)
-	if err != nil {
+	p := &Peer{paths: newPathFailover(), done: make(chan struct{}), opened: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
+	p.filesOnly.Store(filesOnly)
+	// connect 依 offer 建立連線並回覆。第一次以外，準備好回覆後才取代原本的連線。
+	connect := func(offer transportDescription, first bool) error {
+		pc, link, err := newTransportPC(ctx, nil, signal, mode, false, transportAddress, p.paths)
+		if err != nil {
+			return err
+		}
+		if first {
+			p.pc = pc
+			p.bindTransport(link, mode)
+		}
+		p.watchPath(pc)
+		p.bindConnectionStates(pc)
+		p.bindViewerChannels(pc, onFrame, onControl)
+		if err := prepareAnswer(ctx, pc, offer.SessionDescription); err != nil {
+			_ = pc.Close()
+			return err
+		}
+		if !first && !p.replace(pc) {
+			return pc.Close()
+		}
+		answer := transportDescription{SessionDescription: *pc.LocalDescription(), OfferHash: offerHash(offer.SDP)}
+		if filesOnly {
+			answer.FilesVersion = 1
+			answer.SessionMode = "files"
+		}
+		if mode != peertransport.Native {
+			answer.Transport = &transportOffer{Version: 1, Mode: mode}
+		}
+		if options.video != nil {
+			if capabilities, ok := options.video(); ok {
+				answer.Video = &capabilities
+			}
+		}
+		// 對端收到後可能在傳送完成前就已接通；這時訊號連線已釋放，傳送的錯誤不影響工作階段。
+		if err := signal.Send(ctx, signaling.KindAnswer, answer); err != nil && !p.reachedWith(pc) {
+			_ = pc.Close()
+			return err
+		}
+		return nil
+	}
+	if err := connect(description, true); err != nil {
 		return nil, err
 	}
-	p := &Peer{pc: pc, done: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
-	p.filesOnly.Store(filesOnly)
-	p.bindTransport(link, mode)
-	p.watchPath(paths)
-	p.bindConnectionStates()
+	var renegotiate func(transportDescription) error
+	if mode == peertransport.Native && !signal.IsDirect() { // 直連沒有保存的 offer。
+		renegotiate = func(offer transportDescription) error {
+			if filesOnly && offer.FilesVersion != 1 {
+				return errFilesUnsupported
+			}
+			return connect(offer, false)
+		}
+	}
+	p.followOffers(ctx, signal, description.SDP, renegotiate)
+	return p, nil
+}
 
+func (p *Peer) bindViewerChannels(pc *webrtc.PeerConnection, onFrame func(Frame), onControl []func(Control)) {
 	var assembler frameAssembler
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		switch dc.Label() {
@@ -364,7 +432,7 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			p.screen = dc
 			p.mu.Unlock()
 			p.onMessage(dc, func(m webrtc.DataChannelMessage) {
-				if filesOnly {
+				if p.FilesOnly() {
 					return
 				}
 				if f, ok := assembler.add(m.Data); ok && onFrame != nil {
@@ -372,64 +440,37 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 				}
 			})
 		case ControlChannel:
-			p.mu.Lock()
-			p.control = dc
-			p.mu.Unlock()
-			dc.OnOpen(func() { p.flushControl(); p.announceCommands(); p.startLiveness() })
-			p.onMessage(dc, func(m webrtc.DataChannelMessage) {
-				var c Control
-				if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) {
-					p.dispatchControl(c, func(c Control) {
-						for _, handler := range onControl {
-							if handler != nil {
-								handler(c)
-							}
-						}
-					})
+			p.bindControl(dc, func(c Control) {
+				for _, handler := range onControl {
+					if handler != nil {
+						handler(c)
+					}
 				}
 			})
 		}
 	})
-	offerRemote := description.SessionDescription
-	if err := rejectRelay(offerRemote.SDP); err != nil {
-		_ = pc.Close()
-		return nil, err
+}
+
+// prepareAnswer 套用 offer 並收集本機位址，完成後可由 LocalDescription 取得回覆。
+func prepareAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer webrtc.SessionDescription) error {
+	if err := rejectRelay(offer.SDP); err != nil {
+		return err
 	}
-	if err := pc.SetRemoteDescription(offerRemote); err != nil {
-		_ = pc.Close()
-		return nil, err
+	if err := remoteDescription(pc, offer); err != nil {
+		return err
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
 	gathered := watchGather(pc)
 	if err = pc.SetLocalDescription(answer); err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
 	if err = gathered.wait(ctx, viewerGatherLimit); err != nil {
-		_ = pc.Close()
-		return nil, err
+		return err
 	}
-	if err := rejectRelay(pc.LocalDescription().SDP); err != nil {
-		_ = pc.Close()
-		return nil, err
-	}
-	answerDescription := transportDescription{SessionDescription: *pc.LocalDescription()}
-	if filesOnly {
-		answerDescription.FilesVersion = 1
-		answerDescription.SessionMode = "files"
-	}
-	if mode != peertransport.Native {
-		answerDescription.Transport = &transportOffer{Version: 1, Mode: mode}
-	}
-	if err := signal.Send(ctx, signaling.KindAnswer, answerDescription); err != nil {
-		_ = pc.Close()
-		return nil, err
-	}
-	return p, nil
+	return rejectRelay(pc.LocalDescription().SDP)
 }
 
 var ErrFrameDropped = errors.New("畫面傳輸壅塞，影格已捨棄")
@@ -452,14 +493,11 @@ func (p *Peer) SendFrameChecked(f Frame) error {
 	})
 }
 
-// SendFrameLimited 依應用層位元率逐片傳送，包含影格標頭。
-// 每片先等待其傳輸預算與傳輸佇列排空，不累積閒置額度；控制與剪貼簿通道不共用此等待。
+// SendFrameLimited 依應用層位元率逐片傳送，包含影格標頭。每片重新取得上限，調整後立即生效。
+// 每片先等待其傳輸預算與傳輸佇列排空；控制與剪貼簿通道不共用此等待。
 // 佇列停滯超過 screenStallLimit 才回報 ErrFrameDropped。
 // 呼叫端須依影格順序由單一傳送工作者呼叫，以保留編碼參考關係。
-func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int) error {
-	if bitsPerSecond <= 0 {
-		return errors.New("影像流量上限必須大於零")
-	}
+func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, limit func() int) error {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
@@ -467,20 +505,13 @@ func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, bitsPerSecond int)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 向上取整，避免小分片計算截斷後超出預算。
-		ns := (int64(size)*8*int64(time.Second) + int64(bitsPerSecond) - 1) / int64(bitsPerSecond)
-		timer.Reset(time.Duration(ns))
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-p.Done():
-			return errors.New("連線已結束")
-		case <-timer.C:
-			if err := p.waitLossRecovery(ctx, dc); err != nil {
-				return err
-			}
-			return p.waitScreenWritable(ctx, dc)
+		if err := p.waitScreenPace(ctx, dc, size, limit(), timer); err != nil {
+			return err
 		}
+		if err := p.waitLossRecovery(ctx, dc); err != nil {
+			return err
+		}
+		return p.waitScreenWritable(ctx, dc)
 	})
 }
 
@@ -585,6 +616,38 @@ func (p *Peer) flushControl() {
 	}, func(b []byte) error { return p.sendData(dc, b) })
 }
 
+// bindControl 處理控制通道的開啟與訊息。
+func (p *Peer) bindControl(dc *webrtc.DataChannel, handle func(Control)) {
+	p.mu.Lock()
+	p.control = dc
+	p.mu.Unlock()
+	// 被控端建立的通道送出開啟訊息後就能傳送，不必等對端確認，少一次網路來回。
+	// 控制通道依序送達，對端必定先收到開啟訊息。對端建立的通道只有 OnOpen。
+	var announce sync.Once
+	ready := func() {
+		announce.Do(func() {
+			p.flushControl()
+			p.announceCommands()
+		})
+	}
+	dc.OnDial(ready)
+	dc.OnOpen(func() {
+		ready()
+		p.startLiveness()
+		p.openOnce.Do(func() { close(p.opened) })
+	})
+	p.onMessage(dc, func(m webrtc.DataChannelMessage) {
+		var c Control
+		if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) && handle != nil {
+			p.dispatchControl(c, handle)
+		}
+	})
+}
+
+// Opened 在控制通道開啟、可以收發訊息時關閉。建立 Peer 之後還要數次網路來回才會開啟；
+// 沒有開啟就結束的連線不會關閉它，須同時等待 Done。
+func (p *Peer) Opened() <-chan struct{} { return p.opened }
+
 // Done 在 P2P 工作階段失敗或結束時關閉，供上層統一處理生命週期。
 func (p *Peer) Done() <-chan struct{} { return p.done }
 func (p *Peer) markClosed()           { p.markClosedReason("") }
@@ -641,7 +704,7 @@ func (p *Peer) TrafficBytes() (sent, received uint64) {
 
 // RoundTripMS 只採用被選用的 ICE 連線；沒有有效量測時保留未知。
 func (p *Peer) RoundTripMS() *float64 {
-	for _, stat := range p.pc.GetStats() {
+	for _, stat := range p.rtc().GetStats() {
 		if pair, ok := stat.(webrtc.ICECandidatePairStats); ok && pair.Nominated && pair.State == webrtc.StatsICECandidatePairStateSucceeded && pair.CurrentRoundTripTime > 0 {
 			ms := pair.CurrentRoundTripTime * 1000
 			return &ms
@@ -651,4 +714,6 @@ func (p *Peer) RoundTripMS() *float64 {
 }
 
 // Connected 回報已建立的 P2P 連線，不把僅完成認證視為已連線。
-func (p *Peer) Connected() bool { return p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected }
+func (p *Peer) Connected() bool {
+	return p.rtc().ConnectionState() == webrtc.PeerConnectionStateConnected
+}

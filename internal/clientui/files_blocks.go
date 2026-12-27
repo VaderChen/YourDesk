@@ -9,19 +9,43 @@ import (
 )
 
 const (
-	downloadBlock  = 4096
-	downloadWindow = 16 // 與被控端公告的額度相同；較小的額度由轉送程序排隊。
+	downloadBlock    = 4096
+	downloadWindow   = 16 // 與被控端公告的額度相同；較小的額度由轉送程序排隊。
+	downloadMaxBlock = 11 * 1024
+	// 放大區塊時，自己造成的排隊延遲目標；同一條網路上的影像與輸入會一起延遲。
+	downloadExtraDelay = 10 * time.Millisecond
 )
 
-// blockWindow 依回覆時間調整同時要求的區塊數。回覆時間明顯高於最低值表示資料已在途中排隊，
+// blockWindow 依回覆時間調整在途資料量，以 4 KiB 為單位。回覆時間明顯高於最低值表示資料已在途中排隊，
 // 再增加不會更快，只會拖慢同一條網路上的影像與輸入。首次排隊前每塊加一以快速用滿頻寬，
 // 之後每輪加一；縮小前已送出的區塊仍會偏慢，每輪最多縮小一次。
+//
+// 已用滿 16 塊而對端允許較大的區塊時，改為放大每一塊。這時的資料量足以在較慢的網路上持續排隊，
+// 因此條件較嚴：整輪最快的一塊也比最低值慢，就視為排隊而縮小。
 type blockWindow struct {
 	size      int
+	limit     int // 對端允許的在途量；不超過 downloadWindow 時區塊維持 4 KiB。
 	base      time.Duration
-	queued    bool // 已遇過排隊，改為每輪增加。
-	hold      int  // 縮小前送出、尚未回覆的區塊數。
+	fastest   time.Duration // 放大區塊期間，本輪最短的回覆時間。
+	queued    bool          // 已遇過排隊，改為每輪增加。
+	hold      int           // 縮小前送出、尚未回覆的區塊數。
 	confirmed int
+}
+
+func newBlockWindow(block int64) blockWindow {
+	return blockWindow{size: 2, limit: int(max(downloadBlock, min(downloadMaxBlock, block)) * downloadWindow / downloadBlock)}
+}
+
+// requests 是可同時要求的區塊數，length 是每塊的大小。
+func (w *blockWindow) requests() int { return min(downloadWindow, w.size) }
+func (w *blockWindow) length() int64 {
+	return max(downloadBlock, int64(w.size)*downloadBlock/downloadWindow) &^ 1023
+}
+
+func (w *blockWindow) shrink(least int) {
+	w.hold = w.requests()
+	w.size = max(least, w.size/2)
+	w.queued, w.confirmed, w.fastest = true, 0, 0
 }
 
 func (w *blockWindow) observe(elapsed time.Duration) {
@@ -35,14 +59,33 @@ func (w *blockWindow) observe(elapsed time.Duration) {
 	}
 	if elapsed > w.base+w.base/2+60*time.Millisecond {
 		if w.hold == 0 {
-			w.hold = w.size
-			w.size = max(1, w.size/2)
-			w.queued, w.confirmed = true, 0
+			w.shrink(1)
 		}
 		return
 	}
-	if w.confirmed++; !w.queued || w.confirmed >= w.size {
-		w.size, w.confirmed = min(downloadWindow, w.size+1), 0
+	if w.size < downloadWindow {
+		if w.confirmed++; !w.queued || w.confirmed >= w.size {
+			w.size, w.confirmed = w.size+1, 0
+		}
+		return
+	}
+	if w.hold > 0 || w.limit <= downloadWindow {
+		return
+	}
+	if w.fastest == 0 || elapsed < w.fastest {
+		w.fastest = elapsed
+	}
+	if w.confirmed++; w.confirmed < downloadWindow {
+		return
+	}
+	if w.fastest <= w.base+downloadExtraDelay {
+		grow := 1
+		if !w.queued {
+			grow = 4
+		}
+		w.size, w.confirmed, w.fastest = min(w.limit, w.size+grow), 0, 0
+	} else {
+		w.shrink(downloadWindow)
 	}
 }
 
@@ -73,12 +116,12 @@ func (c *fileDownloadClient) readBlocks(ctx context.Context, control *fileDownlo
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	request := func(offset int64) <-chan downloadedBlock {
+	request := func(offset, length int64) <-chan downloadedBlock {
 		done := make(chan downloadedBlock, 1)
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			block := downloadedBlock{offset: offset, length: min(downloadBlock, meta.Size-offset)}
+			block := downloadedBlock{offset: offset, length: length}
 			started := time.Now()
 			block.err = c.call(ctx, "read", map[string]any{"path": path, "offset": offset, "length": block.length, "modified": meta.Modified, "size": meta.Size}, &block)
 			block.elapsed = time.Since(started)
@@ -86,13 +129,14 @@ func (c *fileDownloadClient) readBlocks(ctx context.Context, control *fileDownlo
 		}()
 		return done
 	}
-	window := blockWindow{size: 2}
+	window := newBlockWindow(meta.Block)
 	var pending []<-chan downloadedBlock
 	var decoded []byte
 	for next := offset; next < meta.Size || len(pending) > 0; {
-		for len(pending) < window.size && next < meta.Size {
-			pending = append(pending, request(next))
-			next += min(downloadBlock, meta.Size-next)
+		for len(pending) < window.requests() && next < meta.Size {
+			length := min(window.length(), meta.Size-next)
+			pending = append(pending, request(next, length))
+			next += length
 		}
 		block := <-pending[0]
 		pending = pending[1:]

@@ -8,32 +8,39 @@ import (
 )
 
 // 控制通道與影像通道非同步；切換後只接收目標螢幕的完整影格。
-func (g *game) receiveDisplays(c p2p.Control) {
+// 該螢幕的影格若早於通知抵達就已略過，missed 為真，須主動要求補送：桌面靜止時不會再有其他影格。
+func (g *game) receiveDisplays(c p2p.Control) (missed bool) {
 	if c.Type != "displays" || c.Display == nil || c.DisplayCount < 0 {
-		return
+		return false
 	}
 	selected := *c.Display
 	if selected < 0 || (c.DisplayCount > 0 && selected >= c.DisplayCount) {
-		return
+		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if c.DisplayRequest < g.displayRequest {
-		return
+		return false
 	}
 	if !g.displayKnown || selected != g.display {
 		g.displayPending = g.frame == nil || g.frameDisplay != selected
 	}
 	g.displayKnown, g.display, g.displayCount = true, selected, c.DisplayCount
+	missed = g.skippedDisplay == selected+1
+	if missed {
+		g.skippedDisplay = 0
+	}
+	return missed
 }
 
 // skipDisplayFrame 判斷影格是否不屬於目前螢幕，呼叫端須持有 g.mu。新螢幕的完整影格
-// 若早於切換通知抵達就會被略過；之後只收到相依影格時 missed 為真，須主動要求補送。
+// 若早於切換通知抵達就會被略過；之後又收到相依影格時 missed 為真，須主動要求補送。
 func (g *game) skipDisplayFrame(f p2p.Frame) (skip, missed bool) {
 	if !g.displayKnown {
 		return false, false
 	}
 	if f.Display != g.display {
+		g.skippedDisplay = f.Display + 1
 		return true, false
 	}
 	missed = g.displayPending && !f.Keyframe

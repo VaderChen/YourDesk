@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"yourdesk/internal/commandsession"
 	"yourdesk/internal/hostsession"
 	"yourdesk/internal/security"
 	"yourdesk/internal/signaling"
@@ -93,7 +94,7 @@ func newFilesEndToEnd(t *testing.T, binary string, limit time.Duration) *filesEn
 			if e.mode == "terminal" {
 				option = "-terminal"
 			}
-			err := app.start("viewer", "one", binary, []string{"-room", address, "-secret-stdin", option})
+			err := app.start("viewer", "one", binary, []string{commandsession.Argument, "-room", address, "-secret-stdin", option})
 			if err != nil {
 				app.mu.Unlock()
 				t.Fatal(err)
@@ -125,9 +126,9 @@ func newFilesEndToEnd(t *testing.T, binary string, limit time.Duration) *filesEn
 func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" {
-		t.Skip("需指定 Remote binary")
+		t.Skip("需指定 Client binary")
 	}
-	e := newFilesEndToEnd(t, binary, 90*time.Second)
+	e := newFilesEndToEnd(t, binary, 4*time.Minute) // 平常約 10 秒；忙碌的電腦加上競爭檢查可能超過 1 分鐘。
 	ctx, app, home, wait, connect := e.ctx, e.app, e.home, e.wait, e.connect
 	data := make([]byte, 48<<20+321)
 	for i := range data {
@@ -148,6 +149,9 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	}
 	remote := location.Path + "/source.bin"
 
+	if app.transferAwake.Held() {
+		t.Error("尚未傳檔就防止休眠")
+	}
 	control := newFileDownloadControl(ctx, nil)
 	type result struct {
 		file preparedFile
@@ -157,6 +161,9 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	started := time.Now()
 	go func() { file, err := client.prepareControlled(control, remote); done <- result{file, err} }()
 	wait("下載開始", func() bool { return control.snapshot().Received > 8<<20 })
+	if !app.transferAwake.Held() {
+		t.Error("下載期間沒有防止休眠")
+	}
 	if err := first.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}

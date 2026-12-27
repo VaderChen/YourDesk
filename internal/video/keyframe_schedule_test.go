@@ -3,6 +3,7 @@ package video
 import (
 	"image"
 	"math/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -38,27 +39,46 @@ func scheduledKeyframes(s *keyframeSchedule, start time.Time, period, length tim
 
 func TestKeyframeSchedule(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
-	created := func(interval int) *keyframeSchedule {
-		s := &keyframeSchedule{interval: interval}
-		s.restart(start)
-		return s
-	}
-	t.Run("小變動在穩定後延後重送", func(t *testing.T) {
+	created := func(interval int) *keyframeSchedule { return &keyframeSchedule{interval: interval} }
+	t.Run("小變動最久每 30 秒重送", func(t *testing.T) {
 		at := scheduledKeyframes(created(10), start, 100*time.Millisecond, 100*time.Second, 1000)
-		// 前 10 秒固定每 10 張一次，之後最久每 30 秒一次。
-		if len(at) != 13 || at[9] != 9*time.Second || at[10] != 39*time.Second || at[11] != 69*time.Second || at[12] != 99*time.Second {
+		if !slices.Equal(at, []time.Duration{0, 30 * time.Second, 60 * time.Second, 90 * time.Second}) {
+			t.Fatal(at)
+		}
+	})
+	t.Run("內容沒有變動時逐次延長", func(t *testing.T) {
+		s := created(10)
+		s.still = true
+		seconds := func(at []time.Duration) (out []int) {
+			for _, v := range at {
+				out = append(out, int(v/time.Second))
+			}
+			return out
+		}
+		// 補足畫質的影格很大也不算變動；最長每 5 分鐘一次。
+		at := seconds(scheduledKeyframes(s, start, 500*time.Millisecond, 20*time.Minute, 20_000))
+		if want := []int{0, 30, 90, 210, 450, 750, 1050}; !slices.Equal(at, want) {
+			t.Fatal(at)
+		}
+		// 一有變動就回到 30 秒；變動後的靜止影格不影響期限。
+		later := start.Add(20 * time.Minute)
+		s.still = false
+		s.encoded(later, false, 1000)
+		s.still = true
+		at = seconds(scheduledKeyframes(s, later, 500*time.Millisecond, 5*time.Minute, 1000))
+		if want := []int{0, 30, 90, 210}; !slices.Equal(at, want) {
 			t.Fatal(at)
 		}
 	})
 	t.Run("變動累積到完整影格的大小", func(t *testing.T) {
-		at := scheduledKeyframes(created(10), start.Add(keyframeSettle), 50*time.Millisecond, 5*time.Second, 25_000)
+		at := scheduledKeyframes(created(10), start, 50*time.Millisecond, 5*time.Second, 25_000)
 		// 每 20 張變動累積 500 KB，下一張重送。
 		if len(at) != 5 || at[1]-at[0] != 21*50*time.Millisecond {
 			t.Fatal(at)
 		}
 	})
 	t.Run("大變動維持設定的間隔", func(t *testing.T) {
-		at := scheduledKeyframes(created(10), start.Add(keyframeSettle), 50*time.Millisecond, 5*time.Second, 100_000)
+		at := scheduledKeyframes(created(10), start, 50*time.Millisecond, 5*time.Second, 100_000)
 		if len(at) != 10 || at[1]-at[0] != 500*time.Millisecond {
 			t.Fatal(at)
 		}
@@ -74,13 +94,14 @@ func TestKeyframeSchedule(t *testing.T) {
 			t.Fatal(at)
 		}
 	})
-	t.Run("要求補送後恢復固定節奏", func(t *testing.T) {
+	t.Run("每次要求只補送一張", func(t *testing.T) {
 		s := created(10)
 		scheduledKeyframes(s, start, 100*time.Millisecond, 20*time.Second, 1000)
 		requested := start.Add(20 * time.Second)
-		s.restart(requested)
-		at := scheduledKeyframes(s, requested, 100*time.Millisecond, 12*time.Second, 1000)
-		if len(at) != 10 || at[0] != 0 || at[1] != time.Second {
+		s.request()
+		// 固定重送會占滿較慢的網路，補送後反而停頓更久。
+		at := scheduledKeyframes(s, requested, 100*time.Millisecond, 29*time.Second, 1000)
+		if len(at) != 1 || at[0] != 0 {
 			t.Fatal(at)
 		}
 	})

@@ -13,7 +13,7 @@
 
 ```sh
 go test -race ./internal/security ./internal/signaling -run 'TestAuthenticationSmoke|TestSignVerify|TestGeneratedSecret' -count=3 -timeout=45s -v
-go test -race ./cmd/remote -run TestPasswordPipeSmoke -count=3 -timeout=30s -v
+go test -race ./internal/parentlink -run TestPasswordPipeSmoke -count=3 -timeout=30s -v
 ```
 
 本次驗證正式密碼解碼、signaling 收送／簽章與 stdin 讀取流程，未啟動完整 Client UI，也未經正式中央服務、Windows 程序或使用者實際設定。尚未重現兩端同為 1.26.0910 build 0858、新版被控端驗證失敗但舊版可連線的現場問題；不能以這些測試宣稱該問題已修復。

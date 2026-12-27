@@ -13,6 +13,8 @@ import (
 	"sync"
 
 	webview "github.com/webview/webview_go"
+
+	"yourdesk/internal/filetransfer"
 )
 
 // 每個傳檔視窗獨立子程序；JS 綁定只改變背景工作狀態，不等待網路或磁碟。
@@ -180,6 +182,9 @@ func RunFilesWindow(parent context.Context) error {
 				result := map[string]any{"id": id, "name": out.Name, "size": out.Size, "path": out.Path}
 				if err != nil {
 					result["error"] = err.Error()
+					if errors.Is(err, filetransfer.ErrNoSpace) {
+						result["code"] = "noSpace"
+					}
 				}
 				emit("yourdesk-file-result", result)
 			})
@@ -255,7 +260,7 @@ func RunFilesWindow(parent context.Context) error {
 	});
 	window.yourdeskPrepareFile = (path,directory,following=[]) => new Promise((resolve,reject) => {
 	 const id=crypto.randomUUID();
-	 const done=event=>{if(event.detail.id!==id)return;window.removeEventListener('yourdesk-file-result',done);event.detail.error?reject(new Error(event.detail.error)):resolve(event.detail)};
+	 const done=event=>{if(event.detail.id!==id)return;window.removeEventListener('yourdesk-file-result',done);event.detail.error?reject(Object.assign(new Error(event.detail.error),{code:event.detail.code})):resolve(event.detail)};
 	 window.addEventListener('yourdesk-file-result',done);
 	 window.yourdeskStartFile(path,directory,id,following).catch(error=>{window.removeEventListener('yourdesk-file-result',done);reject(new Error(String(error)))});
 	});`)

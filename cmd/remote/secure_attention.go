@@ -4,13 +4,14 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+	"yourdesk/internal/parentlink"
 )
 
 var secureAttentionPending atomic.Bool
 
 // 選單及虛擬鍵盤共用同一條 SAS 指令；不把指令錯誤誤報為連線失敗。
 func (g *game) sendSecureAttention() {
-	notifyError := func(message string) { nativeShowInputNotice(message); emitUIEvent("input-error", message) }
+	notifyError := func(message string) { nativeShowInputNotice(message); parentlink.Emit("input-error", message) }
 	if g.peer == nil || !g.peer.Connected() || !g.controlEnabled || !g.displayInputReady() {
 		notifyError("遠端目前無法接受輸入。")
 		return

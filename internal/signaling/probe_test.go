@@ -49,6 +49,7 @@ func TestProbeSignal(t *testing.T) {
 			if err := probeSignal(ctx, fakePinger(hang), defaultProbe); errors.Is(err, ErrUnresponsive) {
 				t.Fatal("從未回應 Pong 的舊 Server 被誤判失效")
 			}
+			time.Sleep(defaultProbe.Timeout) // 停止待機後，最後一次確認自行逾時。
 		})
 	})
 	t.Run("single-miss", func(t *testing.T) {
@@ -64,6 +65,7 @@ func TestProbeSignal(t *testing.T) {
 			}), defaultProbe); errors.Is(err, ErrUnresponsive) {
 				t.Fatal("單次遺失被誤判失效")
 			}
+			time.Sleep(defaultProbe.Timeout)
 		})
 	})
 }
@@ -172,5 +174,47 @@ func TestWaitingHostDetectsHalfOpenSignal(t *testing.T) {
 				t.Fatalf("正常待機被中斷：%v %v", e.Kind, err)
 			}
 		})
+	}
+}
+
+// 回覆可能在待機開始時就已送達，此時第一次確認還在寫入。被控端之後仍需要這條連線。
+func TestSignalSurvivesImmediateAnswer(t *testing.T) {
+	secret := []byte("test-only")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(heartbeatProtocolHeader, heartbeatV2)
+		w.Header().Set("YourDesk-Heartbeat-Interval", "60")
+		w.Header().Set("YourDesk-Heartbeat-Timeout", "10")
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"yourdesk.local"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for range 12 {
+			answer, _ := NewEnvelope("room", RoleViewer, KindAnswer, map[string]string{"sdp": "answer"}, secret)
+			raw, _ := json.Marshal(answer)
+			_ = c.Write(context.Background(), websocket.MessageText, raw)
+		}
+		for {
+			if _, _, err := c.Read(context.Background()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YOURDESK_TLS_CA", ca)
+	c, err := Dial(t.Context(), "wss"+strings.TrimPrefix(srv.URL, "https"), "room", RoleHost, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	time.Sleep(50 * time.Millisecond) // 讓回覆先排入佇列。
+	for i := range 12 {
+		if _, err := c.OfferAndReceive(t.Context(), map[string]string{"sdp": "offer"}); err != nil {
+			t.Fatalf("第 %d 次：%v", i+1, err)
+		}
 	}
 }

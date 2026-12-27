@@ -49,6 +49,10 @@ type signedFields struct {
 }
 
 func NewEnvelope(room string, role Role, kind Kind, payload any, secret []byte) (Envelope, error) {
+	return newEnvelope(room, role, kind, payload, secret, time.Now())
+}
+
+func newEnvelope(room string, role Role, kind Kind, payload any, secret []byte, now time.Time) (Envelope, error) {
 	var raw json.RawMessage
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -57,7 +61,7 @@ func NewEnvelope(room string, role Role, kind Kind, payload any, secret []byte) 
 		}
 		raw = b
 	}
-	e := Envelope{Room: room, Role: role, Kind: kind, Timestamp: time.Now().Unix(), Payload: raw}
+	e := Envelope{Room: room, Role: role, Kind: kind, Timestamp: now.Unix(), Payload: raw}
 	b, err := e.signingBytes()
 	if err != nil {
 		return Envelope{}, err
@@ -66,11 +70,13 @@ func NewEnvelope(room string, role Role, kind Kind, payload any, secret []byte) 
 	return e, nil
 }
 
-func (e Envelope) Verify(secret []byte) error {
+func (e Envelope) Verify(secret []byte) error { return e.verify(secret, time.Now()) }
+
+func (e Envelope) verify(secret []byte, now time.Time) error {
 	if e.Room == "" || (e.Role != RoleHost && e.Role != RoleViewer) {
 		return errors.New("無效的 signaling envelope")
 	}
-	if delta := time.Now().Unix() - e.Timestamp; delta > 300 || delta < -300 {
+	if delta := now.Unix() - e.Timestamp; delta > 300 || delta < -300 {
 		return ErrMessageTime
 	}
 	b, err := e.signingBytes()

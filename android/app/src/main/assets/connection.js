@@ -48,7 +48,7 @@ connectionElement('connection-form').onsubmit=e=>{
  const start=Date.now();connectionUI.timer=setInterval(()=>{connectionElement('connect-elapsed').textContent=Math.floor((Date.now()-start)/1000);},250);
  try{window.YourDesk.connectSession(JSON.stringify({mode:connectionUI.mode,room,secret,signal}));}catch{window.connectionFailed();}
 };
-window.connectionFailed=()=>{stopConnectionWait();connectionElement('connect-status').textContent='連線失敗，請確認遠端、密碼及網路後重試。';connectionElement('connect-overlay').hidden=false;};
+window.connectionFailed=reason=>{stopConnectionWait();connectionElement('connect-status').textContent=reason||'連線失敗，請確認遠端、密碼及網路後重試。';connectionElement('connect-overlay').hidden=false;};
 connectionElement('connect-abort').onclick=()=>{window.YourDesk.abortConnection();stopConnectionWait();connectionElement('connect-status').textContent='已中止連線';connectionElement('connect-overlay').hidden=false;};
 connectionElement('connect-cancel').onclick=()=>{connectionElement('connect-secret').value='';connectionElement('connect-overlay').hidden=true;};
 window.addEventListener('pagehide',()=>{clearInterval(connectionUI.timer);connectionElement('connect-secret').value='';});

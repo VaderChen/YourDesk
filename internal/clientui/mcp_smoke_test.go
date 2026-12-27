@@ -22,17 +22,17 @@ import (
 	"yourdesk/internal/terminal"
 )
 
-// MCP HTTP → 正式 connect API → Remote 子程序 → TLS/P2P → 真實 PTY。
+// MCP HTTP → 正式 connect API → 命令列子程序 → TLS/P2P → 真實 PTY。
 func TestMCPTerminalSmoke(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" {
-		t.Skip("需指定 Remote 執行檔")
+		t.Skip("需指定 Client 執行檔")
 	}
 	t.Setenv("SHELL", "/bin/sh")
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	dir := t.TempDir()
-	if err := os.Symlink(binary, filepath.Join(dir, "yourdesk-remote")); err != nil {
+	if err := os.Symlink(binary, filepath.Join(dir, "client")); err != nil {
 		t.Fatal(err)
 	}
 	app := &server{children: map[string]*process{}, token: "smoke-local", executable: filepath.Join(dir, "client"), configPath: filepath.Join(dir, "sites.json"), viewerClosed: make(chan struct{}, 4), connected: make(chan struct{}, 4)}

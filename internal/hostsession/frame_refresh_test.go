@@ -58,13 +58,17 @@ func TestStaticStreamRefresh(t *testing.T) {
 							if !patch.Keyframe {
 								t.Fatal("缺少初始完整影格")
 							}
-						} else if patch.Keyframe || patch.Y != (sent-1)%4*16 || patch.Y+patch.Height > 49 {
-							t.Fatalf("靜止時未輪流更新正確區域 %d %d", patch.Y, patch.Height)
+						} else if at := image.Pt(patch.X, patch.Y); sent <= 4 && (at != image.Pt(0, (sent-1)*16) || patch.Width != 64) ||
+							sent > 4 && (at != image.Pt((sent-5)%4*16, (sent-5)/4*16) || patch.Width != 16) || patch.Keyframe || patch.Y+patch.Height > 49 {
+							t.Fatalf("第 %d 次未先逐排、再逐格補送：%v %d×%d", sent, at, patch.Width, patch.Height)
 						}
 						sent++
 					}
 					if sent != 9 || videos < 9 || continuous && snapshots != 0 || !continuous && snapshots != 9 {
 						t.Fatalf("三秒內 JPEG 更新 %d 次，影片取樣 %d 次，額外截圖 %d 次", sent, videos, snapshots)
+					}
+					if want := uint64(fps * 3); continuous && r.content != want || !continuous && r.content != 0 {
+						t.Fatalf("回報 %d 次新畫面", r.content)
 					}
 					// 更新期限剛好遇到變動，必須優先傳送實際變動區域。
 					source.Set(40, 34, color.White)

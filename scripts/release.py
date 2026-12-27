@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import turbojpeg
 import ffmpeg
 import opus
+import go_licenses
 import windows_runtime
 import macos_build
 
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / 'dist'
 DEFAULT_TARGETS = 'darwin/arm64,windows/x64,windows/arm64,winpe/x64,linux/x64,linux/arm64'
 SUPPORTED_TARGETS = {'darwin/arm64', 'windows/amd64', 'windows/arm64', 'winpe/amd64', 'linux/amd64', 'linux/arm64'}
+DESKTOP_TAGS = ('turbojpeg', 'ffmpeg', 'opus')
 RELEASE_NOTE_LANGUAGES = ('zh-Hant', 'en', 'ja', 'ko')
 
 
@@ -166,7 +168,7 @@ def compile_program(name, folder, target, version):
                 env, ffmpeg_prefix = ffmpeg.prepare(target, env)
                 env, opus_source = opus.prepare(target, env)
                 opus.copy_licenses(opus_source, folder)
-                tags = ['-tags', 'turbojpeg,ffmpeg,opus']
+                tags = ['-tags', ','.join(DESKTOP_TAGS)]
                 ffmpeg.copy_runtime(ffmpeg_prefix, folder)
         run(['go', 'build', *tags, '-buildvcs=false', '-trimpath', '-ldflags', flags, '-o', folder / output, './cmd/' + name], env)
         if system == 'darwin':
@@ -325,8 +327,13 @@ def copy_project_licenses(folder):
 
 
 def copy_model_licenses(folder):
+    # 桌面與 Linux 套件內嵌的模型及介面元件；WinPE 不含這些。
     licenses = folder / 'ThirdPartyLicenses'
     licenses.mkdir(exist_ok=True)
+    web = ROOT / 'internal/clientui/web'
+    for name in ('xterm-LICENSE.txt', 'addon-fit-LICENSE.txt'):
+        shutil.copy2(web / 'vendor' / name, licenses / name)
+    shutil.copy2(web / 'fontawesome/LICENSE.txt', licenses / 'FontAwesome-LICENSE.txt')
     shutil.copy2(ROOT / 'internal/superres/MODEL_LICENSE.txt', licenses / 'CoreML-SR-LICENSE.txt')
     shutil.copy2(ROOT / 'docs/FSR-LICENSE.txt', licenses / 'FSR-LICENSE.txt')
     for name in ('MODEL_LICENSE.txt', 'MODEL_SOURCE.md', 'MODEL_SHA256SUMS'):
@@ -334,14 +341,12 @@ def copy_model_licenses(folder):
         shutil.copy2(source, licenses / ('RIFE-' + name))
 
 
-def go_license():
-    root = Path(capture(['go', 'env', 'GOROOT'])).resolve()
-    # 官方工具鏈置於 GOROOT；套件管理器可將授權檔移到安裝根目錄。
-    # 僅接受本工具鏈目錄中的 Go 授權，避免誤帶其他產品的 LICENSE。
-    for candidate in (root / 'LICENSE', root.parent / 'LICENSE'):
-        if candidate.is_file() and 'The Go Authors' in candidate.read_text(encoding='utf-8'):
-            return candidate
-    raise ValueError('找不到目前 Go 工具鏈的授權檔，無法封裝 WinPE')
+def copy_module_licenses(folder, target, packages, tags):
+    # 只用來列出相依模組，不需要 C 工具鏈；CGO 設定須與正式建置相同。
+    system, arch = target.split('/')
+    env = dict(os.environ, GOOS=system, GOARCH=arch, CGO_ENABLED='0' if system == 'linux' or 'winpe' in tags else '1')
+    go_licenses.write(folder / 'ThirdPartyLicenses' / go_licenses.FILE_NAME, packages, ROOT, env,
+                      ('-tags', ','.join(tags)) if tags else ())
 
 
 def compile_winpe(folder, version):
@@ -356,20 +361,7 @@ def compile_winpe(folder, version):
     for name in ('start-yourdesk.cmd', 'README.md'):
         shutil.copy2(ROOT / 'packaging/winpe' / name, folder / name)
     copy_project_licenses(folder)
-    licenses = folder / 'ThirdPartyLicenses'
-    licenses.mkdir(exist_ok=True)
-    shutil.copy2(go_license(), licenses / 'Go-LICENSE')
-    modules = capture(['go', 'list', *common, '-deps', '-f',
-                       '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}@{{.Module.Version}}|{{.Module.Dir}}{{end}}{{end}}',
-                       './cmd/winpe'], env=env)
-    for module in sorted(set(modules.splitlines())):
-        if not module.strip():
-            continue
-        name, directory = module.split('|', 1)
-        for pattern in ('LICENSE', 'LICENSE.*', 'COPYING', 'NOTICE'):
-            for source in Path(directory).glob(pattern):
-                if source.is_file():
-                    shutil.copy2(source, licenses / (name.replace('/', '__') + '-' + source.name))
+    copy_module_licenses(folder, 'windows/amd64', ['./cmd/winpe'], ['winpe'])
     manifest(folder)
 
 
@@ -469,6 +461,7 @@ def build(version, targets):
                     binaries = Path(temporary)
                     for name in ('client', 'remote', 'desktop'):
                         compile_program(name, binaries, target, version)
+                    copy_module_licenses(binaries, target, ['./cmd/client', './cmd/remote', './cmd/desktop'], DESKTOP_TAGS)
                     mac_bundle(binaries, version)
                     shutil.move(str(binaries / 'YourDesk.app'), folder / 'YourDesk.app')
             elif system == 'winpe':
@@ -478,6 +471,7 @@ def build(version, targets):
                 programs = ('client',) if system == 'linux' else ('client', 'remote', 'desktop')
                 for name in programs:
                     compile_program(name, folder, target, version)
+                copy_module_licenses(folder, target, ['./cmd/' + name for name in programs], [] if system == 'linux' else DESKTOP_TAGS)
                 write_instructions(folder, system, version)
                 manifest(folder)
         (stage / 'release.json').write_text(json.dumps(dict(version=version, targets=[public_target(t) for t in selected]), indent=2))

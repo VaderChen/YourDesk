@@ -24,6 +24,7 @@ static YDClipFileState yd_clip_file_state(void) {
   return state;
  }
 }
+// 內容超過限制時 length 為 -1：再次讀取的結果相同，呼叫端不應重試。
 static void *yd_clip_read(int *kind, int *length, int textOnly) {
  @autoreleasepool {
   NSPasteboard *board=[NSPasteboard generalPasteboard];
@@ -39,7 +40,7 @@ static void *yd_clip_read(int *kind, int *length, int textOnly) {
   }
   if (urls.count) {
    *kind=3;
-   if (urls.count>64) return NULL;
+   if (urls.count>64) { *length=-1; return NULL; }
    NSMutableArray *paths=[NSMutableArray array];
    for (NSURL *url in urls) { if (url.path) [paths addObject:url.path]; }
    data=[NSJSONSerialization dataWithJSONObject:paths options:0 error:nil]; *kind=3;
@@ -48,18 +49,19 @@ static void *yd_clip_read(int *kind, int *length, int textOnly) {
    data=[board dataForType:NSPasteboardTypePNG];
    if (!data) {
     NSData *tiff=[board dataForType:NSPasteboardTypeTIFF];
-    if (tiff.length>134217728) return NULL;
+    if (tiff.length>134217728) { *length=-1; return NULL; }
     NSBitmapImageRep *rep=[NSBitmapImageRep imageRepWithData:tiff];
-    if (!rep || rep.pixelsWide<1 || rep.pixelsHigh<1 || (long long)rep.pixelsWide*rep.pixelsHigh>33554432) return NULL;
+    if (!rep || rep.pixelsWide<1 || rep.pixelsHigh<1) return NULL;
+    if ((long long)rep.pixelsWide*rep.pixelsHigh>33554432) { *length=-1; return NULL; }
     data=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
    }
-   if (data.length>33554432) return NULL;
+   if (data.length>33554432) { *length=-1; return NULL; }
    *kind=2;
   } else {
    NSString *text=[board stringForType:NSPasteboardTypeString];
    if (!text) return NULL;
    *kind=1;
-   if ([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>1048576) return NULL;
+   if ([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>1048576) { *length=-1; return NULL; }
    data=[text dataUsingEncoding:NSUTF8StringEncoding]; *kind=1;
   }
   if (!data || data.length>33554432) return NULL;
@@ -128,8 +130,11 @@ func readNativeContent(textOnly bool) (content, error) {
 		if kind == 4 {
 			return content{Kind: "unsupported"}, nil
 		}
+		if size < 0 {
+			return content{}, contentError{fmt.Errorf("剪貼簿內容超過大小或數量限制")}
+		}
 		if kind != 0 {
-			return content{}, fmt.Errorf("剪貼簿內容過大或格式無效")
+			return content{}, fmt.Errorf("剪貼簿內容格式無效")
 		}
 		return content{}, nil
 	}

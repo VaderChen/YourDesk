@@ -31,7 +31,7 @@ func TestDirectListenerRecoversWhenPortIsFreed(t *testing.T) {
 		defer close(returned)
 		serveDirect(serving, 20*time.Millisecond, func(error) { reports.Add(1) }, func(listening func()) error {
 			attempts.Add(1)
-			return listenDirect(serving, address, secret, func(session context.Context, _ *Client) { <-session.Done() }, listening)
+			return listenDirect(serving, address, secret, newDirectAttemptLimiter(), func(session context.Context, _ *Client) { <-session.Done() }, listening)
 		})
 	}()
 	for attempts.Load() < 4 {

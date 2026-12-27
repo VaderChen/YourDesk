@@ -98,7 +98,7 @@ func dialHTTPS(ctx context.Context, address, room string, role Role, secret []by
 			}
 		}
 	}()
-	return &Client{conn: h, room: room, role: role, secret: secret}, nil
+	return &Client{conn: h, room: room, role: role, secret: secret, clock: measureClock(response.Header)}, nil
 }
 
 func (h *httpConnection) request(ctx context.Context, method, path string, b []byte, sequence uint64) (*http.Response, error) {

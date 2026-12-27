@@ -90,7 +90,7 @@ func outageServer(t *testing.T, app *server) string {
 func TestFilesContinueAfterOutage(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" || testing.Short() {
-		t.Skip("需指定 Remote binary")
+		t.Skip("需指定 Client binary")
 	}
 	outage := pausableHost(t)
 	e := newFilesEndToEnd(t, binary, 100*time.Second)
@@ -122,6 +122,10 @@ func TestFilesContinueAfterOutage(t *testing.T) {
 		downloaded <- result{file, err}
 	}()
 	e.wait("下載開始", func() bool { return control.snapshot().Received > 4<<20 })
+	// 啟動上傳需要一點時間，本機的下載可能在這之前就已完成；先暫停，到中斷之前才繼續。
+	if _, err := control.pause(); err != nil {
+		t.Fatal("下載在中斷前已結束", err)
+	}
 	uploaded := make(chan error, 1)
 	if _, err := exec.LookPath("node"); err == nil {
 		core, _ := filepath.Abs("web/files-core.js")
@@ -145,9 +149,6 @@ let said=false;F.upload({path:process.argv[4],size:d.length,file:new Blob([d])},
 	} else {
 		uploaded <- nil
 	}
-	if len(downloaded) > 0 {
-		t.Fatal("下載在中斷前已結束")
-	}
 	stalled := func() bool {
 		var status struct{ Connected, Stalled bool }
 		if err := client.call(e.ctx, "status", map[string]any{}, &status); err != nil || !status.Connected {
@@ -160,6 +161,9 @@ let said=false;F.upload({path:process.argv[4],size:d.length,file:new Blob([d])},
 	}
 	noticed := make(chan bool, 1)
 	time.AfterFunc(testOutage-2*time.Second, func() { noticed <- stalled() })
+	if err := control.resume(); err != nil {
+		t.Fatal(err)
+	}
 	outage(testOutage)
 	back := time.Now()
 	if !<-noticed {
@@ -190,7 +194,7 @@ let said=false;F.upload({path:process.argv[4],size:d.length,file:new Blob([d])},
 func TestTerminalContinuesAfterOutage(t *testing.T) {
 	binary := os.Getenv("YOURDESK_TERMINAL_SMOKE_BINARY")
 	if binary == "" || testing.Short() {
-		t.Skip("需指定 Remote binary")
+		t.Skip("需指定 Client binary")
 	}
 	outage := pausableHost(t)
 	e := newFilesEndToEnd(t, binary, 100*time.Second)

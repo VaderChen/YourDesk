@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"runtime"
+	"yourdesk/internal/parentlink"
 	"yourdesk/internal/shortcut"
 )
 
@@ -66,7 +67,7 @@ func (g *game) windowShortcut(raw bool) int {
 func (g *game) executeWindowShortcut(action int) error {
 	g.releaseRawKeys("關閉 遠端顯示")
 	if action == 13 {
-		emitUIEvent("quit-application", "")
+		parentlink.Emit("quit-application", "")
 	}
 	return g.requestClose()
 }

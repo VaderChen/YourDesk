@@ -177,6 +177,14 @@ func (e *boundedEncoder) RequestKeyframe() bool {
 	})
 	return r.err == nil
 }
+func (e *boundedEncoder) SetStill(still bool) {
+	e.call(func(resource IntraEncoder) codecOutput {
+		if value, ok := resource.(StillEncoder); ok {
+			value.SetStill(still)
+		}
+		return codecOutput{}
+	})
+}
 func (e *boundedEncoder) SetRate(rate, fps int) {
 	e.call(func(resource IntraEncoder) codecOutput {
 		if value, ok := resource.(RateEncoder); ok {

@@ -53,7 +53,7 @@ test('enforces per-file and aggregate 2 GiB, existing queue budget, duplicate de
   await assert.rejects(files.collect(null,[file('a'),file('a')],''),isCode('duplicate'));
 });
 
-function host() {
+function host(limit=4096) {
   const calls=[],uploads=new Map();let hook=null;
   const call=async(action,params={})=>{
     calls.push({action,params});let out;
@@ -66,7 +66,7 @@ function host() {
       assert.equal(params.token,item.token);assert.equal(params.path,item.path);assert.equal(params.size,item.size);
       out={state:item.complete?'complete':'uploading',nextOffset:item.bytes.length};
     }else if(action==='write'){
-      const item=uploads.get(params.id),bytes=Buffer.from(params.data,'base64');assert.equal(params.offset,item.bytes.length);assert.ok(bytes.length<=4096);
+      const item=uploads.get(params.id),bytes=Buffer.from(params.data,'base64');assert.equal(params.offset,item.bytes.length);assert.ok(bytes.length<=limit);
       item.bytes.push(...bytes);out={nextOffset:item.bytes.length};
     }else if(action==='commit'){const item=uploads.get(params.id);assert.equal(item.bytes.length,item.size);item.complete=true;out={ok:true};}
     else if(action==='cancel'){
@@ -89,8 +89,9 @@ test('uploads in 4 KiB chunks with client-generated begin token and percentage',
   assert.equal(h.uploads.get(item.transfer.id).bytes.length,10000);assert.equal(files.percent(10000,10000),100);
 });
 // 模擬本機伺服器與新版被控端：一次要求拆成多塊同時送出，提前抵達的區塊等待前一塊寫入。
-function windowedHost(latency=()=>2){
-  const h=host(),state={active:0,peak:0,requests:0,peakRequests:0,writes:[],fail:null},turns=new Map();
+// offered 是被控端告知的每塊上限；較舊的版本沒有提供。
+function windowedHost(latency=()=>2,offered=0){
+  const h=host(Math.max(4096,offered)),state={largest:0,active:0,peak:0,requests:0,peakRequests:0,writes:[],fail:null},turns=new Map();
   const block=async(id,offset,bytes)=>{
     state.writes.push(offset);state.peak=Math.max(state.peak,++state.active);
     try{
@@ -106,12 +107,13 @@ function windowedHost(latency=()=>2){
   };
   const call=async(action,params)=>{
     assert.notEqual(action,'write');
-    if(action!=='writes'){const out=await h.call(action,params);if(out.state==='uploading')out.window=16;return out;}
-    assert.deepEqual(Object.keys(params).sort(),['data','id','offset']);
-    const bytes=Buffer.from(params.data,'base64');assert.ok(bytes.length>0&&bytes.length<=4*4096);
+    if(action!=='writes'){const out=await h.call(action,params);if(out.state==='uploading'){out.window=16;if(offered)out.block=offered;}return out;}
+    assert.deepEqual(Object.keys(params).sort(),['block','data','id','offset']);
+    const size=params.block;assert.ok(size>=4096&&size<=Math.max(4096,Math.min(offered,11264))&&size%1024===0,`每塊 ${size}`);state.largest=Math.max(state.largest,size);
+    const bytes=Buffer.from(params.data,'base64');assert.ok(bytes.length>0&&bytes.length<=4*size);
     state.peakRequests=Math.max(state.peakRequests,++state.requests);
     try{
-      const blocks=[];for(let at=0;at<bytes.length;at+=4096)blocks.push(block(params.id,params.offset+at,bytes.subarray(at,at+4096)));
+      const blocks=[];for(let at=0;at<bytes.length;at+=size)blocks.push(block(params.id,params.offset+at,bytes.subarray(at,at+size)));
       const results=await Promise.allSettled(blocks),failed=results.find(result=>result.status==='rejected');
       if(failed)throw failed.reason;return results.at(-1).value;
     }finally{state.requests--;}
@@ -156,6 +158,29 @@ test('upload window shrinks once per round trip and stays small while replies ke
   assert.ok(Math.max(...waits.slice(20))<=450,`排隊過長 ${Math.max(...waits.slice(20))} ms`);
   assert.ok(clock<=total*45*1.25,`沒有用滿頻寬 ${clock} ms`);
 });
+test('larger blocks are used only when the host offers them, within the same limits',async()=>{
+  const data=pattern(320*4096+99),realNow=Date.now;
+  for(const [offered,largest] of [[11264,11264],[1<<20,11264],[0,4096],[4096,4096],[-1,4096],[8192,8192]]){
+    const h=windowedHost(()=>0,offered),item=task('large',data);
+    Date.now=()=>0;
+    try{await files.upload(item,h.call,()=>{},{});}finally{Date.now=realNow;}
+    assert.equal(h.state.largest,largest,`告知 ${offered}`);assert.ok(h.state.peak<=16);assert.ok(h.state.peakRequests<=5);
+    assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));
+  }
+});
+test('blocks stay small while the path is already queueing',async()=>{
+  // 約 8 Mbps、往返 40 ms：16 塊已超過線路容量，再放大只會讓影像延遲。
+  const total=240,h=windowedHost(()=>0,11264),item=task('busy',pattern(total*4096)),realNow=Date.now;let clock=0,free=0;const waits=[];
+  Date.now=()=>clock;
+  try{
+    await files.upload(item,async(action,params)=>{
+      if(action!=='writes')return h.call(action,params);
+      const sent=clock,bytes=Buffer.from(params.data,'base64').length,out=await h.call(action,params);
+      free=Math.max(free,sent)+bytes/1024;clock=Math.max(clock,free+40);waits.push(clock-sent);return out;
+    },()=>{},{});
+  }finally{Date.now=realNow;}
+  assert.ok(Math.max(...waits)<=130,`排隊過長 ${Math.max(...waits)} ms`);assert.ok(h.state.largest<=6144,`每塊 ${h.state.largest}`);
+});
 test('host without a window still receives one block at a time without new fields',async()=>{
   const h=host(),item=task('large',pattern(20000));let active=0,peak=0;
   await files.upload(item,async(action,params)=>{peak=Math.max(peak,++active);await new Promise(resolve=>setTimeout(resolve,1));try{return await h.call(action,params);}finally{active--;}},()=>{},{});
@@ -186,6 +211,17 @@ test('manual pause keeps token/File and resumes only from confirmed offset',asyn
   assert.equal(item.transfer.offset,4096);assert.ok(item.file);assert.equal(h.calls.some(call=>call.action==='cancel'),false);
   control.paused=false;const before=h.calls.length;await files.upload(item,h.call,()=>{},control);
   assert.equal(h.calls[before].action,'resume');assert.equal(h.calls[before+1].params.offset,4096);assert.equal(item.transfer.complete,true);
+});
+test('uploads are identical with and without the built-in base64 encoder',async()=>{
+  const native=Object.getOwnPropertyDescriptor(Uint8Array.prototype,'toBase64'),data=pattern(40*4096+5);
+  try{
+    for(const encoder of [undefined,function(){return Buffer.from(this).toString('base64');}]){
+      let used=0;delete Uint8Array.prototype.toBase64;
+      if(encoder)Object.defineProperty(Uint8Array.prototype,'toBase64',{configurable:true,value(){used++;return encoder.call(this);}});
+      const h=windowedHost(()=>0,11264),item=task('encoded',data);await files.upload(item,h.call,()=>{},{});
+      assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));assert.equal(used>0,Boolean(encoder));
+    }
+  }finally{delete Uint8Array.prototype.toBase64;if(native)Object.defineProperty(Uint8Array.prototype,'toBase64',native);}
 });
 test('lost write ACK resumes confirmed server bytes, never blindly resending',async()=>{
   const h=host(),item=task('large',new Uint8Array(9000));let lost=true;
@@ -279,6 +315,58 @@ test('browser strips fragment token and renders only relative plain-text names',
   assert.equal(env.replaced,'/files.html');assert.equal(env.calls[0].options.headers['X-YourDesk-Token'],'secret-token');
   assert.equal(env.get('files-list').children[1].querySelector('bdi').textContent,entry.name);
   assert.equal(env.get('files-status').textContent,'Connected');
+});
+test('a full disk is explained instead of suggesting a reconnect',async()=>{
+  const h=host(),env=browser(async request=>{
+    if(request.action==='begin')return{ok:false,status:400,json:async()=>({error:'no_space：目的磁碟空間不足',code:'files_no_space'})};
+    return response(request.action==='list'?{path:request.params.path,entries:[fileEntry()],nextOffset:-1}:await h.call(request.action,request.params));
+  });
+  await flush();input(env,file('large','abc'));
+  const failed=()=>env.get('files-queue').children.length>0&&/space/i.test(rowText(env));
+  for(let i=0;i<100&&!failed();i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.match(rowText(env),/Not enough space on the destination disk/);
+  env.window.yourdeskPrepareFile=async()=>{throw Object.assign(Error('目的磁碟空間不足'),{code:'noSpace'});};env.window.yourdeskCancelFile=async()=>{};
+  env.get('files-list').children[1].querySelector('button').events.get('click')({});await flush();
+  const {done}=await chooseDownload(env);await done;
+  assert.match(env.get('download-status').textContent,/Not enough space on the destination disk/);
+});
+test('an upload interrupted by a full disk can be started again once there is space',async()=>{
+  const h=host();let full=true;
+  const env=browser(async request=>{
+    if(request.action==='list')return response({path:request.params.path,entries:[],nextOffset:-1});
+    if(request.action==='write'&&full&&request.params.offset>0){
+      h.uploads.delete(request.params.id); // 被控端寫入失敗時會刪除這份上傳。
+      return{ok:false,status:400,json:async()=>({error:'no_space：目的磁碟空間不足',code:'files_no_space'})};
+    }
+    try{return response(await h.call(request.action,request.params));}catch{return{ok:false,status:400,json:async()=>({error:'x'})};}
+  });
+  await flush();input(env,file('large','x'.repeat(10000)));
+  const settle=async wanted=>{for(let i=0;i<200&&!wanted.test(rowText(env));i++)await new Promise(resolve=>setTimeout(resolve,5));assert.match(rowText(env),wanted);};
+  for(let i=0;i<100&&!env.get('files-queue').children.length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  await settle(/Not enough space/);
+  action(env,0,'resume');await flush();await settle(/Not enough space/); // 仍然沒有空間：說明不變。
+  full=false;action(env,0,'resume');await settle(/Done/);
+  assert.equal([...h.uploads.values()].filter(item=>item.complete&&item.bytes.length===10000).length,1);
+});
+test('every language has the same messages',()=>{
+  const locales=vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../internal/clientui/web/files-locales.js'),'utf8')+';YourDeskFileLocales');
+  const [first,...rest]=Object.values(locales).map(messages=>Object.keys(messages).sort());
+  assert.ok(first.length>50&&rest.length===3);for(const keys of rest)assert.deepEqual(keys,first);
+});
+test('files picked while the list refreshes are queued instead of being dropped',async()=>{
+  const h=host();let release=null,hold=false;
+  const env=browser(async request=>{
+    if(request.action!=='list')return response(await h.call(request.action,request.params));
+    if(hold)await new Promise(resolve=>{release=resolve;});
+    return response({path:request.params.path,entries:[],nextOffset:-1});
+  });
+  await flush();
+  hold=true;env.get('files-refresh').events.get('click')();await flush();assert.ok(release,'清單應在載入中');
+  input(env,file('first','abc'));input(env,file('second','abc')); // 前一批剛傳完，清單正在自動重新整理。
+  await flush();assert.equal(env.get('files-queue').children.length,0);
+  hold=false;release();
+  for(let i=0;i<100&&h.calls.filter(call=>call.action==='commit').length<2;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual([...h.uploads.values()].map(item=>[item.path,item.complete]),[['first',true],['second',true]]);
 });
 test('disabled hints remove explanatory bubbles and keep only truncated names',async()=>{
   const respond=async request=>response({path:request.params.path,entries:[fileEntry('Docs',true),fileEntry('long.txt')],nextOffset:-1});

@@ -43,3 +43,5 @@ func runShell(ctx context.Context, in Shell) (any, error) {
 func openDirectory(root *os.Root, name string) (*os.File, error) {
 	return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 }
+
+func decodeLegacy(line []byte) string { return string(line) } // 沒有系統代碼頁；無效的位元組以替代字元顯示。

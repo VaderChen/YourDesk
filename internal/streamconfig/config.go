@@ -11,6 +11,9 @@ const Version = 1
 const DefaultKeyframeInterval = 10
 const MaxKeyframeInterval = 300
 
+// DefaultTransmitLimit 是沒有指定目標碼率時的傳送上限。
+const DefaultTransmitLimit = 12_000_000
+
 type Resolution struct {
 	Mode          string `json:"mode"`
 	ScalePercent  int    `json:"scalePercent,omitempty"`
@@ -50,6 +53,9 @@ type Capabilities struct {
 	ResolutionModes     []string `json:"resolutionModes"`
 	FPSModes            []string `json:"fpsModes"`
 	RateModes           []string `json:"rateModes"`
+	// LiveRate 表示只改變 FPS 或目標碼率時立即生效，不等待先前的影格以舊上限送完，
+	// 也不重送完整影格；Windows 硬體編碼器例外，會重建並送一張完整影格。
+	LiveRate bool `json:"liveRate,omitempty"`
 }
 type Effective struct {
 	KeyframeInterval int `json:"keyframeInterval,omitempty"`
@@ -68,7 +74,13 @@ type Result struct {
 }
 
 func Advertise(session string) *Capabilities {
-	return &Capabilities{MaxKeyframeInterval, Version, session, []string{"inherit", "native", "scale", "fit"}, []string{"inherit", "limit", "multiplier"}, []string{"inherit", "quality", "cbr"}}
+	return &Capabilities{
+		SchemaVersion: Version, SessionID: session, MaxKeyframeInterval: MaxKeyframeInterval,
+		ResolutionModes: []string{"inherit", "native", "scale", "fit"},
+		FPSModes:        []string{"inherit", "limit", "multiplier"},
+		RateModes:       []string{"inherit", "quality", "cbr"},
+		LiveRate:        true,
+	}
 }
 
 // Compose 是本次增強的預設組合。FPS 與碼率不受放大演算法影響。
@@ -186,6 +198,26 @@ func (r Request) FrameRate(base int) int {
 	}
 	return n
 }
+
+// TransmitLimit 是影像通道的傳送上限。
+func (r Request) TransmitLimit() int {
+	if r.Source.Rate.Mode == "cbr" && r.Source.Rate.TargetBps > 0 {
+		return r.Source.Rate.TargetBps
+	}
+	return DefaultTransmitLimit
+}
+
+// KeepsEncoder 表示由 previous 改為這份設定時，可沿用原本的編碼器。
+// FPS、完整影格間隔與目標碼率可隨時改變；取消目標碼率則須重建，因為編碼器無法移除已設定的碼率。
+func (r Request) KeepsEncoder(previous Request) bool {
+	a, b := r.Source, previous.Source
+	a.FPS, a.KeyframeInterval = b.FPS, b.KeyframeInterval
+	if a.Rate.Mode == "cbr" {
+		a.Rate = b.Rate
+	}
+	return r.Profile == previous.Profile && a == b
+}
+
 func (r Request) EncodeQuality(base int) int {
 	q := max(1, min(100, base))
 	if r.Profile == "fast" {

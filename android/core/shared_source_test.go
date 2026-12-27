@@ -15,19 +15,26 @@ func TestSharedSourcesMatchDesktop(t *testing.T) {
 		t.Skip("單獨取用 Android core 時沒有桌面原始碼")
 	}
 	for _, name := range []string{
+		"p2p/bounded_send.go",
 		"p2p/command_deadline.go",
 		"p2p/gather.go",
+		"p2p/link_local.go",
 		"p2p/network_delay.go",
+		"p2p/newer_offer.go",
+		"p2p/newer_offer_test.go",
 		"p2p/retransmit.go",
 		"p2p/setup_limit.go",
 		"p2p/tail_probe.go",
-		"security/local_secret.go",
+		"p2p/video_capabilities.go",
 		"security/pairing.go",
 		"security/signal_http.go",
 		"security/tls_client.go",
+		"signaling/clock.go",
 		"signaling/protocol.go",
 		"signaling/transport_secret.go",
+		"signaling/watch.go",
 		"streamconfig/config.go",
+		"textpack/textpack.go",
 	} {
 		want, err := os.ReadFile(filepath.Join(desktop, name))
 		if err != nil {

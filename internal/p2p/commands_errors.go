@@ -28,3 +28,9 @@ func commandResponseError(out CommandResponse) error {
 		return err
 	}
 }
+
+// CommandError 讓處理函式指定回覆的代碼。對端只依代碼分類原因，不比對文字；
+// 不認得代碼的舊版視為一般失敗。
+type CommandError struct{ Code, Message string }
+
+func (e *CommandError) Error() string { return e.Message }

@@ -3,11 +3,17 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 
-unsigned int yd_capture_display_id(int index) {
- uint32_t count=0; if(CGGetActiveDisplayList(0,NULL,&count)!=kCGErrorSuccess||index<0||index>=count)return 0;
- CGDirectDisplayID *ids=calloc(count,sizeof(*ids));CGGetActiveDisplayList(count,ids,&count);
- unsigned int result=index<count?ids[index]:0;free(ids);return result;
+// 傳回螢幕數，並填入各螢幕的編號、位置與尺寸（每個螢幕五個數字）；第一個必為主螢幕。
+int yd_capture_displays(int *out, int limit) {
+ CGDirectDisplayID ids[32];uint32_t count=0;
+ if(CGGetActiveDisplayList(MIN(limit,32),ids,&count)!=kCGErrorSuccess)return 0;
+ for(uint32_t i=0;i<count;i++,out+=5){
+  CGRect bounds=CGDisplayBounds(ids[i]);
+  out[0]=(int)ids[i];out[1]=bounds.origin.x;out[2]=bounds.origin.y;out[3]=bounds.size.width;out[4]=bounds.size.height;
+ }
+ return count;
 }
+int yd_capture_allowed(void) { return CGPreflightScreenCaptureAccess(); }
 
 @interface YDLiveCapture : NSObject <SCStreamOutput,SCStreamDelegate> {
 @public
@@ -79,9 +85,9 @@ unsigned int yd_capture_display_id(int index) {
 -(void)dealloc {if(latest)CVPixelBufferRelease(latest);[stream release];[filter release];[config release];[failure release];[condition release];dispatch_release(queue);[super dealloc];}
 @end
 
-void *yd_capture_open(int display,int w,int h,char *error,int length){@autoreleasepool{
+void *yd_capture_open(unsigned int display,int w,int h,char *error,int length){@autoreleasepool{
  if(@available(macOS 13.0,*)){
-  YDLiveCapture *capture=[YDLiveCapture new];[capture begin:yd_capture_display_id(display) width:w height:h];
+  YDLiveCapture *capture=[YDLiveCapture new];[capture begin:display width:w height:h];
   [capture->condition lock];NSDate *until=[NSDate dateWithTimeIntervalSinceNow:5];
   while(!capture->ready && [capture->condition waitUntilDate:until]){}
   BOOL ok=capture->ready&&!capture->failure;

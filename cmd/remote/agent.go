@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"golang.org/x/image/draw"
 	"image"
 	"image/png"
-	"os"
 	"time"
 	"yourdesk/internal/agentremote"
 	"yourdesk/internal/p2p"
+	"yourdesk/internal/parentlink"
 )
 
 // 操作僅在遠端顯示主迴圈執行，避免與滑鼠、螢幕切換狀態競爭。
@@ -47,6 +46,7 @@ func (g *game) releaseExpiredAgent() {
 }
 
 func (g *game) handleAgent(req agentremote.Request) {
+	g.agentUsedAt = time.Now()
 	if req.Action == "screenshot" && g.peer != nil && g.peer.SupportsCommand("video.snapshot") {
 		req.Action = "video.snapshot"
 		req.Params = json.RawMessage(`{}`)
@@ -55,8 +55,7 @@ func (g *game) handleAgent(req agentremote.Request) {
 		return
 	}
 	res := g.agentAction(req)
-	data, _ := json.Marshal(res)
-	fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
+	parentlink.Reply(res)
 }
 func (g *game) agentAction(r agentremote.Request) (out agentremote.Response) {
 	out.ID = r.ID
@@ -205,7 +204,7 @@ func (g *game) runAgentHidden(ctx context.Context) bool {
 		g.mu.Unlock()
 		if ready && !g.firstPresented {
 			g.firstPresented = true
-			emitUIEvent("frame", "")
+			parentlink.Emit("frame", "")
 			ticker.Reset(100 * time.Millisecond)
 		}
 		if ready {
@@ -217,6 +216,7 @@ func (g *game) runAgentHidden(ctx context.Context) bool {
 		case <-ctx.Done():
 			return false
 		case <-g.peer.Done():
+			parentlink.Emit("disconnected", g.peer.DisconnectReason())
 			return false
 		case result := <-g.agentVideoResults:
 			g.applyAgentVideo(result)
@@ -247,8 +247,7 @@ func (g *game) dispatchAgentCommand(r agentremote.Request) bool {
 		return false
 	}
 	reply := func(out agentremote.Response) {
-		data, _ := json.Marshal(out)
-		fmt.Fprintln(os.Stdout, agentremote.Prefix+string(data))
+		parentlink.Reply(out)
 	}
 	out := agentremote.Response{ID: r.ID}
 	if !g.controlEnabled || g.peer == nil || !g.peer.Connected() {

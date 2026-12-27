@@ -19,7 +19,7 @@ func BenchmarkTerminalOutput(b *testing.B) {
 			for b.Loop() {
 				s.mu.Lock()
 				s.appendOutput(data)
-				result, err := s.readOutput(s.sequence, outputChunk)
+				result, err := s.readOutput(s.sequence, outputChunk, false)
 				s.mu.Unlock()
 				if err != nil {
 					b.Fatal(err)

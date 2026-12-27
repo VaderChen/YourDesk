@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,9 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 	"yourdeskandroid/core/internal/p2p"
+	"yourdeskandroid/core/internal/peertransport"
 	"yourdeskandroid/core/internal/security"
 	"yourdeskandroid/core/internal/signaling"
 	"yourdeskandroid/core/internal/streamconfig"
+	"yourdeskandroid/core/internal/textpack"
 )
 
 type FrameInfo struct {
@@ -52,6 +55,9 @@ type Viewer struct {
 	streamError             string
 	displaySendMu           sync.Mutex
 	displays                displayState
+	videoCapabilities       *p2p.VideoCapabilities
+	closed                  bool   // Close 之後不可再連線；取消可能早於 Connect。
+	refusal                 string // 被控端說明的無法連線原因。
 }
 
 func NewViewer() *Viewer {
@@ -93,7 +99,10 @@ func (v *Viewer) Connect(url, room, secret string) error {
 		cancel()
 		return err
 	}
-	p, err := p2p.NewViewer(ctx, sig, func(f p2p.Frame) { v.enqueueSessionFrame(f, generation) }, func(c p2p.Control) { v.receiveStreamControl(c, generation) })
+	v.mu.Lock()
+	capabilities := v.videoCapabilities
+	v.mu.Unlock()
+	p, err := p2p.NewDesktopViewer(ctx, sig, peertransport.Native, capabilities, func(f p2p.Frame) { v.enqueueSessionFrame(f, generation) }, func(c p2p.Control) { v.receiveStreamControl(c, generation) })
 	if err != nil {
 		sig.Close()
 		cancel()
@@ -112,6 +121,11 @@ func (v *Viewer) Connect(url, room, secret string) error {
 		case <-p.Done():
 			sig.Close()
 			cancel()
+			if p.Refused() {
+				v.mu.Lock()
+				v.refusal = p.DisconnectReason()
+				v.mu.Unlock()
+			}
 			return fmt.Errorf("遠端已斷線")
 		case <-ticker.C:
 		}
@@ -138,13 +152,23 @@ func (v *Viewer) Connect(url, room, secret string) error {
 	return nil
 }
 
+// Refusal 在 Connect 失敗後返回被控端說明的原因，可直接顯示；沒有時為空字串。
+func (v *Viewer) Refusal() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.refusal
+}
+
 func (v *Viewer) beginConnect() (context.Context, context.CancelFunc, uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	v.mu.Lock()
 	p, c := v.peer, v.cancel
 	v.generation++
 	generation := v.generation
-	v.peer, v.cancel = nil, cancel
+	v.peer, v.cancel, v.refusal = nil, cancel, ""
+	if v.closed {
+		cancel()
+	}
 	v.input = nil
 	v.resetStreamLocked()
 	v.clipOffered, v.clipActive, v.pendingClip, v.keyboardPlatform = false, false, nil, ""
@@ -170,6 +194,7 @@ func (v *Viewer) Close() {
 	v.peer = nil
 	v.input = nil
 	v.cancel = nil
+	v.closed = true
 	v.resetStreamLocked()
 	v.clipOffered, v.clipActive, v.pendingClip, v.keyboardPlatform = false, false, nil, ""
 	v.resetDisplaysLocked()
@@ -393,6 +418,26 @@ func (t *TerminalSession) call(method string, params any) error {
 	_, e := t.callResult(method, params)
 	return e
 }
+
+const (
+	// 網路中斷約 30 秒後才判定斷線，之前恢復即可繼續；太早放棄會結束遠端仍在執行的命令列。
+	terminalPatience = 33 * time.Second
+	// 被控端停住過久時，操作會在執行前逾期；舊版因時鐘不符而立即回覆逾期時，不可一直重試。
+	expiredAttempts = 4
+)
+
+// callTerminal 重試執行前就逾期的操作。輸入與輸出都有序號，其餘操作可重複執行，重試不會有副作用。
+func callTerminal(ctx context.Context, call func() (p2p.CommandResponse, error)) (p2p.CommandResponse, error) {
+	for attempt := 1; ; attempt++ {
+		out, err := call()
+		// build 0945 以前的被控端把逾期說成連線已結束；真的結束時由連線本身得知。
+		expired := out.Code == "expired" || out.Code == "failed" && out.Error == "遠端連線已結束"
+		if err == nil || !expired || attempt == expiredAttempts || ctx.Err() != nil {
+			return out, err
+		}
+	}
+}
+
 func (t *TerminalSession) callResult(method string, params any) (p2p.CommandResponse, error) {
 	t.viewer.mu.Lock()
 	p := t.viewer.peer
@@ -400,15 +445,46 @@ func (t *TerminalSession) callResult(method string, params any) (p2p.CommandResp
 	if p == nil {
 		return p2p.CommandResponse{}, fmt.Errorf("遠端尚未連線")
 	}
-	ctx, c := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, c := context.WithTimeout(context.Background(), terminalPatience)
 	defer c()
-	return p.CallCommandParams(ctx, method, mustJSON(params))
+	raw := mustJSON(params)
+	return callTerminal(ctx, func() (p2p.CommandResponse, error) { return p.CallCommandPatient(ctx, method, raw) })
 }
+
+// 被控端先公告內建能力，準備好螢幕擷取等功能後才登記命令列；桌面版同樣最多等 8 秒。
+const terminalAnnounce = 8 * time.Second
+
+func awaitTerminal(supported func() bool, done <-chan struct{}) error {
+	ticker := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在開啟命令列時執行。
+	defer ticker.Stop()
+	deadline := time.Now().Add(terminalAnnounce)
+	for !supported() {
+		select {
+		case <-done:
+			return fmt.Errorf("遠端已斷線")
+		case <-ticker.C:
+			if time.Now().After(deadline) {
+				return fmt.Errorf("對方尚未支援命令列，請更新對方的 YourDesk 後再試。")
+			}
+		}
+	}
+	return nil
+}
+
 func (t *TerminalSession) Open(c, r int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if c < 20 || c > 500 || r < 5 || r > 300 {
 		return fmt.Errorf("終端機大小無效")
+	}
+	t.viewer.mu.Lock()
+	p := t.viewer.peer
+	t.viewer.mu.Unlock()
+	if p == nil {
+		return fmt.Errorf("遠端尚未連線")
+	}
+	if err := awaitTerminal(func() bool { return p.SupportsCommand("terminal.open") }, p.Done()); err != nil {
+		return err
 	}
 	err := t.call("terminal.open", map[string]any{"columns": c, "rows": r})
 	t.open = err == nil
@@ -436,11 +512,13 @@ func (t *TerminalSession) ReadJSON(ack int64) (string, error) {
 	if ack < 0 {
 		return "", fmt.Errorf("輸出序號無效")
 	}
-	r, e := t.callResult("terminal.read", map[string]any{"ack": ack})
+	// 舊版被控端會忽略後兩個欄位，維持每次 4 KiB。
+	r, e := t.callResult("terminal.read", map[string]any{"ack": ack, "limit": 11 << 10, "packed": true})
 	if e != nil {
 		return "", e
 	}
-	return string(r.Result), nil
+	result, e := textpack.UnpackResult(r.Result)
+	return string(result), e
 }
 func (t *TerminalSession) Close() error {
 	t.mu.Lock()
@@ -453,7 +531,20 @@ func (t *TerminalSession) Close() error {
 }
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 
-// SendVideoCapabilities 讓 Android Viewer 在通道建立後公告可解碼的 wire codec。
+// PrepareVideoCapabilities 在 Connect 前設定可解碼的 wire codec。格式隨連線交握送達被控端，
+// 第一張畫面不必等到 Connect 返回後才能決定格式。
+func (v *Viewer) PrepareVideoCapabilities(codecs, hardware []byte) {
+	capabilities := newVideoCapabilities(codecs, hardware)
+	v.mu.Lock()
+	v.videoCapabilities = &capabilities
+	v.mu.Unlock()
+}
+
+func newVideoCapabilities(codecs, hardware []byte) p2p.VideoCapabilities {
+	return p2p.VideoCapabilities{Codecs: bytes.Clone(codecs), Hardware: bytes.Clone(hardware), KeyframeInterval: 10}
+}
+
+// SendVideoCapabilities 讓 Android Viewer 在通道建立後更新可解碼的 wire codec。
 // codec 0 是 JPEG、1 是 H.264、2 是 HEVC；hardware 只列出已通過 MediaCodec
 // 建立測試的硬體候選，Host 會依此選擇編碼器。
 func (v *Viewer) SendVideoCapabilities(codecs, hardware []byte) error {
@@ -463,12 +554,7 @@ func (v *Viewer) SendVideoCapabilities(codecs, hardware []byte) error {
 	if p == nil {
 		return fmt.Errorf("遠端尚未連線")
 	}
-	return p.SendControl(p2p.Control{
-		Type:                 "video-capabilities",
-		Codecs:               append([]byte(nil), codecs...),
-		HardwareDecodeCodecs: append([]byte(nil), hardware...),
-		KeyframeInterval:     10,
-	})
+	return p.SendControl(newVideoCapabilities(codecs, hardware).Control())
 }
 
 // SendControlJSON 傳送既有 control DataChannel JSON 封包。

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 type receiverLog struct {
@@ -46,7 +46,7 @@ func (d logPlayer) process(b []byte) ([]byte, error) {
 }
 
 // receiveAudio 依序送入各包並回傳裝置動作；播放內容為序號，0 表示補償。
-func receiveAudio(t *testing.T, codec string, sequences ...uint64) []string {
+func receiveAudio(t *testing.T, codec string, sequences ...uint64) (events []string) {
 	t.Helper()
 	settings := Settings{Enabled: true, Codec: codec, Profile: "standard", Generation: 1}.Normalized()
 	log := &receiverLog{}
@@ -61,27 +61,24 @@ func receiveAudio(t *testing.T, codec string, sequences ...uint64) []string {
 		}
 		return logDecoder{log}, nil
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	inbox := make(chan []byte)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runReceiver(ctx, open, inbox, func() Settings { return settings }, func(message string) { t.Error(message) })
-	}()
-	for _, sequence := range sequences {
-		data := make([]byte, 8)
-		data[0] = byte(sequence)
-		select {
-		case inbox <- Packet{1, sequence, settings.WireCodec(), data}.Marshal():
-		case <-time.After(5 * time.Second):
-			t.Fatal("receiver stalled")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		inbox := make(chan []byte)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runReceiver(ctx, open, inbox, func() Settings { return settings }, func(message string) { t.Error(message) })
+		}()
+		for _, sequence := range sequences {
+			data := make([]byte, 8)
+			data[0] = byte(sequence)
+			inbox <- Packet{1, sequence, settings.WireCodec(), data}.Marshal()
 		}
-	}
-	// 無緩衝通道：再收下一則無效訊息，表示先前的包已處理完畢。
-	inbox <- []byte("invalid")
-	events := log.snapshot()
-	cancel()
-	<-done
+		synctest.Wait() // 先前的包已處理完畢。
+		events = log.snapshot()
+		cancel()
+		<-done
+	})
 	return events
 }
 

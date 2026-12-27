@@ -10,21 +10,24 @@ import (
 
 // 檔案區塊會同時送出；佇列須容納全部額度，另留給焦點、策略與結束等控制訊息，
 // 否則管道短暫停頓就會拒絕區塊，使傳輸中斷。
-const processInputCapacity = filePendingLimit + 16
+const processInputCapacity = 2*fileBlockLimit + fileOtherLimit + 16
+
+// processInputTimeout 是等候寫入與實際寫入各自的上限；子程序超過此時間不讀取，視為已無回應。
 const processInputTimeout = 10 * time.Second
 
 var errProcessInputBusy = errors.New("子程序控制佇列已滿，請稍後重試")
 
 type processInputMessage struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	data   []byte
-	result chan error
+	ctx      context.Context // 取消後不再寫入；已開始寫入的不受影響。
+	deadline time.Time       // 在此之前沒有輪到就放棄。
+	data     []byte
+	result   chan error
 }
 
 // 每個子程序只有一個寫入者。Write 只入列，不能在 server.mu 內等待管線；
-// Send 供需要確認傳送的呼叫者在鎖外等待。取消正在寫入的訊息時關閉管線，
-// 避免半筆 JSON 與後續命令拼接；os/exec 的 StdinPipe.Close 會解除阻塞寫入。
+// Send 供需要確認傳送的呼叫者在鎖外等待。已開始寫入的訊息一定寫完，避免半筆 JSON
+// 與後續命令拼接；呼叫端取消（例如暫停下載）只讓 Send 立即返回，不可關閉管線，
+// 否則整條連線會隨之結束。寫入持續阻塞時才關閉；os/exec 的 StdinPipe.Close 會解除阻塞。
 type processInput struct {
 	mu      sync.Mutex
 	closed  bool
@@ -32,10 +35,11 @@ type processInput struct {
 	queue   chan processInputMessage
 	done    chan struct{}
 	stopped chan struct{}
+	stalled chan struct{} // 因子程序不讀取而關閉管線。
 }
 
 func newProcessInput(pipe io.WriteCloser) *processInput {
-	w := &processInput{pipe: pipe, queue: make(chan processInputMessage, processInputCapacity), done: make(chan struct{}), stopped: make(chan struct{})}
+	w := &processInput{pipe: pipe, queue: make(chan processInputMessage, processInputCapacity), done: make(chan struct{}), stopped: make(chan struct{}), stalled: make(chan struct{})}
 	go w.run()
 	return w
 }
@@ -47,19 +51,16 @@ func (w *processInput) enqueue(ctx context.Context, data []byte) (<-chan error, 
 	if len(data) > 65536 {
 		return nil, errors.New("子程序控制訊息過長")
 	}
-	ctx, cancel := context.WithTimeout(ctx, processInputTimeout)
-	m := processInputMessage{ctx: ctx, cancel: cancel, data: append([]byte(nil), data...), result: make(chan error, 1)}
+	m := processInputMessage{ctx: ctx, deadline: time.Now().Add(processInputTimeout), data: append([]byte(nil), data...), result: make(chan error, 1)}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
-		cancel()
 		return nil, io.ErrClosedPipe
 	}
 	select {
 	case w.queue <- m:
 		return m.result, nil
 	default:
-		cancel()
 		return nil, errProcessInputBusy
 	}
 }
@@ -106,7 +107,6 @@ func (w *processInput) run() {
 			select {
 			case m := <-w.queue:
 				m.result <- io.ErrClosedPipe
-				m.cancel()
 			default:
 				return
 			}
@@ -117,24 +117,23 @@ func (w *processInput) run() {
 		case <-w.done:
 			return
 		case m := <-w.queue:
-			if err := m.ctx.Err(); err != nil {
+			err := m.ctx.Err()
+			if err == nil && !time.Now().Before(m.deadline) {
+				err = context.DeadlineExceeded
+			}
+			if err != nil {
 				m.result <- err
-				m.cancel()
 				continue
 			}
-			cancelled := make(chan struct{})
-			stop := context.AfterFunc(m.ctx, func() { _ = w.Close(); close(cancelled) })
+			stalled := time.AfterFunc(processInputTimeout, func() {
+				close(w.stalled) // 寫入隨即失敗並結束迴圈，不會再次執行。
+				_ = w.Close()
+			})
 			n, err := w.pipe.Write(m.data)
-			if !stop() {
-				<-cancelled
-			}
+			stalled.Stop()
 			if err == nil && n != len(m.data) {
 				err = io.ErrShortWrite
 			}
-			if contextErr := m.ctx.Err(); contextErr != nil {
-				err = contextErr
-			}
-			m.cancel()
 			m.result <- err
 			if err != nil {
 				_ = w.Close()

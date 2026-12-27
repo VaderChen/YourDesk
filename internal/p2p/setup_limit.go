@@ -47,7 +47,7 @@ func (p *Peer) Answered() bool {
 	if control == nil || control.ReadyState() != webrtc.DataChannelStateOpen {
 		return false
 	}
-	for _, stat := range p.pc.GetStats() {
+	for _, stat := range p.rtc().GetStats() {
 		if s, ok := stat.(webrtc.SCTPTransportStats); ok {
 			return s.BytesReceived > 0
 		}

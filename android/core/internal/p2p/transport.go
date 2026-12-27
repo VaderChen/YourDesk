@@ -20,6 +20,8 @@ type transportDescription struct {
 	NegotiationVersion int                  `json:"transportNegotiation,omitempty"`
 	Capabilities       []peertransport.Mode `json:"transportCapabilities,omitempty"`
 	Transport          *transportOffer      `json:"transport,omitempty"`
+	Video              *VideoCapabilities   `json:"video,omitempty"`
+	OfferHash          string               `json:"offerHash,omitempty"` // answer 所依據的 offer；舊版不附。
 }
 type transportOffer struct {
 	Version int                `json:"version"`
@@ -42,10 +44,20 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 	settings.SetSCTPRTOMax(retransmitTimeoutLimit)
 	settings.SetICEMaxBindingRequests(pathCheckLimit)
 	settings.SetDTLSRetransmissionInterval(handshakeRetransmitInterval)
+	// 將 SCTP 的初始參數放進已簽章的連線描述，省去兩次往返；對端未提供時自動改用一般交握。
+	settings.EnableSctpSnap(true)
 	// 兩端只交換實際 IP，不使用 .local 名稱。行動網路介面不支援群播時，
 	// ICE 啟動 mDNS 失敗後不會關閉已開啟的 socket。
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	if link == nil {
+		network, err := newBoundedNet()
+		if err != nil {
+			return nil, nil, err
+		}
+		if avoidLinkLocal(network) {
+			settings.SetIPFilter(func(ip net.IP) bool { return !isLinkLocal(ip) })
+		}
+		settings.SetNet(network)
 		pc, err := newAPI(settings).NewPeerConnection(connectionConfig(signal))
 		return pc, nil, err
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 
@@ -85,13 +84,13 @@ func TestFilesFailureClassificationSurvivesPrivateBridge(t *testing.T) {
 	for _, tc := range []struct{ name, responseCode, wantCode string }{
 		{"remote-interrupted", agentremote.CodeRequestInterrupted, "files_request_interrupted"},
 		{"remote-missing", "failed", ""},
+		{"remote-full", agentremote.CodeNoSpace, "files_no_space"},
 		{"remote-denied", "failed", ""},
 		{"remote-invalid", "invalid_request", ""},
 		{"remote-unsupported", "unsupported_method", ""},
 		{"untyped-deadline-message", "", ""},
 		{"local-timeout", "", "files_request_interrupted"},
 		{"local-pipe-closed", "", "files_request_interrupted"},
-		{"local-pending-full", "", "files_request_interrupted"},
 		{"remote-ended", "", "files_session_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,12 +99,6 @@ func TestFilesFailureClassificationSurvivesPrivateBridge(t *testing.T) {
 			t.Cleanup(func() { input.Close(); waitProcessInput(t, input.stopped) })
 			remote := &process{kind: "viewer", fileConnection: true, stage: "connected", terminalInstance: "current", stdin: input, done: make(chan struct{})}
 			s := &server{children: map[string]*process{"viewer:one": remote}, token: "http-test-token", origin: "http://127.0.0.1:1234"}
-			if tc.name == "local-pending-full" {
-				remote.agentPending = make(map[string]chan agentremote.Response)
-				for id := range filePendingLimit {
-					remote.agentPending[strconv.Itoa(id)] = make(chan agentremote.Response, 1)
-				}
-			}
 			if tc.name == "local-pipe-closed" {
 				input.Close()
 			}
@@ -117,7 +110,7 @@ func TestFilesFailureClassificationSurvivesPrivateBridge(t *testing.T) {
 			w := httptest.NewRecorder()
 			done := make(chan struct{})
 			go func() { defer close(done); s.api(w, r) }()
-			if tc.name != "local-pending-full" && tc.name != "local-pipe-closed" {
+			if tc.name != "local-pipe-closed" {
 				var request struct{ Agent agentremote.Request }
 				select {
 				case data := <-pipe.messages:
