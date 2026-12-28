@@ -7,7 +7,7 @@ toolchain go1.27.3
 require (
 	github.com/coder/websocket v1.8.14
 	github.com/creack/pty v1.1.24
-	github.com/hajimehoshi/ebiten/v2 v2.9.3
+	github.com/hajimehoshi/ebiten/v2 v2.9.11
 	github.com/kbinani/screenshot v0.0.0-20250624051815-089614a94018
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e
 	github.com/modelcontextprotocol/go-sdk v1.4.0
@@ -19,7 +19,7 @@ require (
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55
 	github.com/tailscale/tailcat v0.6.1-0.20260909154426-91dc4979bd4a
 	github.com/webview/webview_go v0.0.0-20240831120633-6173450d4dd6
-	golang.org/x/image v0.41.0
+	golang.org/x/image v0.43.0
 	golang.org/x/sys v0.47.0
 	tailscale.com v1.103.0-pre.0.20260904030409-31d8badb3bfb
 )
