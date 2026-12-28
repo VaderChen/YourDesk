@@ -96,7 +96,7 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 	receive(response.Raw, 2)
 	receive(response.Raw, 3)
 	// 對外的連接埠與本機 socket 不同。
-	path := pathKey{local: "203.0.113.1", localPort: 5000, socket: 1, remote: "10.0.0.2", remotePort: 2}
+	path := pathKey{local: "203.0.113.1", localPort: 5000, socket: localSocket{port: 1}, remote: "10.0.0.2", remotePort: 2}
 	paths.use(path)
 	// 檢視端沒有表明支援改道時，連上後只檢查使用中的路徑，中斷時也一樣。
 	for range 30 {
@@ -126,7 +126,7 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 	}
 	// 另一個本機 socket 送往相同對端仍是備用路徑。
 	other := newProbeLimitUDP(inner, paths)
-	other.socket = 7
+	other.socket.port = 7
 	other.targets[probeKey(selected.AddrPort())] = probeTarget{answered: true, sent: now}
 	before := inner.sent
 	now = now.Add(2 * time.Second)
@@ -148,6 +148,15 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 
 // twoPathPeers 的兩端各有兩個位址；cut 指定的位址不再收送任何封包，"*" 代表全部。
 func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer, paths *pathFailover) {
+	t.Helper()
+	return filteredPathPeers(t, func(from, to string, _ []byte) bool {
+		ip := cut.Load()
+		return ip != nil && (*ip == "*" || from == *ip || to == *ip)
+	})
+}
+
+// filteredPathPeers 的兩端各有兩個位址；drop 決定由 from 送往 to 的封包是否遺失。
+func filteredPathPeers(t *testing.T, drop func(from, to string, packet []byte) bool) (host, viewer *Peer, paths *pathFailover) {
 	t.Helper()
 	check := func(err error) {
 		t.Helper()
@@ -179,10 +188,9 @@ func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer
 	host, paths = peer(true, "10.0.0.1", "10.0.0.11")
 	viewer, _ = peer(false, "10.0.0.2", "10.0.0.12")
 	router.AddChunkFilter(func(c vnet.Chunk) bool {
-		if ip := cut.Load(); ip != nil && (*ip == "*" || strings.HasPrefix(c.SourceAddr().String(), *ip+":") || strings.HasPrefix(c.DestinationAddr().String(), *ip+":")) {
-			return false
-		}
-		return true
+		from, _, _ := strings.Cut(c.SourceAddr().String(), ":")
+		to, _, _ := strings.Cut(c.DestinationAddr().String(), ":")
+		return !drop(from, to, c.UserData())
 	})
 	check(router.Start())
 	t.Cleanup(func() { _ = router.Stop() })
@@ -197,7 +205,15 @@ func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer
 			host.handleCommand(c)
 		}
 	})
+	host.audio, err = host.pc.CreateDataChannel(AudioChannel, audioChannelOptions())
+	check(err)
 	viewer.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if dc.Label() == AudioChannel {
+			viewer.mu.Lock()
+			viewer.audio = dc
+			viewer.mu.Unlock()
+			return
+		}
 		viewer.mu.Lock()
 		viewer.control = dc
 		viewer.mu.Unlock()
@@ -211,6 +227,7 @@ func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer
 			}
 		})
 	})
+	paths.allowSwitch() // 正式連線由 answer 得知。
 	exchange := func(from, to *webrtc.PeerConnection, create func() (webrtc.SessionDescription, error)) {
 		t.Helper()
 		description, err := create()
@@ -345,7 +362,10 @@ func TestCommandWaitsThroughPathSwitch(t *testing.T) {
 	paths.mu.Lock()
 	victim := paths.selected.local
 	paths.mu.Unlock()
-	cut.Store(&victim)
+	// 改道通常不到 3 秒；先全部中斷，讓停頓超過一般指令的期限。
+	all := "*"
+	cut.Store(&all)
+	time.AfterFunc(commandTimeout+2*time.Second, func() { cut.Store(&victim) })
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	impatient := make(chan error, 1)

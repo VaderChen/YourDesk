@@ -128,6 +128,7 @@ type Peer struct {
 	audioHeld           [][]byte
 	pathDelay           networkDelay
 	paths               *pathFailover // 建立連線時設定，之後不變。
+	pathMoves           atomic.Uint32 // 檢視端改道的次數。
 	tail                tailProbe
 	control             *webrtc.DataChannel
 	audio               *webrtc.DataChannel
@@ -309,6 +310,9 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	if answer.Video != nil && onControl != nil {
 		onControl(answer.Video.Control())
 	}
+	if answer.PathFailover {
+		paths.allowSwitch()
+	}
 	if err := remoteDescription(pc, answer.SessionDescription); err != nil {
 		_ = pc.Close()
 		return nil, err
@@ -390,6 +394,8 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 		}
 		if mode != peertransport.Native {
 			answer.Transport = &transportOffer{Version: 1, Mode: mode}
+		} else {
+			answer.PathFailover = true
 		}
 		if options.video != nil {
 			if capabilities, ok := options.video(); ok {

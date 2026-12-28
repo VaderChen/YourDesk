@@ -24,6 +24,8 @@ type transportDescription struct {
 	Transport          *transportOffer      `json:"transport,omitempty"`
 	Video              *VideoCapabilities   `json:"video,omitempty"`
 	OfferHash          string               `json:"offerHash,omitempty"` // answer 所依據的 offer；舊版不附。
+	// PathFailover 在 answer 中表示檢視端支援改道；能力公告要等加密交握完成，趕不上交握期間的改道。
+	PathFailover bool `json:"pathFailover,omitempty"`
 }
 
 // answersOther 判斷 answer 是否依據另一份 offer，例如重新註冊前的那一份；套用後無法連上，
