@@ -40,7 +40,7 @@ IP 허용 목록은 기본으로 켜져 있고 `127.0.0.1`만 허용합니다. �
 
 ## 다운로드와 시작
 
-연결과 화면이 더 빨라지고 데이터 사용량이 줄었습니다. 파일 전송도 빨라지고 멈춘 뒤 자동으로 이어지며, 클립보드, 원격 오디오, 재연결 문제를 수정했습니다. 변경 사항과 검증 범위는 [1.26.1227 build 1720 릴리스 노트](RELEASE-1.26.1227-build-1720.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
+네트워크에서 패킷이 많이 손실되면 사용할 수 있는 다른 경로로 자동 전환해 화면이 오래 멈추지 않으며, 멈춘 뒤 재연결도 빨라졌습니다. 변경 사항과 검증 범위는 [1.26.1228 build 0930 릴리스 노트](RELEASE-1.26.1228-build-0930.md)를 참고하세요. Android는 [업데이트 자동 감지·다운로드](ANDROID-UPDATES.md)를 지원합니다. 1.26.1003 build 2028 이전 버전은 한 번 수동 업데이트해야 하며, 모든 업데이트 설치는 Android에서 확인해야 합니다.
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest)에서 macOS Apple Silicon용 DMG, Windows x64 또는 Windows ARM64 Portable ZIP을 받으세요. macOS 패키지는 서명 및 Apple 공증을 완료했습니다. 휴대폰용 Viewer는 [Android 릴리스](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)에서 다운로드하세요.
 

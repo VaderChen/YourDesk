@@ -40,7 +40,7 @@ IP 許可リストは初期状態で有効、許可先は `127.0.0.1` のみで�
 
 ## ダウンロードと使い方
 
-接続と画面表示が速くなり、通信量も減りました。ファイル転送も速くなり、停止後は自動的に再開します。クリップボード、リモート音声、再接続の問題も修正しました。変更内容と検証範囲は [1.26.1227 build 1720 リリースノート](RELEASE-1.26.1227-build-1720.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
+ネットワークで多くのパケットが失われたときに、利用できる別の経路へ自動的に切り替え、画面が長時間止まらないようにしました。停止後の再接続も速くなりました。変更内容と検証範囲は [1.26.1228 build 0930 リリースノート](RELEASE-1.26.1228-build-0930.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) から、macOS Apple Silicon 用 DMG、Windows x64 または Windows ARM64 用 Portable ZIPをダウンロードしてください。macOS 版は署名・Apple 公証済みです。スマートフォン向け Viewer は [Android リリース](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)からダウンロードしてください。
 
