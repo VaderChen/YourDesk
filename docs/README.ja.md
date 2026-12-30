@@ -40,7 +40,7 @@ IP 許可リストは初期状態で有効、許可先は `127.0.0.1` のみで�
 
 ## ダウンロードと使い方
 
-ウインドウが見えない間に Mac がスリープと復帰を 2 回繰り返すと、macOS の接続ウインドウが完全に停止する問題を修正しました。変更内容と検証範囲は [1.26.1228 build 1215 リリースノート](RELEASE-1.26.1228-build-1215.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
+低速なネットワークでも画面が滑らかになり、短い中断からの復帰も速くなりました。ファイル転送と貼り付けも速くなり、macOS の CPU とメモリの使用量も減りました。変更内容と検証範囲は [1.26.1230 build 1446 リリースノート](RELEASE-1.26.1230-build-1446.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) から、macOS Apple Silicon 用 DMG、Windows x64 または Windows ARM64 用 Portable ZIPをダウンロードしてください。macOS 版は署名・Apple 公証済みです。スマートフォン向け Viewer は [Android リリース](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)からダウンロードしてください。
 
