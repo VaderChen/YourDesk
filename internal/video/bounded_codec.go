@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/draw"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 	"yourdesk/internal/nativeframe"
@@ -98,12 +99,25 @@ func boundDecoder(stalled *atomic.Bool, create func() (IntraDecoder, error)) (In
 	return &boundedDecoder{c}, nil
 }
 func (d *boundedDecoder) Decode(payload []byte) (image.Image, error) {
+	return d.decode(payload, IntraDecoder.Decode)
+}
+
+func (d *boundedDecoder) DecodeNative(payload []byte) (image.Image, error) {
+	return d.decode(payload, func(resource IntraDecoder, payload []byte) (image.Image, error) {
+		if value, ok := resource.(nativeDecoder); ok {
+			return value.DecodeNative(payload)
+		}
+		return resource.Decode(payload)
+	})
+}
+
+func (d *boundedDecoder) decode(payload []byte, run func(IntraDecoder, []byte) (image.Image, error)) (image.Image, error) {
 	if len(payload) == 0 || len(payload) > 32<<20 {
 		return nil, ErrVideoUnavailable
 	}
 	payload = slices.Clone(payload)
 	r := d.call(func(resource IntraDecoder) codecOutput {
-		img, err := resource.Decode(payload)
+		img, err := run(resource, payload)
 		backend, mode := "unknown", "unknown"
 		if value, ok := resource.(BackendReporter); ok {
 			backend = value.Backend()
@@ -129,6 +143,36 @@ type boundedEncoder struct {
 	*boundedCodec[IntraEncoder]
 	// 工作者與呼叫端常在不同 P；sync.Pool 的私有槽無法跨 P 取回，會反覆配置整張影格。
 	pixels atomic.Pointer[image.RGBA]
+
+	// 設定隨下一次編碼一起套用。呼叫端每張影格都會重設，逐項交給工作者要各切換一次執行緒。
+	mu      sync.Mutex
+	wanted  encoderSettings
+	applied encoderSettings // 只由工作者存取。
+}
+
+// encoderSettings 的 interval 與 fps 為零代表尚未設定，沿用編碼器的預設值。
+type encoderSettings struct {
+	interval, rate, fps int
+	still               bool
+}
+
+func (e *boundedEncoder) apply(resource IntraEncoder, s encoderSettings) {
+	if value, ok := resource.(GOPEncoder); ok && s.interval != e.applied.interval {
+		value.SetKeyframeInterval(s.interval)
+	}
+	if value, ok := resource.(RateEncoder); ok && (s.rate != e.applied.rate || s.fps != e.applied.fps) {
+		value.SetRate(s.rate, s.fps)
+	}
+	if value, ok := resource.(StillEncoder); ok && s.still != e.applied.still {
+		value.SetStill(s.still)
+	}
+	e.applied = s
+}
+
+func (e *boundedEncoder) change(update func(*encoderSettings)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	update(&e.wanted)
 }
 
 func boundEncoder(stalled *atomic.Bool, create func() (IntraEncoder, error)) (IntraEncoder, error) {
@@ -156,8 +200,12 @@ func (e *boundedEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 		draw.Draw(copy, copy.Bounds(), src, b.Min, draw.Src)
 		input, release = copy, func() { e.pixels.Store(copy) }
 	}
+	e.mu.Lock()
+	settings := e.wanted
+	e.mu.Unlock()
 	r := e.call(func(resource IntraEncoder) codecOutput {
 		defer release()
+		e.apply(resource, settings)
 		data, err := resource.Encode(input, quality)
 		backend := "unknown"
 		if value, ok := resource.(BackendReporter); ok {
@@ -178,26 +226,11 @@ func (e *boundedEncoder) RequestKeyframe() bool {
 	return r.err == nil
 }
 func (e *boundedEncoder) SetStill(still bool) {
-	e.call(func(resource IntraEncoder) codecOutput {
-		if value, ok := resource.(StillEncoder); ok {
-			value.SetStill(still)
-		}
-		return codecOutput{}
-	})
+	e.change(func(s *encoderSettings) { s.still = still })
 }
 func (e *boundedEncoder) SetRate(rate, fps int) {
-	e.call(func(resource IntraEncoder) codecOutput {
-		if value, ok := resource.(RateEncoder); ok {
-			value.SetRate(rate, fps)
-		}
-		return codecOutput{}
-	})
+	e.change(func(s *encoderSettings) { s.rate, s.fps = rate, fps })
 }
 func (e *boundedEncoder) SetKeyframeInterval(gop int) {
-	e.call(func(resource IntraEncoder) codecOutput {
-		if value, ok := resource.(GOPEncoder); ok {
-			value.SetKeyframeInterval(gop)
-		}
-		return codecOutput{}
-	})
+	e.change(func(s *encoderSettings) { s.interval = gop })
 }

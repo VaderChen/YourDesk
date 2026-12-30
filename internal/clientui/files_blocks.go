@@ -2,16 +2,20 @@ package clientui
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"sync"
 	"time"
+
+	"yourdesk/internal/p2p"
 )
 
 const (
-	downloadBlock    = 4096
-	downloadWindow   = 16 // 與被控端公告的額度相同；較小的額度由轉送程序排隊。
-	downloadMaxBlock = 11 * 1024
+	downloadBlock  = 4096
+	downloadWindow = 16 // 與被控端公告的額度相同；較小的額度由轉送程序排隊。
+	// 與被控端可告知的最大上限相同；舊版被控端最多 11 KiB。
+	downloadMaxBlock = p2p.MaxCommandData
+	// 一塊編碼後加上其他欄位的大小；其他操作的回覆都在 16 KiB 以內。
+	downloadMaxReply = downloadMaxBlock/3*4 + 4096
 	// 放大區塊時，自己造成的排隊延遲目標；同一條網路上的影像與輸入會一起延遲。
 	downloadExtraDelay = 10 * time.Millisecond
 )
@@ -95,6 +99,7 @@ type downloadedBlock struct {
 	NextOffset int64  `json:"nextOffset"`
 	EOF        bool   `json:"eof"`
 
+	content        []byte // 還原後的檔案內容。
 	offset, length int64
 	elapsed        time.Duration
 	err            error
@@ -123,7 +128,7 @@ func (c *fileDownloadClient) readBlocks(ctx context.Context, control *fileDownlo
 			defer workers.Done()
 			block := downloadedBlock{offset: offset, length: length}
 			started := time.Now()
-			block.err = c.call(ctx, "read", map[string]any{"path": path, "offset": offset, "length": block.length, "modified": meta.Modified, "size": meta.Size}, &block)
+			block.err = c.readBlock(ctx, map[string]any{"path": path, "offset": offset, "length": block.length, "modified": meta.Modified, "size": meta.Size}, &block)
 			block.elapsed = time.Since(started)
 			done <- block
 		}()
@@ -131,7 +136,6 @@ func (c *fileDownloadClient) readBlocks(ctx context.Context, control *fileDownlo
 	}
 	window := newBlockWindow(meta.Block)
 	var pending []<-chan downloadedBlock
-	var decoded []byte
 	for next := offset; next < meta.Size || len(pending) > 0; {
 		for len(pending) < window.requests() && next < meta.Size {
 			length := min(window.length(), meta.Size-next)
@@ -146,13 +150,11 @@ func (c *fileDownloadClient) readBlocks(ctx context.Context, control *fileDownlo
 		if block.err != nil {
 			return block.err
 		}
-		var err error
-		decoded, err = base64.StdEncoding.AppendDecode(decoded[:0], []byte(block.Data))
 		end := block.offset + block.length
-		if err != nil || int64(len(decoded)) != block.length || block.Bytes != len(decoded) || block.NextOffset != end || block.EOF != (end == meta.Size) {
+		if int64(len(block.content)) != block.length || block.Bytes != len(block.content) || block.NextOffset != end || block.EOF != (end == meta.Size) {
 			return errors.New("遠端檔案區塊不完整或已變更")
 		}
-		if err := accept(decoded); err != nil {
+		if err := accept(block.content); err != nil {
 			return err
 		}
 		window.observe(block.elapsed)

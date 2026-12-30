@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -82,33 +82,61 @@ func parseFilesAddress(address string) (*url.URL, url.Values, error) {
 }
 
 func (c *fileDownloadClient) call(ctx context.Context, action string, params, out any) error {
+	info, _, err := c.request(ctx, action, params, "application/json")
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(info, out)
+}
+
+// readBlock 取回一塊檔案內容；伺服器以原始位元組回覆，很小的內容或舊格式仍是 base64。
+func (c *fileDownloadClient) readBlock(ctx context.Context, params any, block *downloadedBlock) error {
+	info, data, err := c.request(ctx, "read", params, rawContentType)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(info, block); err != nil {
+		return err
+	}
+	if data == nil {
+		if data, err = base64.StdEncoding.DecodeString(block.Data); err != nil {
+			data = nil // 無法還原的內容由長度檢查回報為不完整。
+		}
+	}
+	block.Data, block.content = "", data
+	return nil
+}
+
+// request 送出一項操作；data 只在伺服器以原始位元組回覆時才有內容。
+func (c *fileDownloadClient) request(ctx context.Context, action string, params any, accept string) (info json.RawMessage, data []byte, err error) {
 	c.mu.RLock()
 	instance := c.instance
 	c.mu.RUnlock()
 	body, err := json.Marshal(map[string]any{"session": c.session, "instance": instance, "action": action, "params": params})
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	req.Header.Set("Accept", accept)
 	req.Header.Set("X-YourDesk-Token", c.token)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return &fileDownloadCallError{"下載連線中斷；請重新連線後繼續", true}
+		return nil, nil, &fileDownloadCallError{"下載連線中斷；請重新連線後繼續", true}
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 16385))
+	reply, err := readSized(res.Body, res.ContentLength, downloadMaxReply)
 	if err != nil {
-		return &fileDownloadCallError{"檔案傳輸回應中斷", true}
+		return nil, nil, &fileDownloadCallError{"檔案傳輸回應中斷", true}
 	}
-	if len(data) > 16384 {
-		return &fileDownloadCallError{"檔案傳輸回應過大", false}
+	if len(reply) > downloadMaxReply {
+		return nil, nil, &fileDownloadCallError{"檔案傳輸回應過大", false}
 	}
 	if res.StatusCode != http.StatusOK {
 		var failure struct {
@@ -116,12 +144,15 @@ func (c *fileDownloadClient) call(ctx context.Context, action string, params, ou
 			Code  string `json:"code"`
 		}
 		message := "檔案傳輸失敗"
-		if json.Unmarshal(data, &failure) == nil && failure.Error != "" {
+		if json.Unmarshal(reply, &failure) == nil && failure.Error != "" {
 			message = failure.Error
 		}
-		return &fileDownloadCallError{message, failure.Code == "files_session_unavailable" || failure.Code == "files_request_interrupted" || res.StatusCode >= 500 || res.StatusCode == 408 || res.StatusCode == 429}
+		return nil, nil, &fileDownloadCallError{message, failure.Code == "files_session_unavailable" || failure.Code == "files_request_interrupted" || res.StatusCode >= 500 || res.StatusCode == 408 || res.StatusCode == 429}
 	}
-	return json.Unmarshal(data, out)
+	if res.Header.Get("Content-Type") == rawContentType {
+		return splitRaw(reply)
+	}
+	return reply, nil, nil
 }
 
 type fileDownloadMetadata struct {

@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"time"
 	"yourdesk/internal/agentremote"
+	"yourdesk/internal/cpulimit"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/parentlink"
 	"yourdesk/internal/peertransport"
@@ -26,6 +28,8 @@ func setupError(reason string) error {
 
 // Run 執行到連線結束；files 為真時只傳檔，不開 Shell。
 func Run(address, room string, mode peertransport.Mode, files bool) error {
+	defer cpulimit.Limit()()
+	defer framepool.SpaceGarbage()()
 	method, prefix := "terminal.open", "terminal."
 	unsupported := "對方尚未支援命令列，請更新對方的 YourDesk 後再試。"
 	if files {

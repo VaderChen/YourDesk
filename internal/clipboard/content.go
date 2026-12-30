@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"image/png"
-	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -36,5 +35,5 @@ func validImage(data []byte) error {
 	return nil
 }
 func validText(data []byte) bool {
-	return len(data) <= MaxTextBytes && utf8.Valid(data) && !strings.ContainsRune(string(data), 0)
+	return len(data) <= MaxTextBytes && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0
 }

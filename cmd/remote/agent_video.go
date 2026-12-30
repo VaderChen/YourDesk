@@ -36,6 +36,7 @@ func (g *game) applyAgentVideo(result agentVideoResult) {
 		if result.frame != nil {
 			bounds := result.frame.Bounds()
 			g.frame = agentvideo.Full().Crop(result.frame)
+			g.changed = allRows(bounds.Dy())
 			g.width, g.height = bounds.Dx(), bounds.Dy()
 			g.frameViewID = result.state.ViewID
 			if g.agentHeadless {

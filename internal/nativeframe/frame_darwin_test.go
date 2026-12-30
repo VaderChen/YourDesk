@@ -3,8 +3,10 @@
 package nativeframe
 
 import (
+	"bytes"
 	"image"
 	"image/draw"
+	"math/rand/v2"
 	"runtime"
 	"testing"
 
@@ -122,4 +124,93 @@ func TestAbandonedFramesAreCollected(t *testing.T) {
 	}
 	runtime.GC()
 	runtime.GC()
+}
+
+// 解碼後直接更新目前的影格：結果須與整張轉換相同，回報的段須剛好是有變動的段。
+func TestMergeMatchesConversionAndReportsChanges(t *testing.T) {
+	random := rand.New(rand.NewPCG(5, 6))
+	for _, size := range []image.Point{{1, 1}, {15, 7}, {16, 16}, {17, 33}, {130, 61}, {1920, 64}} {
+		current := pattern(size.X, size.Y)
+		for step := range 60 {
+			next := image.NewRGBA(current.Rect)
+			copy(next.Pix, current.Pix)
+			for range random.IntN(4) { // 每次只改一個色彩通道，須能在任何位置偵測到。
+				p := random.IntN(size.X*size.Y)*4 + random.IntN(3)
+				next.Pix[p] ^= 1 << random.IntN(8)
+			}
+			rows := (size.Y + 14) / 15
+			var want uint64
+			for y := range size.Y {
+				if row := y * next.Stride; !bytes.Equal(next.Pix[row:row+next.Stride], current.Pix[row:row+next.Stride]) {
+					want |= 1 << (y / rows)
+				}
+			}
+			f := mustFrame(t, next)
+			changed, ok := f.Merge(current, rows)
+			f.Release()
+			if !ok || changed != want || !equal(current, next) {
+				t.Fatalf("%v 第 %d 次：回報 %b，應為 %b；像素相同 %v", size, step, changed, want, equal(current, next))
+			}
+		}
+	}
+}
+
+func TestMergeRejectsUnusableTargets(t *testing.T) {
+	src := pattern(8, 4)
+	f := mustFrame(t, src)
+	dst := image.NewRGBA(src.Rect)
+	for name, bad := range map[string]struct {
+		dst  *image.RGBA
+		rows int
+	}{"沒有目標": {nil, 1}, "尺寸不同": {image.NewRGBA(image.Rect(0, 0, 8, 5)), 1}, "段落無效": {dst, 0}, "像素不足": {&image.RGBA{Pix: dst.Pix[:100], Stride: 32, Rect: dst.Rect}, 1}} {
+		if _, ok := f.Merge(bad.dst, bad.rows); ok {
+			t.Errorf("%s仍回報成功", name)
+		}
+	}
+	f.Release()
+	if _, ok := f.Merge(dst, 1); ok || !equal(dst, image.NewRGBA(dst.Rect)) {
+		t.Error("釋放後仍寫入像素")
+	}
+}
+
+func BenchmarkUpdateFrame(b *testing.B) {
+	src := pattern(1920, 1080)
+	f, err := New(1920, 1080)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Release()
+	if err := f.Write(src); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("轉換後比較", func(b *testing.B) {
+		current := pattern(1920, 1080)
+		b.ReportAllocs()
+		for b.Loop() {
+			f.Invalidate()
+			if !bytes.Equal(f.RGBA().Pix, current.Pix) {
+				b.Fatal("像素不同")
+			}
+		}
+	})
+	b.Run("直接更新", func(b *testing.B) {
+		current := pattern(1920, 1080)
+		b.ReportAllocs()
+		for b.Loop() {
+			if changed, ok := f.Merge(current, 72); !ok || changed != 0 {
+				b.Fatal("像素不同")
+			}
+		}
+	})
+	b.Run("直接更新、整張改變", func(b *testing.B) {
+		current := pattern(1920, 1080)
+		for b.Loop() {
+			for y := range 1080 {
+				current.Pix[y*current.Stride] ^= 1
+			}
+			if changed, ok := f.Merge(current, 72); !ok || changed != 1<<15-1 {
+				b.Fatal("變動不符")
+			}
+		}
+	})
 }

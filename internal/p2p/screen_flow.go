@@ -135,15 +135,18 @@ func (p *Peer) WaitScreen(ctx context.Context) error {
 // 參考，短暫壅塞時等待比捨棄便宜；上游因此反壓，改為略過尚未編碼的畫面。
 func (p *Peer) waitScreenWritable(ctx context.Context, dc *webrtc.DataChannel) error {
 	var ticker *time.Ticker
+	stalled := false
 	lowest, progressed := dc.BufferedAmount(), time.Now()
 	for {
 		if dc.ReadyState() != webrtc.DataChannelStateOpen {
 			return ErrFrameDropped
 		}
 		if p.screenWritable(dc) {
-			return nil
-		}
-		if ticker == nil {
+			if p.screenLinkWritable(dc) {
+				return nil
+			}
+		} else if !stalled {
+			stalled = true
 			p.screenPacer.lost(time.Now()) // 尾端整段遺失時沒有缺口可以判斷，只會看到佇列停滯。
 		}
 		if buffered := dc.BufferedAmount(); buffered < lowest {
@@ -160,6 +163,7 @@ func (p *Peer) waitScreenWritable(ctx context.Context, dc *webrtc.DataChannel) e
 			return ctx.Err()
 		case <-p.Done():
 			return errors.New("連線已結束")
+		case <-p.screenWake:
 		case <-ticker.C:
 		}
 	}

@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -24,7 +25,44 @@ const (
 	// 往返時間更長時會明顯斷音，因此有聲音時不暫停。
 	lossAudioDelay = 30 * time.Millisecond
 	lossAudioHeld  = 8
+	// 超過此時間沒有新訊息的通道，不會再有剛送達而尚未取走的資料。
+	arrivalRecent = 500 * time.Millisecond
 )
+
+// arrivals 記錄影像以外各通道最近送出的訊息大小。接收端在程式取走資料之前就送出確認，
+// 剛收齊的訊息當時仍占用接收視窗；貼上檔案時幾乎每次確認都是如此，沒有扣除就會誤判為缺口。
+type arrivals struct {
+	mu       sync.Mutex
+	channels map[string]arrival
+}
+
+type arrival struct {
+	size int // 這段時間內最大的一筆。
+	at   time.Time
+}
+
+func (a *arrivals) add(channel string, size int, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.channels == nil {
+		a.channels = make(map[string]arrival, 3)
+	}
+	if last := a.channels[channel]; now.Sub(last.at) < arrivalRecent {
+		size = max(size, last.size)
+	}
+	a.channels[channel] = arrival{size, now}
+}
+
+func (a *arrivals) total(now time.Time) (total uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, last := range a.channels {
+		if now.Sub(last.at) < arrivalRecent {
+			total += uint64(last.size)
+		}
+	}
+	return total
+}
 
 // lossPause 找出重送後仍未補上的缺口。接收端會從接收視窗扣除已收到但因缺口而無法依序交付的資料，
 // 所以視窗減少的量就是在途與卡住的資料；只有依序交付才會使它回升。只由影像的傳送工作者使用。
@@ -37,7 +75,7 @@ type lossPause struct {
 	overdue bool
 }
 
-// stuck 在送出前呼叫。window 是目前的接收視窗，buffered 與 others 是影像及其他通道的未確認量，
+// stuck 在送出前呼叫。window 是目前的接收視窗，buffered 是影像的未確認量，others 是其他通道在途與剛送達的量，
 // partial 是接收端尚未取走的分片，沒有缺口也會占用視窗。
 func (l *lossPause) stuck(window, buffered, partial, others uint64, now time.Time, delay time.Duration) bool {
 	l.window = max(l.window, window)
@@ -72,6 +110,7 @@ func (p *Peer) waitLossRecovery(ctx context.Context, dc *webrtc.DataChannel) err
 		}
 	}
 	stats, now := p.rtc().SCTP().Stats(), time.Now()
+	others += p.arrivals.total(now)
 	delay := time.Duration(stats.SmoothedRoundTripTime * float64(time.Second))
 	stuck := p.lossPause.stuck(uint64(stats.ReceiverWindow), lowest, p.screenQueue.partial(lowest), others, now, delay)
 	if p.lossPause.overdue {

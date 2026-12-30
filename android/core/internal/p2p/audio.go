@@ -1,6 +1,10 @@
 package p2p
 
-import "github.com/pion/webrtc/v4"
+import (
+	"time"
+
+	"github.com/pion/webrtc/v4"
+)
 
 // 聲音與畫面分流；只保留最近八包，接收回呼不等待解碼或播放。
 func (p *Peer) bindAudio(dc *webrtc.DataChannel) {
@@ -43,3 +47,6 @@ func (p *Peer) ReadAudioPacket() []byte {
 		return nil
 	}
 }
+
+// audioPlaying 供中斷後的補送判斷是否正在送出聲音；手機只接收聲音。
+func (p *Peer) audioPlaying(time.Time) bool { return false }

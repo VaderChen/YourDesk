@@ -24,6 +24,7 @@ func TestSharedSourcesMatchDesktop(t *testing.T) {
 		"p2p/newer_offer_test.go",
 		"p2p/retransmit.go",
 		"p2p/setup_limit.go",
+		"p2p/stall_probe.go",
 		"p2p/tail_probe.go",
 		"p2p/video_capabilities.go",
 		"security/pairing.go",

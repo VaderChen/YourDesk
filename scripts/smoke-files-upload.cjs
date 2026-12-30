@@ -8,7 +8,7 @@ const MiB=1<<20,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const page=await browser.newPage(),errors=[],actions=new Map();
   page.on('pageerror',error=>errors.push(error.message));
   page.on('console',message=>{if(message.type()==='error'&&!/status of 400/.test(message.text()))errors.push(message.text());});
-  page.on('request',request=>{if(request.url().endsWith('/api/files')){const {action}=request.postDataJSON();actions.set(action,(actions.get(action)||0)+1);}});
+  page.on('request',request=>{if(request.url().endsWith('/api/files')){const raw=request.postDataBuffer(),{action}=JSON.parse(request.headers()['content-type']==='application/octet-stream'?raw.subarray(4,4+raw.readUInt32BE(0)):raw);actions.set(action,(actions.get(action)||0)+1);}});
   const until=async(what,ready,timeout=30000)=>{const end=Date.now()+timeout;for(;;){const value=await ready();if(value)return value;if(Date.now()>end)throw new Error(`逾時：${what}；${JSON.stringify(await rows())}`);await sleep(25);}};
   const rows=()=>page.locator('#files-queue li').evaluateAll(items=>items.map(item=>({name:item.querySelector('.transfer-name').textContent,text:item.querySelector('.transfer-state').textContent,value:item.querySelector('progress').value,max:item.querySelector('progress').max})));
   const row=async name=>(await rows()).find(item=>item.name.endsWith(name));

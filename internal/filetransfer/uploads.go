@@ -163,7 +163,7 @@ func (s *session) begin(raw json.RawMessage) (any, error) {
 	s.uploads[id] = &upload{transferIdentity: transferIdentity{filesystem: s.filesystem != nil, owner: s, home: s.homeInfo, path: name, size: in.Size, tokenHash: sha256.Sum256([]byte(token))}, parent: r, file: f, stageInfo: stageInfo, temp: temp, name: base, touched: s.now()}
 	s.reserved += in.Size
 	keep = true
-	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0), "window": chunkWindow, "block": maxBlock}, nil
+	return map[string]any{"id": id, "resumeToken": token, "state": "uploading", "nextOffset": int64(0), "window": chunkWindow, "block": s.block()}, nil
 }
 
 func validResumeToken(token string) bool {
@@ -253,7 +253,7 @@ func (s *session) resume(raw json.RawMessage) (any, error) {
 	u.owner = s
 	u.touched = s.now()
 	u.detached = time.Time{}
-	return map[string]any{"state": "uploading", "nextOffset": u.offset, "window": chunkWindow, "block": maxBlock}, nil
+	return map[string]any{"state": "uploading", "nextOffset": u.offset, "window": chunkWindow, "block": s.block()}, nil
 }
 
 // awaitTurn 等待較早的區塊寫入。同時送出的區塊由不同 goroutine 處理，抵達順序不等於執行順序。
@@ -264,7 +264,7 @@ func (s *session) awaitTurn(ctx context.Context, id string, offset int64) (*uplo
 		if u == nil || u.owner != s {
 			return nil, errors.New("傳輸不存在、未續接或已逾時")
 		}
-		if offset <= u.offset || offset-u.offset > chunkWindow*maxBlock {
+		if offset <= u.offset || offset-u.offset > chunkWindow*int64(s.block()) {
 			return u, nil
 		}
 		if u.changed == nil {
@@ -288,7 +288,7 @@ func (s *session) awaitTurn(ctx context.Context, id string, offset int64) (*uplo
 	}
 }
 
-func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
+func (s *session) write(ctx context.Context, raw json.RawMessage, data []byte) (any, error) {
 	var in struct {
 		ID     string `json:"id"`
 		Offset int64  `json:"offset"`
@@ -298,7 +298,7 @@ func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := decode(raw, &in); err != nil {
 		return nil, err
 	}
-	if len(in.ID) != 32 || len(in.Data) > base64.StdEncoding.EncodedLen(maxBlock) {
+	if len(in.ID) != 32 || len(in.Data) > base64.StdEncoding.EncodedLen(maxBlock) || (len(data) != 0 && in.Data != "") {
 		return nil, errors.New("傳輸資料無效或過大")
 	}
 	u := s.uploads[in.ID]
@@ -311,11 +311,18 @@ func (s *session) write(ctx context.Context, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 	}
-	n, err := base64.StdEncoding.Strict().Decode(s.writeBuffer[:], []byte(in.Data))
-	if err != nil || n < 1 || n > maxBlock || in.Offset != u.offset || int64(n) > u.size-u.offset {
+	if len(data) == 0 {
+		n, err := base64.StdEncoding.Strict().Decode(s.writeBuffer[:], []byte(in.Data))
+		if err != nil {
+			return nil, errors.New("傳輸資料或連續位移無效")
+		}
+		data = s.writeBuffer[:n]
+	}
+	n := len(data)
+	if n < 1 || n > s.block() || in.Offset != u.offset || int64(n) > u.size-u.offset {
 		return nil, errors.New("傳輸資料或連續位移無效")
 	}
-	written, err := u.file.Write(s.writeBuffer[:n])
+	written, err := u.file.Write(data)
 	if err != nil || written != n {
 		if cleanupErr := s.removeUpload(in.ID); cleanupErr != nil {
 			return nil, errors.New("寫入失敗，暫存尚未清理；請重試取消此上傳")

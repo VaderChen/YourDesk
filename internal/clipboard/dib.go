@@ -8,6 +8,7 @@ import (
 	"math/bits"
 )
 
+// DIB 是 Windows 剪貼簿的點陣圖格式；轉換本身與平台無關，因此各平台都能測試。
 func decodeDIB(data []byte) (image.Image, error) {
 	invalid := fmt.Errorf("不支援的剪貼簿 DIB 圖片")
 	if len(data) < 40 {
@@ -54,6 +55,30 @@ func decodeDIB(data []byte) (image.Image, error) {
 		return nil, invalid
 	}
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if masks[0] == 0xff0000 && masks[1] == 0xff00 && masks[2] == 0xff && (masks[3] == 0 || masks[3] == 0xff000000) {
+		// 實際來源幾乎都是這種排列，直接搬移即可，不必逐像素計算遮罩。
+		size := depth / 8
+		for y := 0; y < h; y++ {
+			row := y
+			if signedH > 0 {
+				row = h - 1 - y
+			}
+			in := data[offset+row*stride:][:w*size]
+			out := img.Pix[y*img.Stride:][:w*4]
+			for len(in) >= size && len(out) >= 4 {
+				out[0], out[1], out[2], out[3] = in[2], in[1], in[0], 255
+				if masks[3] != 0 {
+					// 24 位元沒有透明度欄位，與下方的通用計算相同視為 0。
+					out[3] = 0
+					if size == 4 {
+						out[3] = in[3]
+					}
+				}
+				in, out = in[size:], out[4:]
+			}
+		}
+		return img, nil
+	}
 	component := func(pixel, mask uint32) uint8 {
 		if mask == 0 {
 			return 255
@@ -87,6 +112,34 @@ func encodeDIB(img image.Image) []byte {
 	binary.LittleEndian.PutUint16(data[12:], 1)
 	binary.LittleEndian.PutUint16(data[14:], 32)
 	binary.LittleEndian.PutUint32(data[20:], uint32(w*h*4))
+	// png.Decode 對一般彩色圖片傳回這兩種格式；經由 At 逐像素讀取會為每個像素配置記憶體。
+	var pixels []byte
+	var stride int
+	switch source := img.(type) {
+	case *image.NRGBA:
+		pixels, stride = source.Pix, source.Stride
+	case *image.RGBA:
+		if source.Opaque() { // 不透明時與 NRGBA 的內容相同。
+			pixels, stride = source.Pix, source.Stride
+		}
+	}
+	if pixels != nil {
+		for y := 0; y < h; y++ {
+			in := pixels[y*stride:][:w*4]
+			out := data[40+(h-1-y)*w*4:][:w*4]
+			for len(in) >= 4 && len(out) >= 4 {
+				if a := uint32(in[3]); a == 255 {
+					out[0], out[1], out[2] = in[2], in[1], in[0]
+				} else {
+					out[0] = byte((uint32(in[2])*a + 255*(255-a)) / 255)
+					out[1] = byte((uint32(in[1])*a + 255*(255-a)) / 255)
+					out[2] = byte((uint32(in[0])*a + 255*(255-a)) / 255)
+				}
+				in, out = in[4:], out[4:]
+			}
+		}
+		return data
+	}
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)

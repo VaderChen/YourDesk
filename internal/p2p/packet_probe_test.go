@@ -64,8 +64,7 @@ func TestPacketProbeWebRTCSmoke(t *testing.T) {
 		p.control = dc
 		p.mu.Unlock()
 		dc.OnMessage(func(m webrtc.DataChannelMessage) {
-			var c Control
-			if decodeControl(m.Data, &c) == nil {
+			if c, err := receiveControl(m.Data); err == nil {
 				p.handleCommand(c)
 			}
 		})

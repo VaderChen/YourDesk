@@ -172,7 +172,7 @@ func TestBlockWindowEnlargesBlocksOnlyWithoutQueueing(t *testing.T) {
 		}
 		w.observe(30 * time.Millisecond)
 	}
-	rounds(&w, 10, 30*time.Millisecond)
+	rounds(&w, 30, 30*time.Millisecond)
 	if w.length() != downloadMaxBlock || w.requests() != downloadWindow {
 		t.Fatalf("沒有排隊時應用滿額度：%d 塊、每塊 %d", w.requests(), w.length())
 	}
@@ -200,13 +200,13 @@ func TestBlockWindowEnlargesBlocksOnlyWithoutQueueing(t *testing.T) {
 		}
 	}
 	w = newBlockWindow(1 << 30)
-	if rounds(&w, 20, time.Millisecond); w.length() != downloadMaxBlock {
+	if rounds(&w, 40, time.Millisecond); w.length() != downloadMaxBlock {
 		t.Fatalf("超出回覆大小的上限：%d", w.length())
 	}
 }
 
 func TestDownloadUsesLargerBlocksWhenOffered(t *testing.T) {
-	data := make([]byte, 3<<20+12345)
+	data := make([]byte, 24<<20+12345)
 	for i := range data {
 		data[i] = byte(i*7 + i/4096)
 	}

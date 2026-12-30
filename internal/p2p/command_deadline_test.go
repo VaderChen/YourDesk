@@ -88,7 +88,7 @@ func TestRelativeCommandHandlerLifetime(t *testing.T) {
 			p.handleCommand(Control{Type: "command-request", CommandRequest: request})
 			want := context.DeadlineExceeded
 			if disconnect {
-				close(p.done)
+				p.markClosed()
 				want = context.Canceled
 			} else {
 				time.Sleep(10 * time.Millisecond)

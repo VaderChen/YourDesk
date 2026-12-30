@@ -61,25 +61,32 @@ func (p *Input) Read(ctx context.Context, prompt bool) ([]byte, error) {
 					Optimization *optimization.Policy `json:"optimization"`
 					Quit         bool                 `json:"quit"`
 				}
-				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.Quit {
+				// 傳檔時每個區塊都是一行；檔案內容不逐字解析，其他訊息只解析一次。
+				request, valid := agentremote.DecodeRequest(scanner.Bytes())
+				if valid {
+					envelope.Agent = request
+				} else {
+					valid = json.Unmarshal(scanner.Bytes(), &envelope) == nil
+				}
+				if valid && envelope.Quit {
 					quitRequested.Store(true) // 須早於 quit，收到通知的一方才看得到。
 					close(p.Quit)
 					return
 				}
-				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.Optimization != nil {
+				if valid && envelope.Optimization != nil {
 					// 本機父程序的控制訊息不得進入密碼重試佇列。
 					if optimization.Apply(*envelope.Optimization) {
 						slog.Info("觀看端已接收本機解碼策略", "combinations", len(envelope.Optimization.Decoders))
 					}
 					continue
 				}
-				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.ProbeFPS != nil {
+				if valid && envelope.ProbeFPS != nil {
 					if p.ProbeFPS != nil {
 						p.ProbeFPS(*envelope.ProbeFPS)
 					}
 					continue
 				}
-				if json.Unmarshal(scanner.Bytes(), &envelope) == nil && envelope.Agent != nil {
+				if valid && envelope.Agent != nil {
 					select {
 					case p.Requests <- *envelope.Agent:
 					default:

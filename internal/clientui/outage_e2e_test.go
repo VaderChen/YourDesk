@@ -131,7 +131,7 @@ func TestFilesContinueAfterOutage(t *testing.T) {
 		core, _ := filepath.Abs("web/files-core.js")
 		started := filepath.Join(t.TempDir(), "started")
 		script := `const F=require(process.argv[1]),fs=require('fs'),d=fs.readFileSync(process.argv[2]),url=process.argv[3];
-const call=async(action,params)=>{const r=await fetch(url+'/api/files',{method:'POST',headers:{'Content-Type':'application/json','X-YourDesk-Token':'local-e2e-token',Origin:url},body:JSON.stringify({session:'viewer:one',instance:'first',action,params})});const o=await r.json();if(!r.ok)throw Error(JSON.stringify(o));return o;};
+const call=async(action,params)=>{const {type,body}=F.requestBody({session:'viewer:one',instance:'first',action,params}),r=await fetch(url+'/api/files',{method:'POST',headers:{'Content-Type':type,'X-YourDesk-Token':'local-e2e-token',Origin:url},body});const o=await r.json();if(!r.ok)throw Error(JSON.stringify(o));return o;};
 let said=false;F.upload({path:process.argv[4],size:d.length,file:new Blob([d])},call,sent=>{if(!said&&sent>0){said=true;fs.writeFileSync(process.argv[5],'');}},{}).catch(e=>{console.error(e);process.exit(1);});`
 		cmd := exec.CommandContext(e.ctx, "node", "-e", script, core, filepath.Join(e.home, "source.bin"), address, location.Path+"/uploaded.bin", started)
 		go func() {

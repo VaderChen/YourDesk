@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/optimization"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/streamconfig"
@@ -437,4 +438,24 @@ func TestViewerSettingsWaitForFirstAnnouncement(t *testing.T) {
 			t.Fatal("通道沒有開啟就結束時仍等待", took)
 		}
 	})
+}
+
+// 切換到另一個螢幕後，影格池不可保留舊尺寸的影格直到斷線。
+func TestFrameEncoderDropsFramesOfOldSize(t *testing.T) {
+	framepool.Drain()
+	defer framepool.Drain()
+	e := newEncoderTest(t)
+	e.next()
+	old := framepool.Get(320, 200)
+	framepool.Put(old)
+	e.next()
+	if framepool.Get(320, 200) != old {
+		t.Fatal("尺寸沒有改變卻釋放了影格")
+	}
+	framepool.Put(old)
+	e.raw.Image, e.raw.Epoch = image.NewRGBA(image.Rect(0, 0, 160, 100)), 2
+	e.next()
+	if framepool.Get(320, 200) == old {
+		t.Fatal("尺寸改變後仍保留舊影格")
+	}
 }

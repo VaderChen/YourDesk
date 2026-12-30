@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"yourdesk/internal/optimization"
 )
@@ -91,6 +92,9 @@ func IntraCapabilities() []IntraCapability {
 	return append([]IntraCapability(nil), intraCaps...)
 }
 func probeIntraCapabilities() {
+	// 不支援的格式會以 1080p 再試一次，留下約 16 MB 只用一次的像素；畫面靜止時配置很少，
+	// 不主動回收就會佔用到兩分鐘後的定期回收。
+	defer debug.FreeOSMemory()
 	defer close(intraReady)
 	StartDecodeProbe()
 	<-decodeReady

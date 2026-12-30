@@ -75,8 +75,8 @@ let state = +seed, count = 0, done = 0, paused = 0, cancelled = 0;
 const random = () => { state = (state * 1103515245 + 12345) % 2147483648; return state / 2147483648; };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const call = async (action, params) => {
-  const reply = await fetch(url + '/api/files', {method:'POST', headers:{'Content-Type':'application/json','X-YourDesk-Token':'local-e2e-token',Origin:url},
-    body:JSON.stringify({session:'viewer:one',instance:'first',action,params})});
+  const {type,body} = F.requestBody({session:'viewer:one',instance:'first',action,params});
+  const reply = await fetch(url + '/api/files', {method:'POST', headers:{'Content-Type':type,'X-YourDesk-Token':'local-e2e-token',Origin:url}, body});
   const out = await reply.json(); if (!reply.ok) throw Error(action + ' ' + JSON.stringify(out)); return out;
 };
 async function send(kinds) {

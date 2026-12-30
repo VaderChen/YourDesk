@@ -35,6 +35,12 @@ func (s *imageScaler) clearStages() {
 	s.stages = nil
 }
 
+// release 釋放中間影像；再次需要縮小時重新配置並取樣。
+func (s *imageScaler) release() {
+	s.clearStages()
+	s.sourceWidth, s.sourceHeight, s.width, s.height = 0, 0, 0, 0
+}
+
 func (s *imageScaler) Close() {
 	s.clearStages()
 	s.shader.Dispose()

@@ -41,10 +41,12 @@ func FuzzControl(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte(`{"type":"command","command":null}`))
+	raw, _ := encodeRawControl(Control{Type: "command-response", CommandResponse: &CommandResponse{Version: CommandVersion, ID: 1, Result: json.RawMessage(`{"bytes":3}`)}}, []byte{0, 1, 2})
+	f.Add(raw)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		var c Control
-		if decodeControl(data, &c) == nil {
+		if c, err := receiveControl(data); err == nil {
 			CanCoalesceMoves(c, c)
+			new(Peer).handleCommand(Control{Type: "command-response", CommandResponse: c.CommandResponse})
 		}
 	})
 }

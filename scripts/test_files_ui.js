@@ -109,8 +109,8 @@ function windowedHost(latency=()=>2,offered=0){
     assert.notEqual(action,'write');
     if(action!=='writes'){const out=await h.call(action,params);if(out.state==='uploading'){out.window=16;if(offered)out.block=offered;}return out;}
     assert.deepEqual(Object.keys(params).sort(),['block','data','id','offset']);
-    const size=params.block;assert.ok(size>=4096&&size<=Math.max(4096,Math.min(offered,11264))&&size%1024===0,`每塊 ${size}`);state.largest=Math.max(state.largest,size);
-    const bytes=Buffer.from(params.data,'base64');assert.ok(bytes.length>0&&bytes.length<=4*size);
+    const size=params.block;assert.ok(size>=4096&&size<=Math.max(4096,Math.min(offered,32768))&&size%1024===0,`每塊 ${size}`);state.largest=Math.max(state.largest,size);
+    assert.ok(ArrayBuffer.isView(params.data),'區塊應直接附上原始位元組');const bytes=Buffer.from(params.data);assert.ok(bytes.length>0&&bytes.length<=4*size);
     state.peakRequests=Math.max(state.peakRequests,++state.requests);
     try{
       const blocks=[];for(let at=0;at<bytes.length;at+=size)blocks.push(block(params.id,params.offset+at,bytes.subarray(at,at+size)));
@@ -159,8 +159,8 @@ test('upload window shrinks once per round trip and stays small while replies ke
   assert.ok(clock<=total*45*1.25,`沒有用滿頻寬 ${clock} ms`);
 });
 test('larger blocks are used only when the host offers them, within the same limits',async()=>{
-  const data=pattern(320*4096+99),realNow=Date.now;
-  for(const [offered,largest] of [[11264,11264],[1<<20,11264],[0,4096],[4096,4096],[-1,4096],[8192,8192]]){
+  const data=pattern(3200*4096+99),realNow=Date.now;
+  for(const [offered,largest] of [[11264,11264],[32768,32768],[1<<20,32768],[0,4096],[4096,4096],[-1,4096],[8192,8192]]){
     const h=windowedHost(()=>0,offered),item=task('large',data);
     Date.now=()=>0;
     try{await files.upload(item,h.call,()=>{},{});}finally{Date.now=realNow;}
@@ -212,16 +212,24 @@ test('manual pause keeps token/File and resumes only from confirmed offset',asyn
   control.paused=false;const before=h.calls.length;await files.upload(item,h.call,()=>{},control);
   assert.equal(h.calls[before].action,'resume');assert.equal(h.calls[before+1].params.offset,4096);assert.equal(item.transfer.complete,true);
 });
-test('uploads are identical with and without the built-in base64 encoder',async()=>{
+test('single writes to an older host are identical with and without the built-in base64 encoder',async()=>{
   const native=Object.getOwnPropertyDescriptor(Uint8Array.prototype,'toBase64'),data=pattern(40*4096+5);
   try{
     for(const encoder of [undefined,function(){return Buffer.from(this).toString('base64');}]){
       let used=0;delete Uint8Array.prototype.toBase64;
       if(encoder)Object.defineProperty(Uint8Array.prototype,'toBase64',{configurable:true,value(){used++;return encoder.call(this);}});
-      const h=windowedHost(()=>0,11264),item=task('encoded',data);await files.upload(item,h.call,()=>{},{});
+      const h=host(),item=task('encoded',data);await files.upload(item,h.call,()=>{},{});
       assert.deepEqual(Buffer.from(h.uploads.get(item.transfer.id).bytes),Buffer.from(data));assert.equal(used>0,Boolean(encoder));
     }
   }finally{delete Uint8Array.prototype.toBase64;if(native)Object.defineProperty(Uint8Array.prototype,'toBase64',native);}
+});
+test('upload blocks follow the JSON as raw bytes and other requests stay JSON',()=>{
+  const request={session:'檔案',instance:'one',action:'writes',params:{id:'a',offset:7,data:pattern(9000),block:4096}},{type,body}=files.requestBody(request);
+  assert.equal(type,'application/octet-stream');
+  const size=Buffer.from(body).readUInt32BE(0),info=JSON.parse(Buffer.from(body).subarray(4,4+size));
+  assert.deepEqual(info,{session:'檔案',instance:'one',action:'writes',params:{id:'a',offset:7,block:4096}});
+  assert.deepEqual(Buffer.from(body).subarray(4+size),Buffer.from(request.params.data));
+  for(const params of [{path:'x',data:'AQ=='},{}])assert.deepEqual(files.requestBody({action:'write',params}),{type:'application/json',body:JSON.stringify({action:'write',params})});
 });
 test('lost write ACK resumes confirmed server bytes, never blindly resending',async()=>{
   const h=host(),item=task('large',new Uint8Array(9000));let lost=true;

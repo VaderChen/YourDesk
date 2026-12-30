@@ -15,34 +15,9 @@ import (
 	"yourdesk/internal/signaling"
 )
 
-// 明確啟用才會使用系統剪貼簿與 Finder WebDAV 掛載。
-// 同機共用 pasteboard，手動觸發傳輸而非啟動兩個互相覆寫的 watch。
-func TestClipboardLoopbackSmoke(t *testing.T) {
-	if os.Getenv("YOURDESK_CLIPBOARD_SMOKE") != "1" {
-		t.Skip("set YOURDESK_CLIPBOARD_SMOKE=1")
-	}
-	// 保存原內容；測試結束前若使用者另有複製，就不覆寫。
-	original, originalErr := readContent()
-	if original.Kind == "files" {
-		for _, path := range original.Paths {
-			if isPullPath(path) {
-				original = content{}
-				break
-			}
-		}
-	}
-	var finalRevision int64
-	defer func() {
-		if finalRevision != 0 && nativeRevision() == finalRevision {
-			if originalErr == nil && original.Kind != "" && original.Kind != "unsupported" {
-				_ = writeContent(original)
-			} else {
-				_ = writeContent(content{Kind: "text", Data: []byte{}})
-			}
-		}
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
-	defer cancel()
+// loopbackPeers 在本機建立一組真正的連線，並等剪貼簿通道可以使用。
+func loopbackPeers(t *testing.T, ctx context.Context) (host, viewer *p2p.Peer) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -74,12 +49,11 @@ func TestClipboardLoopbackSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewer, err := p2p.NewViewer(ctx, signal, func(p2p.Frame) {})
+	viewer, err = p2p.NewViewer(ctx, signal, func(p2p.Frame) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer viewer.Close()
-	var host *p2p.Peer
+	t.Cleanup(func() { viewer.Close() })
 	select {
 	case host = <-hostChan:
 	case err := <-errChan:
@@ -87,7 +61,7 @@ func TestClipboardLoopbackSmoke(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	defer host.Close()
+	t.Cleanup(func() { host.Close() })
 	for !host.ClipboardReady() || !viewer.ClipboardReady() {
 		select {
 		case <-ctx.Done():
@@ -95,6 +69,38 @@ func TestClipboardLoopbackSmoke(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	return host, viewer
+}
+
+// 明確啟用才會使用系統剪貼簿與 Finder WebDAV 掛載。
+// 同機共用 pasteboard，手動觸發傳輸而非啟動兩個互相覆寫的 watch。
+func TestClipboardLoopbackSmoke(t *testing.T) {
+	if os.Getenv("YOURDESK_CLIPBOARD_SMOKE") != "1" {
+		t.Skip("set YOURDESK_CLIPBOARD_SMOKE=1")
+	}
+	// 保存原內容；測試結束前若使用者另有複製，就不覆寫。
+	original, originalErr := readContent()
+	if original.Kind == "files" {
+		for _, path := range original.Paths {
+			if isPullPath(path) {
+				original = content{}
+				break
+			}
+		}
+	}
+	var finalRevision int64
+	defer func() {
+		if finalRevision != 0 && nativeRevision() == finalRevision {
+			if originalErr == nil && original.Kind != "" && original.Kind != "unsupported" {
+				_ = writeContent(original)
+			} else {
+				_ = writeContent(content{Kind: "text", Data: []byte{}})
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	defer cancel()
+	host, viewer := loopbackPeers(t, ctx)
 	a, b := New(), New()
 	var workers sync.WaitGroup
 	for s, p := range map[*Sync]*p2p.Peer{a: host, b: viewer} {

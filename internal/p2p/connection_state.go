@@ -44,7 +44,11 @@ func (p *Peer) markClosedReason(reason string) {
 		p.closed = true
 	}
 	p.mu.Unlock()
-	p.doneOnce.Do(func() { close(p.done) })
+	p.doneOnce.Do(func() {
+		close(p.done)
+		p.commandsInit()
+		p.commands.end()
+	})
 }
 
 // DisconnectReason 在 Done 關閉後保留第一個結束原因；主動 Close 不產生錯誤提示。

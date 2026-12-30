@@ -5,13 +5,17 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"yourdesk/internal/cpulimit"
 	"yourdesk/internal/filetransfer"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
 )
 
 // Lifecycle admission/state notifications are shared with Stream, but command
 // registration is separate: file peers never acquire shell, desktop or input.
 func filesSession(ctx context.Context, peer *p2p.Peer) error {
+	defer cpulimit.Limit()()
+	defer framepool.SpaceGarbage()()
 	var authorized atomic.Bool
 	authorized.Store(true)
 	defer authorized.Store(false)

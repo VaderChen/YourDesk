@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -83,6 +84,62 @@ func TestSnapshotKeepsContentAtCopyTime(t *testing.T) {
 		if !bytes.Equal(snapshotContent(t, snapshot, "資料夾/"+name), data) {
 			t.Fatalf("%s 的內容不是複製當下的內容", name)
 		}
+	}
+}
+
+// 大量小檔案不得用完瞬間副本的名額，否則之後的大檔案會改成讀寫整份內容。
+func TestSnapshotKeepsClonesForLargeFiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "資料夾")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range cloneLimit/2 + 5 {
+		path := filepath.Join(root, fmt.Sprintf("a-%03d.bin", i))
+		if err := os.WriteFile(path, []byte{byte(i)}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, cloneMinimum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	large := filepath.Join(root, "z-large.bin")
+	if err := os.WriteFile(large, []byte("large"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, cloneLarge); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.Open(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone, err := cloneFile(probe)
+	probe.Close()
+	if err != nil {
+		t.Skip("此檔案系統沒有瞬間副本：", err)
+	}
+	clone.Close()
+	snapshot, err := prepareTree(context.Background(), []string{root}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.close()
+	small, kept := 0, false
+	for i, entry := range snapshot.entries[1:] {
+		if entry.Size == cloneLarge {
+			kept = entry.clone != nil
+			continue
+		}
+		if entry.clone != nil {
+			small++
+		}
+		data := make([]byte, 2)
+		if n, err := snapshot.readAt(entry, data, 0); n != 2 || data[0] != byte(i) || data[1] != 0 {
+			t.Fatalf("%s 的內容不同：%v %v", entry.Name, data, err)
+		}
+	}
+	if small != cloneLimit/2 || !kept {
+		t.Fatalf("小檔案用了 %d 個副本，大檔案使用副本：%v", small, kept)
 	}
 }
 

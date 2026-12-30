@@ -110,7 +110,7 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 	// 貼上已因失焦等原因取消時，與一般同步相同：本機改變後不必再送完舊內容。
 	awaited := func() bool { return force && s.pasting.Load() > 0 }
 	// 暫時性失敗仍保留重試機會；不得把「讀過」等同「同步成功」。
-	reading := true
+	reading, empty := true, false
 	defer func() {
 		if errors.Is(resultErr, errRemoteNewer) {
 			resultErr = nil // 對方會把較新的內容傳過來；貼上時也應貼出較新的內容。
@@ -121,7 +121,11 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 			s.order.sending, s.order.sentAt = false, time.Now()
 		}
 		if s.observed == revision {
-			s.order.finished(resultErr, reading)
+			if empty && resultErr == nil {
+				s.order.finished(errBoardEmpty, true)
+			} else {
+				s.order.finished(resultErr, reading)
+			}
 		}
 	}()
 	// macOS 的延遲剪貼簿讀取可能等待另一程序，不得持有接收端發布需要的鎖。
@@ -139,12 +143,12 @@ func (s *Sync) transfer(parent context.Context, force bool) (resultErr error) {
 		return nil
 	}
 	relay := true
-	if revision != s.observed {
+	if revision != s.observed || s.order.filled(value.content) {
 		relay = s.order.changed(revision, value.content)
 		s.observed = revision
 	}
 	if err == nil && value.Kind == "" {
-		s.order.stamp = 0
+		s.order.stamp, empty = 0, true
 	}
 	stamp := s.order.stamp
 	send := err == nil && value.Kind != "" && (relay || force)
@@ -392,6 +396,10 @@ func (s *Sync) startIncoming(meta packet) (*incoming, error) {
 	revision := s.board.revision()
 	s.nativeMu.Unlock()
 	in := &incoming{meta: meta, hash: sha256.New(), revision: revision, began: time.Now(), activity: time.Now()}
+	if meta.Kind == "text" || meta.Kind == "image" {
+		// 大小已在上方限制；一次配置好，接收大圖時不必反覆加倍並搬移。
+		in.memory.Grow(int(meta.Size))
+	}
 	if meta.Kind == "files" || meta.Kind == "tree" {
 		home, err := os.UserHomeDir()
 		if err != nil {

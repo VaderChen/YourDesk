@@ -101,9 +101,13 @@ func (p *Peer) tailProbeDelay(now time.Time) time.Duration {
 }
 
 func (p *Peer) sendTailProbe() {
-	if !p.tail.due(time.Now(), p.tailProbeDelay(time.Now())) {
-		return
+	if p.tail.due(time.Now(), p.tailProbeDelay(time.Now())) {
+		p.exposeLoss()
 	}
+}
+
+// exposeLoss 送出極小的訊息，使對端立即回報先前遺失的資料。
+func (p *Peer) exposeLoss() {
 	p.mu.RLock()
 	dc, closed := p.audio, p.closed
 	p.mu.RUnlock()

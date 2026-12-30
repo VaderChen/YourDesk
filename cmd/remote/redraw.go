@@ -14,6 +14,10 @@ const (
 	redrawSettle = 500 * time.Millisecond
 	// 沒有任何變化時仍定期重畫，避免未列入的狀態讓畫面長時間停在舊內容。
 	redrawHeartbeat = time.Second
+	// 系統偶爾無法及時提供畫面緩衝，該次繪製就不會顯示；之後沒有新影格時再畫一次。
+	redrawConfirm = 100 * time.Millisecond
+	// 不需要重畫時每一輪的時間，與螢幕同步時相近，Update 維持每秒 60 次。
+	redrawRound = time.Second / 60
 )
 
 // skipsUnchangedFrames 限定已在實機驗證的平台；其他平台維持每次螢幕更新都重畫。
@@ -34,20 +38,54 @@ type redrawState struct {
 type redrawGate struct {
 	last           redrawState
 	changed, drawn time.Time
-	started        bool // 已執行過第一次繪製。
-	hidden         bool // 本輪看不到視窗，不繪製。
-	stale          bool // 看不到期間收過新影格，恢復後須重新上傳。
+	started        bool          // 已執行過第一次繪製。
+	hidden         bool          // 本輪看不到視窗，不繪製。
+	stale          bool          // 看不到期間收過新影格，恢復後須重新上傳。
+	wanted         bool          // 本輪需要重畫；引擎在每次改動後另外要求的 3 次繪製則略過。
+	confirmed      bool          // 最近的內容已補畫過。
+	size           image.Point   // 最近一次繪製的最終畫布尺寸。
+	round          time.Time     // 上一輪結束的時間。
+	arrived        chan struct{} // 有新影格；未設定時只依時間執行。
 }
 
 func (r *redrawGate) needed(now time.Time, state redrawState, dirty bool) bool {
 	if state != r.last || r.changed.IsZero() {
 		r.last, r.changed = state, now
 	}
-	if !dirty && !state.animated && now.Sub(r.changed) >= redrawSettle && now.Sub(r.drawn) < redrawHeartbeat {
+	switch {
+	case dirty || state.animated || now.Sub(r.changed) < redrawSettle:
+		r.confirmed = false
+	case !r.confirmed && now.Sub(r.drawn) >= redrawConfirm, now.Sub(r.drawn) >= redrawHeartbeat:
+		r.confirmed = true
+	default:
 		return false
 	}
 	r.drawn = now
 	return true
+}
+
+// wait 等到新影格抵達或這一輪的時間用完。新影格不必等到下一輪才繪製。
+func (r *redrawGate) wait() (arrived bool) {
+	remaining := redrawRound - time.Since(r.round)
+	if remaining <= 0 {
+		return false
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-r.arrived:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// frameArrived 在設定 dirty 後呼叫。
+func (g *game) frameArrived() {
+	select {
+	case g.redraw.arrived <- struct{}{}:
+	default:
+	}
 }
 
 func (g *game) redrawNeeded(now time.Time) bool {
@@ -86,6 +124,9 @@ func (g *game) followWhileHidden(visible bool) bool {
 	} else if !r.hidden && r.stale {
 		g.dirty, r.stale = ready, false
 	}
+	if r.hidden {
+		g.textureFollows = false // 睡眠或重設顯示卡可能使貼圖失效，恢復後整張重傳。
+	}
 	g.mu.Unlock()
 	if !r.hidden {
 		return false
@@ -103,12 +144,32 @@ func (g *game) followWhileHidden(visible bool) bool {
 
 // Draw 不在中間畫布繪製影像，避免先畫到中間畫布再被引擎縮放一次；實際內容由 DrawFinalScreen 繪製。
 // 引擎以中間畫布是否改動判斷能否略過整次繪製與送顯，因此只在需要重畫時改動一個像素。
+// 每次改動後引擎會連續繪製 4 次，遠端每秒更新 15 次以上就不會停；後 3 次內容相同，由 DrawFinalScreen 略過。
+// 沒有繪製就不會等待螢幕同步，因此在這裡等待。
 // 其他平台由引擎每次清除中間畫布，視為已改動。
 func (g *game) Draw(offscreen *ebiten.Image) {
 	if g.followWhileHidden(nativeWindowVisible()) {
 		return
 	}
-	if skipsUnchangedFrames && g.redrawNeeded(time.Now()) {
+	if !skipsUnchangedFrames {
+		return
+	}
+	r := &g.redraw
+	r.wanted = g.redrawNeeded(time.Now())
+	for !r.wanted && r.wait() { // 通知可能屬於已經畫過或內容相同的影格。
+		r.wanted = g.redrawNeeded(time.Now())
+	}
+	r.round = time.Now()
+	if r.wanted {
 		offscreen.Set(0, 0, color.Black)
 	}
+}
+
+// repeated 回報這次繪製的內容是否與畫面上的相同。引擎在畫布尺寸改變時會自行要求重畫，不可略過。
+func (r *redrawGate) repeated(size image.Point) bool {
+	if skipsUnchangedFrames && r.started && !r.wanted && size == r.size {
+		return true
+	}
+	r.size = size
+	return false
 }

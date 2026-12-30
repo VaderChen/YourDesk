@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +128,8 @@ type game struct {
 	texture                                     *ebiten.Image
 	redraw                                      redrawGate
 	dirty                                       bool
+	changed                                     changedRows // 上次上傳後 frame 變動的列。
+	textureFollows                              bool        // texture 是 frame 較早的內容，可只更新變動的列。
 	width, height                               int
 	lastButtons                                 map[ebiten.MouseButton]bool
 	lastKeys                                    map[ebiten.Key]bool
@@ -397,7 +400,7 @@ func (g *game) DrawFinalScreen(screen ebiten.FinalScreen, _ *ebiten.Image, geoM 
 	if w < 1 || h < 1 {
 		return
 	}
-	if g.redraw.hidden {
+	if g.redraw.hidden || g.redraw.repeated(image.Pt(w, h)) {
 		return
 	}
 	g.redraw.started = true
@@ -468,13 +471,7 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	// Core ML 只放大真實影格，再交給所選補幀方式；生成幀不再被另一個非同步佇列覆蓋。
 	renderFrame, visualDirty := g.interpolation.frame(baseFrame, g.frameDisplay, baseDirty, viewerInterpolation.Load())
 	if visualDirty && renderFrame != nil {
-		if g.texture == nil || g.texture.Bounds() != renderFrame.Bounds() {
-			if g.texture != nil {
-				g.texture.Dispose()
-			}
-			g.texture = ebiten.NewImage(renderFrame.Bounds().Dx(), renderFrame.Bounds().Dy())
-		}
-		g.texture.WritePixels(renderFrame.Pix)
+		g.uploadFrame(renderFrame)
 		g.displayedDisplay = g.frameDisplay
 		g.displayedViewID = g.frameViewID
 	}
@@ -485,6 +482,7 @@ func (g *game) drawFrame(screen viewerCanvas) {
 		return
 	}
 	op := &ebiten.DrawImageOptions{Filter: ebiten.FilterNearest}
+	enhancing, shrinking := false, false
 	g.displayedWidth, g.displayedHeight = iw, ih
 	ox, oy, vw, vh := g.viewport(iw, ih)
 	renderWidth, renderHeight = int(vw), int(vh)
@@ -501,12 +499,14 @@ func (g *game) drawFrame(screen viewerCanvas) {
 		op.Filter = ebiten.FilterLinear
 		op.GeoM.Scale(vw/float64(img.Bounds().Dx()), vh/float64(img.Bounds().Dy()))
 	} else if g.enhancementEnabled && int(vw) >= iw && int(vh) >= ih && !nativeFullscreenTransitioning() {
+		enhancing = true
 		img = g.enhancer.Scale(img, int(vw), int(vh), visualDirty)
 		applied = img == g.enhancer.output
 		op.Filter = ebiten.FilterLinear
 		op.GeoM.Scale(vw/float64(img.Bounds().Dx()), vh/float64(img.Bounds().Dy()))
 	} else if g.scaler != nil && g.scaler.ready(img, int(vw), int(vh), visualDirty) {
 		img = g.scaler.Scale(img, int(vw), int(vh), visualDirty)
+		shrinking = img != g.texture // 一比一時直接使用原圖。
 	} else {
 		// 尺寸變動期間與放大模式直接取樣原圖，維持畫面更新。
 		op.Filter = ebiten.FilterLinear
@@ -515,6 +515,15 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	}
 	op.GeoM.Translate(ox, oy)
 	screen.DrawImage(img, op)
+	// 視窗放大或遠端改變解析度後，另一種縮放方式的中間影像不再使用；4K 時合計可達數十 MB。
+	if !nativeFullscreenTransitioning() {
+		if !enhancing && !g.mlNeeded && g.enhancer != nil { // Core ML 來不及時會暫時改用增強，須保留。
+			g.enhancer.reset()
+		}
+		if !shrinking && g.scaler != nil {
+			g.scaler.release()
+		}
+	}
 	newPresentation := visualDirty
 	if viewerInterpolation.Load() {
 		// 真實影格的緩衝會重用，指標相同仍可能是新畫面。
@@ -670,7 +679,7 @@ func main() {
 	if enhancer != nil {
 		defer enhancer.Close()
 	}
-	g := &game{agentViewChanging: *mcpPaused, agentHeadless: *mcpHidden, agentRequests: passwords.Requests, rawHeld: make(map[int]rawkey.Event), quality: 1, qualitySent: -1, uiEvents: *interactiveAuth, clipboard: clipboard.NewViewer(), scaler: scaler, ml: ml, enhancer: enhancer, lastButtons: make(map[ebiten.MouseButton]bool), lastKeys: make(map[ebiten.Key]bool), controlEnabled: true}
+	g := &game{agentViewChanging: *mcpPaused, agentHeadless: *mcpHidden, agentRequests: passwords.Requests, rawHeld: make(map[int]rawkey.Event), quality: 1, qualitySent: -1, uiEvents: *interactiveAuth, clipboard: clipboard.NewViewer(), scaler: scaler, ml: ml, enhancer: enhancer, lastButtons: make(map[ebiten.MouseButton]bool), lastKeys: make(map[ebiten.Key]bool), controlEnabled: true, redraw: redrawGate{arrived: make(chan struct{}, 1)}}
 	defer g.interpolation.reset()
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, 90*time.Second)
 	defer cancelHandshake()
@@ -742,8 +751,10 @@ func main() {
 	}
 	g.windowTitle = displayName + " / " + *room
 	ebiten.SetWindowTitle(g.windowTitle)
-	if icon := branding.Icon(); icon != nil {
-		ebiten.SetWindowIcon([]image.Image{icon})
+	if runtime.GOOS != "darwin" { // macOS 的視窗沒有圖示，引擎會直接捨棄；不必花時間解碼。
+		if icon := branding.Icon(); icon != nil {
+			ebiten.SetWindowIcon([]image.Image{icon})
+		}
 	}
 	ebiten.SetCursorMode(ebiten.CursorModeVisible)
 	// Agent 由私有管道操作時，失焦仍須處理更新與回應。

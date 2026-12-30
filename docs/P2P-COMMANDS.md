@@ -32,11 +32,11 @@
 
 ## 協定與擴充方式
 
-`internal/p2p/commands.go` 提供 `RegisterCommand`、`RemoteCommands`、`SupportsCommand` 與 `CallCommand`，並以 `RegisterCommandParams`、`CallCommandParams` 支援最多 8 KiB JSON 參數。原有六項指令保持無參數介面，檔案與 Shell handler 以明確型別驗證並拒絕未知欄位。
+`internal/p2p/commands.go` 提供 `RegisterCommand`、`RemoteCommands`、`SupportsCommand` 與 `CallCommand`，並以 `RegisterCommandParams`、`CallCommandParams` 支援最多 16 KiB JSON 參數。原有六項指令保持無參數介面，檔案與 Shell handler 以明確型別驗證並拒絕未知欄位。
 
 控制訊息包含下列類型：
 
-- `command-capabilities`：version 與實際支援的方法名稱；通道開啟及新 handler 註冊時公告。選用的 `relativeTimeout: true` 表示接收端支援相對逾時預算；`clipboardWindow` 為每類剪貼簿訊息的未消費上限，目前為 32；缺省／零不啟用額度流控。
+- `command-capabilities`：version 與實際支援的方法名稱；通道開啟及新 handler 註冊時公告。選用的 `relativeTimeout: true` 表示接收端支援相對逾時預算；`clipboardWindow` 為每類剪貼簿訊息的未消費上限，目前為 32；缺省／零不啟用額度流控。`rawData: true` 表示接收端接受[附在指令之後的原始位元組](#原始位元組)。
 - `command-request`：version、單一 Peer 內遞增 ID、method、expires、選用 timeoutMs 與 params。
 - `command-response`：對應 ID、結果或結構化錯誤代碼。
 - `clipboard-credit`：`clipboardConsumed` 為普通剪貼簿資料累計消費量，`clipboardPriorityConsumed` 為 pull 資料（binary type 2）、`pull-read`、`pull-error` 與 `ack` 的累計消費量。兩類各自使用 `clipboardWindow` 額度；它不是傳輸成功 ack。普通類含 hello、傳輸中繼資料、offer 與 binary type 1 資料。累計值在同一個 Peer 內不重設，重複／倒退／超過送出量的值不增加額度。
@@ -44,7 +44,7 @@
 
 既有控制事件改由有界工作者依接收順序執行，保留舊版文字剪貼簿與貼上按鍵順序；指令與額度處理不等待這個工作者。訊息與資料通道名稱不變。詳見 [剪貼簿流控與驗證](CLIPBOARD-DIAGNOSIS.md)。
 
-指令版本為 1，預設呼叫逾時五秒，最多 32 個待回覆請求；接收端最多並行四項指令，回覆內容最多 16 KiB。每個 Peer 保留最近序號範圍內的結果，重複請求回傳已存結果或 in_progress；超出範圍的舊序號不重新執行。
+指令版本為 1，預設呼叫逾時五秒，最多 32 個待回覆請求；接收端最多並行四項指令，回覆內容最多 16 KiB，附加的原始位元組另計。每個 Peer 保留最近 128 個序號的結果，重複請求回傳已存結果或 in_progress；超出範圍的舊序號不重新執行。附有原始位元組的回覆不保留內容，重複請求回報 `stale_request`。
 
 常見錯誤為 unsupported_version、unsupported_method、invalid_request、expired、stale_request、busy、in_progress、failed、invalid_result；舊版也可能回報 expired_or_invalid。排入傳送佇列不等於執行成功；逾時或斷線會回報結果未確認。沒有自動重送副作用指令，呼叫者不能在結果未知時盲目換新 ID 重試。
 
@@ -53,6 +53,21 @@
 呼叫端仍以自身 context 限制整體等待；接收端預算從收到請求起算，不能推知封包在網路中已花費多少時間。因此呼叫端逾時仍表示「結果未確認」，不可自動重送有副作用的指令。序號去重、並行數與舊序號拒絕保持不變；重複請求不延長已執行 handler 的期限。Peer 關閉會取消 handler。
 
 為相容舊版，`expires`（Unix 毫秒）仍保留；對端未公告 `relativeTimeout` 時，不傳 `timeoutMs`。缺少相對預算的請求沿用原有絕對期限檢查，雙端時間仍須合理同步，接收端不接受超過未來 30 秒的期限。新版接收端會在期限超出範圍時提示同步系統時間或更新雙端，而非籠統顯示格式無效。**只有雙端更新後，才能使用不依賴時鐘同步的流程。** handler 必須配合 context 取消。新增功能僅在 handler 實際註冊後公告，能力清單不包含尚未實作項目。
+
+### 原始位元組
+
+檔案內容原以 base64 放在 `data` 欄位，流量多三分之一，兩端還要重複掃描。對端公告 `rawData` 時，內容改接在 JSON 之後，同一則訊息的格式為：
+
+| 位元組 | 內容 |
+| --- | --- |
+| 0 | 固定為 `1`；JSON 不會以此開頭，兩種格式可在同一通道混用 |
+| 1–4 | JSON 長度，big-endian |
+| 其後 | 控制訊息 JSON，`params` 或 `result` 不含 `data` |
+| 其餘 | 原始位元組，1–32,768 |
+
+- 只用於 `command-request` 與 `command-response`，內容不足 1 KiB 時仍用 JSON。
+- 以 `RegisterCommandData` 註冊的處理函式直接取得位元組；其他處理函式與所有呼叫者收到的是還原後的 JSON，內容與舊格式相同。
+- 對端未公告時一律使用舊格式與舊上限。Android 目前未公告。
 
 舊版端點不公告此協定時，`SupportsCommand` 為 false，`CallCommand` 直接回報不支援。遠端顯示保留舊版影格恢復及本機關閉行為；不要求所有使用者同時更新。
 

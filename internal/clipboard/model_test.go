@@ -61,6 +61,13 @@ func (b *modelBoard) set(value content, err error) {
 	b.value, b.err = value, err
 }
 
+// fill 模擬先清空再放入內容的程式：清空時序號已改變，放入內容時不再改變。
+func (b *modelBoard) fill(value content) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.value = value
+}
+
 func (b *modelBoard) slow(delay time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -276,6 +283,7 @@ func TestClipboardSituations(t *testing.T) {
 		most  int
 	}{
 		{"讀取失敗只重試數次", content{}, errModelRead, readAttempts},
+		{"清空後沒有內容只重試數次", content{}, nil, readAttempts},
 		{"過大的內容只讀取一次", content{}, contentError{errModelRead}, 1},
 		{"過長的文字只讀取一次", content{Kind: "text", Data: make([]byte, MaxTextBytes+1)}, nil, 1},
 		{"不支援的資料夾只處理一次", files(linked), nil, 1},
@@ -312,6 +320,35 @@ func TestClipboardSituations(t *testing.T) {
 		}
 		return keys
 	}
+	t.Run("清空後稍晚才放入內容", func(t *testing.T) {
+		for _, wait := range []time.Duration{20 * time.Millisecond, 300 * time.Millisecond, 3 * time.Second} {
+			runModel(t, delay, 0, func(p *modelPair) {
+				p.viewerBoard.copy("較早的複製")
+				time.Sleep(time.Second)
+				p.hostBoard.set(content{}, nil)
+				time.Sleep(wait)
+				p.hostBoard.fill(content{Kind: "text", Data: []byte("遠端複製")})
+				time.Sleep(10 * time.Second)
+				if viewer, host := p.viewerBoard.text(), p.hostBoard.text(); viewer != "遠端複製" || host != "遠端複製" {
+					t.Errorf("相隔 %v：連線端為 %q，遠端為 %q", wait, viewer, host)
+				}
+			})
+		}
+	})
+	t.Run("清空後稍晚才放入的內容仍比對方舊", func(t *testing.T) {
+		runModel(t, delay, 0, func(p *modelPair) {
+			p.hostBoard.set(content{}, nil)
+			time.Sleep(300 * time.Millisecond)
+			p.viewerBoard.set(content{}, nil)
+			time.Sleep(300 * time.Millisecond)
+			p.hostBoard.fill(content{Kind: "text", Data: []byte("較早")})
+			p.viewerBoard.fill(content{Kind: "text", Data: []byte("較晚")})
+			time.Sleep(10 * time.Second)
+			if viewer, host := p.viewerBoard.text(), p.hostBoard.text(); viewer != "較晚" || host != "較晚" {
+				t.Errorf("連線端為 %q，遠端為 %q", viewer, host)
+			}
+		})
+	})
 	t.Run("複製的檔案仍在寫入", func(t *testing.T) {
 		if !nativePullSupported() {
 			t.Skip("此平台不支援檔案")

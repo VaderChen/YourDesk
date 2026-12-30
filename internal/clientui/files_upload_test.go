@@ -3,6 +3,7 @@ package clientui
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"yourdesk/internal/agentremote"
+	"yourdesk/internal/p2p"
 )
 
 type uploadedBlock struct {
@@ -20,9 +22,15 @@ type uploadedBlock struct {
 	Wait   bool   `json:"wait"`
 }
 
-func uploadParams(offset int64, data []byte) json.RawMessage {
-	raw, _ := json.Marshal(map[string]any{"id": "upload", "offset": offset, "data": data, "block": uploadBlock})
+func uploadParams(offset int64) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{"id": "upload", "offset": offset, "block": uploadBlock})
 	return raw
+}
+
+// rawBody 與 files-core.js 的 requestBody 產生相同格式。
+func rawBody(request any, data []byte) []byte {
+	info, _ := json.Marshal(request)
+	return append(append(binary.BigEndian.AppendUint32(nil, uint32(len(info))), info...), data...)
 }
 
 func uploadReply(next int64) agentremote.Response {
@@ -39,7 +47,7 @@ func TestWriteFileBlocksSplitsAndSendsTogether(t *testing.T) {
 	var mu sync.Mutex
 	got, all := make([]byte, len(data)), make(chan struct{})
 	seen := 0
-	out, err := writeFileBlocks(t.Context(), uploadParams(base, data), func(ctx context.Context, raw json.RawMessage) (agentremote.Response, error) {
+	out, err := writeFileBlocks(t.Context(), uploadParams(base), data, func(ctx context.Context, raw json.RawMessage) (agentremote.Response, error) {
 		var block uploadedBlock
 		if err := json.Unmarshal(raw, &block); err != nil || !block.Wait || block.ID != "upload" || len(block.Data) == 0 || len(block.Data) > uploadBlock {
 			t.Errorf("區塊格式：%v %+v", err, block)
@@ -68,7 +76,7 @@ func TestWriteFileBlocksSplitsAndSendsTogether(t *testing.T) {
 func TestWriteFileBlocksWaitsForEveryBlockOnFailure(t *testing.T) {
 	var mu sync.Mutex
 	finished := 0
-	out, err := writeFileBlocks(t.Context(), uploadParams(0, make([]byte, 4*uploadBlock)), func(_ context.Context, raw json.RawMessage) (agentremote.Response, error) {
+	out, err := writeFileBlocks(t.Context(), uploadParams(0), make([]byte, 4*uploadBlock), func(_ context.Context, raw json.RawMessage) (agentremote.Response, error) {
 		var block uploadedBlock
 		_ = json.Unmarshal(raw, &block)
 		defer func() { mu.Lock(); finished++; mu.Unlock() }()
@@ -98,16 +106,20 @@ func TestWriteFileBlocksRejectsBadInput(t *testing.T) {
 		t.Error("無效要求仍送往被控端")
 		return agentremote.Response{}, nil
 	}
-	for name, raw := range map[string]json.RawMessage{
-		"空資料": uploadParams(0, nil), "過大": uploadParams(0, make([]byte, uploadBatch*uploadBlock+1)), "負位移": uploadParams(-1, []byte{1}),
-		"未知欄位": json.RawMessage(`{"id":"a","offset":0,"data":"AQ==","block":4096,"path":"x"}`), "非 base64": json.RawMessage(`{"id":"a","offset":0,"data":"*","block":4096}`), "缺少參數": nil,
-		"沒有區塊大小": json.RawMessage(`{"id":"a","offset":0,"data":"AQ=="}`), "區塊過大": json.RawMessage(`{"id":"a","offset":0,"data":"AQ==","block":11265}`),
+	one := []byte{1}
+	for name, in := range map[string]struct {
+		params string
+		data   []byte
+	}{
+		"空資料": {`{"id":"a","offset":0,"block":4096}`, nil}, "過大": {`{"id":"a","offset":0,"block":4096}`, make([]byte, uploadBatch*uploadBlock+1)}, "負位移": {`{"id":"a","offset":-1,"block":4096}`, one},
+		"未知欄位": {`{"id":"a","offset":0,"block":4096,"path":"x"}`, one}, "內容重複": {`{"id":"a","offset":0,"data":"AQ==","block":4096}`, one}, "缺少參數": {"", one},
+		"沒有區塊大小": {`{"id":"a","offset":0}`, one}, "區塊過大": {`{"id":"a","offset":0,"block":32769}`, one},
 	} {
-		if _, err := writeFileBlocks(t.Context(), raw, never); err == nil {
+		if _, err := writeFileBlocks(t.Context(), json.RawMessage(in.params), in.data, never); err == nil {
 			t.Errorf("%s：未拒絕", name)
 		}
 	}
-	if _, err := writeFileBlocks(t.Context(), uploadParams(0, []byte{1, 2}), func(context.Context, json.RawMessage) (agentremote.Response, error) {
+	if _, err := writeFileBlocks(t.Context(), uploadParams(0), []byte{1, 2}, func(context.Context, json.RawMessage) (agentremote.Response, error) {
 		return uploadReply(1), nil
 	}); err == nil {
 		t.Error("接受了不符的寫入位置")
@@ -121,8 +133,13 @@ func TestFilesWritesReachHostAsSingleBlocks(t *testing.T) {
 	t.Cleanup(func() { input.Close(); waitProcessInput(t, input.stopped) })
 	remote := &process{kind: "viewer", fileConnection: true, stage: "connected", terminalInstance: "current", stdin: input, done: make(chan struct{})}
 	s := &server{children: map[string]*process{"viewer:one": remote}, token: "http-test-token", origin: "http://127.0.0.1:1234"}
-	payload, _ := json.Marshal(map[string]any{"session": "viewer:one", "instance": "current", "action": "writes", "params": uploadParams(0, make([]byte, uploadBatch*uploadBlock))})
+	data := make([]byte, uploadBatch*uploadBlock)
+	for i := range data {
+		data[i] = byte(i*5 + i/uploadBlock)
+	}
+	payload := rawBody(map[string]any{"session": "viewer:one", "instance": "current", "action": "writes", "params": uploadParams(0)}, data)
 	r := httptest.NewRequest("POST", "/api/files", bytes.NewReader(payload))
+	r.Header.Set("Content-Type", rawContentType)
 	r.Header.Set("X-YourDesk-Token", s.token)
 	r.Header.Set("Origin", s.origin)
 	w, done := httptest.NewRecorder(), make(chan struct{})
@@ -141,7 +158,9 @@ func TestFilesWritesReachHostAsSingleBlocks(t *testing.T) {
 			t.Fatalf("操作名稱：%s", request.Agent.Action)
 		}
 		var block uploadedBlock
-		_ = json.Unmarshal(request.Agent.Params, &block)
+		if err := json.Unmarshal(request.Agent.Params, &block); err != nil || !bytes.Equal(block.Data, data[block.Offset:][:uploadBlock]) {
+			t.Fatalf("區塊內容不符：%v", err)
+		}
 		reply := uploadReply(block.Offset + int64(len(block.Data)))
 		reply.ID = request.Agent.ID
 		s.mu.Lock()
@@ -154,19 +173,23 @@ func TestFilesWritesReachHostAsSingleBlocks(t *testing.T) {
 	}
 }
 
-// 被控端允許較大的區塊時，每塊的參數仍須放得進一次指令。
+// 被控端允許較大的區塊時，每塊的參數仍須放得進程序之間的單行上限（60,000 位元組）。
 func TestWriteFileBlocksSplitsAtOfferedSize(t *testing.T) {
 	data := make([]byte, uploadBatch*downloadMaxBlock-7)
 	for i := range data {
 		data[i] = byte(i*7 + i/uploadBlock)
 	}
-	raw, _ := json.Marshal(map[string]any{"id": "0123456789abcdef0123456789abcdef", "offset": 0, "data": data, "block": downloadMaxBlock})
+	raw, _ := json.Marshal(map[string]any{"id": "0123456789abcdef0123456789abcdef", "offset": 0, "block": downloadMaxBlock})
 	var mu sync.Mutex
 	got, blocks := make([]byte, len(data)), 0
-	_, err := writeFileBlocks(t.Context(), raw, func(_ context.Context, raw json.RawMessage) (agentremote.Response, error) {
+	_, err := writeFileBlocks(t.Context(), raw, data, func(_ context.Context, raw json.RawMessage) (agentremote.Response, error) {
 		var block uploadedBlock
-		if err := json.Unmarshal(raw, &block); err != nil || len(raw) > 16384 || len(block.Data) > downloadMaxBlock {
+		if err := json.Unmarshal(raw, &block); err != nil || len(raw) > 50000 || len(block.Data) > downloadMaxBlock {
 			t.Errorf("區塊過大：參數 %d、內容 %d、%v", len(raw), len(block.Data), err)
+		}
+		// data 須在最前面，管道與網路才能直接取用內容；順序不同時結果仍正確，只會變慢。
+		if _, data := p2p.SplitCommandData(raw); !bytes.Equal(data, block.Data) {
+			t.Error("區塊內容無法直接取用")
 		}
 		mu.Lock()
 		defer mu.Unlock()

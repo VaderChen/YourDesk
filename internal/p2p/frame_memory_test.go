@@ -19,7 +19,9 @@ func TestFrameAssemblerMemoryOwnership(t *testing.T) {
 	if !ok {
 		t.Fatal("sequence zero should be valid")
 	}
-	clear(packet)
+	if &first.JPEG[0] != &packet[frameHeaderSize] {
+		t.Fatal("單片影格多複製了一次")
+	}
 	if _, ok := a.add(framePacket(0, 0, 1, []byte("duplicate"))); ok {
 		t.Fatal("completed frame delivered twice")
 	}
@@ -42,7 +44,6 @@ func TestFrameAssemblerMemoryOwnership(t *testing.T) {
 			if _, duplicate := a.add(p); duplicate {
 				t.Fatal("duplicate changed completion state")
 			}
-			clear(p)
 		}
 		var want []byte
 		for i := uint32(0); i < total; i++ {
@@ -51,7 +52,7 @@ func TestFrameAssemblerMemoryOwnership(t *testing.T) {
 			}
 		}
 		if !bytes.Equal(got.JPEG, want) || string(first.JPEG) != "first" {
-			t.Fatal("output aliased assembler or input storage")
+			t.Fatal("後來的影格改變了已交付的內容")
 		}
 		for _, c := range a.chunks {
 			if c != nil {

@@ -239,11 +239,16 @@ func (d *platformDecoder) Close() error         { C.yd_decoder_close(&d.native);
 func (d *platformDecoder) Backend() string      { return "VideoToolbox / " + d.mode }
 func (d *platformDecoder) DecodingMode() string { return d.mode }
 func (d *platformDecoder) Decode(payload []byte) (image.Image, error) {
-	im, mode, err := d.decode(payload)
+	im, mode, err := d.decode(payload, false)
 	d.mode = mode
 	return im, err
 }
-func (d *platformDecoder) decode(payload []byte) (image.Image, string, error) {
+func (d *platformDecoder) DecodeNative(payload []byte) (image.Image, error) {
+	im, mode, err := d.decode(payload, true)
+	d.mode = mode
+	return im, err
+}
+func (d *platformDecoder) decode(payload []byte, native bool) (image.Image, string, error) {
 	codec := d.codec
 	if len(payload) == 0 || len(payload) > 32*1024*1024 {
 		return nil, "unknown", fmt.Errorf("無效壓縮影格")
@@ -264,10 +269,10 @@ func (d *platformDecoder) decode(payload []byte) (image.Image, string, error) {
 		policy = &d.policy[0]
 	}
 	status := C.yd_intra_decode(&d.native, kind, (*C.uchar)(unsafe.Pointer(&payload[0])), C.size_t(len(payload)), policy, C.int(len(d.policy)), &output, &w, &h, &hardware)
-	if output != 0 {
-		defer C.yd_pixel_close(C.uintptr_t(output))
-	}
 	if status != 0 || output == 0 {
+		if output != 0 {
+			C.yd_pixel_close(C.uintptr_t(output))
+		}
 		return nil, "unknown", fmt.Errorf("VideoToolbox 解碼失敗：%d", status)
 	}
 	mode := "unknown"
@@ -276,6 +281,14 @@ func (d *platformDecoder) decode(payload []byte) (image.Image, string, error) {
 	} else if hardware == 0 {
 		mode = "software"
 	}
+	if native {
+		frame, err := nativeframe.Adopt(uintptr(output))
+		if err != nil {
+			return nil, "unknown", fmt.Errorf("VideoToolbox 影像格式不符：%w", err)
+		}
+		return frame, mode, nil
+	}
+	defer C.yd_pixel_close(C.uintptr_t(output))
 	frame := framepool.Get(int(w), int(h))
 	if status = C.yd_decoded_copy(C.uintptr_t(output), (*C.uchar)(unsafe.Pointer(&frame.Pix[0])), C.size_t(len(frame.Pix))); status != 0 {
 		return nil, "unknown", fmt.Errorf("VideoToolbox 像素轉換失敗：%d", status)

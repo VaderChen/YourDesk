@@ -65,6 +65,12 @@ func screenFlowPeers(t *testing.T, drop func(size int, fromHost bool) bool, rece
 // delayedPeers 另加上單向延遲，並把收到的資料連同通道名稱交給 receive。
 func delayedPeers(t *testing.T, delay time.Duration, drop func(size int, fromHost bool) bool, receive func(label string, data []byte)) (*Peer, *webrtc.DataChannel) {
 	t.Helper()
+	return limitedPeers(t, delay, 0, drop, receive)
+}
+
+// limitedPeers 的 rate 是往檢視端的每秒位元數，零表示不限制；來不及送出的資料在路由器排隊。
+func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size int, fromHost bool) bool, receive func(label string, data []byte)) (*Peer, *webrtc.DataChannel) {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -77,7 +83,14 @@ func delayedPeers(t *testing.T, delay time.Duration, drop func(size int, fromHos
 	connect := func(ip string) *webrtc.PeerConnection {
 		n, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{ip}})
 		check(err)
-		check(router.AddNet(n))
+		var nic vnet.NIC = n
+		if rate > 0 && ip != hostIP {
+			queue, err := vnet.NewQueue(n, vnet.NewTBFQueue(rate, 3000, 40_000))
+			check(err)
+			t.Cleanup(func() { _ = queue.Close() })
+			nic = queue
+		}
+		check(router.AddNet(nic))
 		var settings webrtc.SettingEngine
 		tuneSCTP(&settings)
 		settings.SetNet(n)

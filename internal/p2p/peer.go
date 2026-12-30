@@ -108,6 +108,7 @@ type Peer struct {
 	controlOverflowOnce sync.Once
 	clipboardSendOnce   sync.Once
 	clipboardSendGate   [2]chan struct{}
+	clipboardWake       [2]chan struct{} // 可能已有空間；等待中的傳送重新檢查。
 	clipboardWriteMu    sync.Mutex
 	livenessOnce        sync.Once
 	sentBytes           atomic.Uint64
@@ -120,7 +121,11 @@ type Peer struct {
 	pc                  *webrtc.PeerConnection
 	screen              *webrtc.DataChannel
 	screenQueue         screenQueue
-	lossPause           lossPause // 只由影像的傳送工作者使用。
+	screenLink          screenLink
+	screenWakeOnce      sync.Once
+	screenWake          chan struct{} // 影像已確認到需要再次檢查的量；由 screenWakeOnce 建立。
+	lossPause           lossPause     // 只由影像的傳送工作者使用。
+	arrivals            arrivals
 	screenPacer         screenPacer
 	audioQueue          screenQueue
 	audioSent           time.Time // 最近一次送出聲音；以下三項由 audioWriteMu 保護。
@@ -130,6 +135,8 @@ type Peer struct {
 	paths               *pathFailover // 建立連線時設定，之後不變。
 	pathMoves           atomic.Uint32 // 檢視端改道的次數。
 	tail                tailProbe
+	stall               stallProbe
+	audioPath           audioPath
 	control             *webrtc.DataChannel
 	audio               *webrtc.DataChannel
 	audioInbox          chan []byte
@@ -576,12 +583,17 @@ func (p *Peer) sendFrame(f Frame, beforeSend func(*webrtc.DataChannel, int) erro
 		if err := p.sendData(dc, msg); err != nil {
 			return err
 		}
-		p.screenQueue.add(len(msg), dc.BufferedAmount(), time.Now())
+		buffered, now := dc.BufferedAmount(), time.Now()
+		p.screenQueue.add(len(msg), buffered, now)
+		p.screenLink.add(len(msg), buffered, p.pasting(), uint64(p.rtc().SCTP().Stats().CongestionWindow), now)
 	}
 	return nil
 }
 
-func (p *Peer) SendControl(c Control) error {
+func (p *Peer) SendControl(c Control) error { return p.sendControlData(c, nil) }
+
+// sendControlData 的 data 只能送給已公告 RawData 的對端。
+func (p *Peer) sendControlData(c Control, data []byte) error {
 	p.mu.RLock()
 	dc := p.control
 	closed := p.closed
@@ -593,7 +605,7 @@ func (p *Peer) SendControl(c Control) error {
 	if c.Type == "move" && p.controlBackpressure() && !p.allowBusyMove(dc.BufferedAmount(), time.Now()) {
 		return nil
 	}
-	b, err := encodeControl(c)
+	b, err := encodeRawControl(c, data)
 	if err != nil {
 		return err
 	}
@@ -643,8 +655,7 @@ func (p *Peer) bindControl(dc *webrtc.DataChannel, handle func(Control)) {
 		p.openOnce.Do(func() { close(p.opened) })
 	})
 	p.onMessage(dc, func(m webrtc.DataChannelMessage) {
-		var c Control
-		if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) && handle != nil {
+		if c, err := receiveControl(m.Data); err == nil && !p.handleCommand(c) && handle != nil {
 			p.dispatchControl(c, handle)
 		}
 	})
@@ -686,7 +697,15 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 	}
 	p.sentBytes.Add(uint64(len(data)))
 	now := time.Now()
-	p.tail.sent(dc.Label() == AudioChannel, now, p.tailProbeDelay(now), p.sendTailProbe)
+	label := dc.Label()
+	audio := label == AudioChannel
+	if label != ScreenChannel {
+		p.arrivals.add(label, len(data), now)
+	}
+	p.tail.sent(audio, now, p.tailProbeDelay(now), p.sendTailProbe)
+	if !audio {
+		p.stall.add(len(data), now, p.checkStall)
+	}
 	return nil
 }
 

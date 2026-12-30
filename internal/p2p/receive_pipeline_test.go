@@ -25,8 +25,6 @@ func TestAssemblerDoubleBufferOwnership(t *testing.T) {
 			putHeader(packet, sequence, 640, 360, index, 3)
 			copy(packet[frameHeaderSize:], bytes.Repeat([]byte{byte(sequence)}, 100))
 			frame, complete := assembler.add(packet)
-			// Reusing network input must not corrupt a queued frame.
-			clear(packet)
 			if complete && !consumer.Submit(frame) {
 				t.Fatal("handoff canceled")
 			}

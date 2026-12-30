@@ -82,14 +82,10 @@ func TestTransferUnicodeAndChunkedRead(t *testing.T) {
 	}
 	var downloaded []byte
 	for offset := int64(0); offset < info.Size; {
-		out := mustCall(t, s, "read", map[string]any{"path": name, "offset": offset, "length": ChunkSize, "modified": info.Modified, "size": info.Size}).(map[string]any)
-		chunk, err := base64.StdEncoding.DecodeString(out["data"].(string))
-		if err != nil {
-			t.Fatal(err)
-		}
-		downloaded = append(downloaded, chunk...)
-		offset = out["nextOffset"].(int64)
-		if out["bytes"].(int) != len(chunk) || out["eof"].(bool) != (offset == info.Size) {
+		out := mustCall(t, s, "read", map[string]any{"path": name, "offset": offset, "length": ChunkSize, "modified": info.Modified, "size": info.Size}).(readResult)
+		downloaded = append(downloaded, out.Data...)
+		offset = out.NextOffset
+		if out.Bytes != len(out.Data) || out.EOF != (offset == info.Size) {
 			t.Fatal("bad read metadata")
 		}
 	}
@@ -103,9 +99,9 @@ func TestEmptyAndCancel(t *testing.T) {
 	id := startUpload(t, s, "empty", 0)
 	mustCall(t, s, "commit", map[string]string{"id": id})
 	info := mustCall(t, s, "stat", map[string]string{"path": "empty"}).(Entry)
-	out := mustCall(t, s, "read", map[string]any{"path": "empty", "size": 0, "modified": info.Modified}).(map[string]any)
-	if out["data"] != "" || out["eof"] != true {
-		t.Fatal("empty read failed")
+	out := mustCall(t, s, "read", map[string]any{"path": "empty", "size": 0, "modified": info.Modified})
+	if wire, err := json.Marshal(out); err != nil || string(wire) != `{"data":"","bytes":0,"nextOffset":0,"eof":true}` {
+		t.Fatalf("empty read failed: %s %v", wire, err)
 	}
 	id = startUpload(t, s, "cancelled", 123)
 	writeChunk(t, s, id, 0, []byte("123"))

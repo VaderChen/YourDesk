@@ -10,6 +10,11 @@ import (
 
 const (
 	capturePoll = 5 * time.Millisecond
+	// 系統每 10～20 ms 才提供一批聲音，固定每 5 ms 檢查時大多沒有資料，喚醒執行緒的成本卻與編碼相當。
+	// 因此送出一包後，等到足以湊滿下一包的那一批即將到達時才檢查，其後每隔這麼久檢查一次。
+	captureStep = 2 * time.Millisecond
+	// 檢查這麼多次仍未湊滿，表示系統暫時沒有提供聲音，改回 capturePoll。
+	captureSteps = 5
 	// 完全無聲這麼久後停止編碼與傳送。macOS 沒有聲音時仍持續提供全零資料，
 	// Windows 則不提供；接收端 0.5 秒沒有封包就會釋放播放裝置，兩個平台因此行為一致。
 	silenceHold = 3 * time.Second
@@ -122,6 +127,11 @@ func appendCapturedPCM(pending, data []byte, frameBytes int) []byte {
 	return append(pending, data...)
 }
 
+// pcmDuration 是這麼多位元組的聲音長度。
+func pcmDuration(size int) time.Duration {
+	return time.Duration(size/(2*Channels)) * time.Second / SampleRate
+}
+
 func silentPCM(pcm []byte) bool {
 	for _, v := range pcm {
 		if v != 0 {
@@ -146,7 +156,8 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 	var heard time.Time // 最近一次有聲音的時間。
 	var opened, retryAt time.Time
 	var retry time.Duration
-	poll := capturePoll
+	poll, steps := capturePoll, 0
+	batch, expected := 0, 0 // 系統每批提供的位元組數，尚未得知時為 0；下次檢查時最多應取得的量。
 	stop := func() {
 		if capture != nil {
 			capture.close()
@@ -157,7 +168,7 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 			encoder = nil
 		}
 		pending = nil
-		emptyFrames = 0
+		emptyFrames, steps, batch, expected = 0, 0, 0, 0
 	}
 	defer stop()
 	ticker := time.NewTicker(capturePoll)
@@ -206,11 +217,13 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 	changed := s.changed
 	s.mu.Unlock()
 	for {
+		renewed := false
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-changed:
+			renewed = true
 		}
 		wanted := s.snapshot()
 		if wanted != applied {
@@ -241,6 +254,9 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 		if err != nil {
 			broken(err)
 			continue
+		}
+		if len(data) > 0 && poll <= capturePoll {
+			batch = len(data) // 檢查間隔比一批短，取得的就是一批。
 		}
 		frameBytes := applied.FrameBytes()
 		pending = appendCapturedPCM(pending, data, frameBytes)
@@ -284,10 +300,23 @@ func (s *Source) Run(ctx context.Context, send func([]byte) error) {
 			// 編碼及硬體備援完成後才搬動殘餘資料，保留整個緩衝區供下次擷取重用。
 			pending = pending[:copy(pending, pending[consumed:])]
 		}
-		if capture != nil {
+		if capture != nil && (consumed > 0 || !renewed) { // 更新租約不改變檢查聲音的時間。
 			next := capturePoll
-			if time.Since(heard) > silenceHold {
+			if consumed > 0 {
+				steps = 0
+			}
+			// 停頓後一次取得數批，無從得知下一批何時到達；改以短間隔檢查，同時重新量測每批的長度。
+			backlog := len(data) > expected
+			expected = batch
+			switch {
+			case time.Since(heard) > silenceHold:
 				next = silentPoll
+			case consumed > 0 && batch > 0 && !backlog:
+				expected = (frameBytes - len(pending) + batch - 1) / batch * batch
+				next = max(captureStep, pcmDuration(expected)-captureStep)
+			case steps < captureSteps:
+				steps++
+				next = captureStep
 			}
 			if next != poll {
 				poll = next

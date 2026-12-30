@@ -39,6 +39,45 @@ static int yd_frame_copy(uintptr_t handle,unsigned char *rgba,int w,int h,size_t
  }
  CVPixelBufferUnlockBaseAddress(pixel,flags);return ok;
 }
+// 比較一列轉換後的內容是否與 rgba 不同，不寫入。
+static int yd_row_differs(const unsigned char *rgba,const unsigned char *bgra,size_t width){
+ size_t x=0;
+#if defined(__aarch64__)
+ uint8x16_t diff=vdupq_n_u8(0),opaque=vdupq_n_u8(255);
+ for(;x+16<=width;x+=16){
+  uint8x16x4_t a=vld4q_u8(rgba+x*4),b=vld4q_u8(bgra+x*4);
+  diff=vorrq_u8(diff,vorrq_u8(vorrq_u8(veorq_u8(a.val[0],b.val[2]),veorq_u8(a.val[1],b.val[1])),veorq_u8(a.val[2],b.val[0])));
+  opaque=vandq_u8(opaque,a.val[3]);
+ }
+ diff=vorrq_u8(diff,vmvnq_u8(opaque));
+ if(vmaxvq_u8(diff))return 1;
+#elif defined(__SSE2__)
+ const __m128i rb=_mm_set1_epi32(0x00ff00ff),green=_mm_set1_epi32(0x0000ff00),alpha=_mm_set1_epi32((int)0xff000000u);
+ __m128i diff=_mm_setzero_si128();
+ for(;x+4<=width;x+=4){
+  __m128i p=_mm_loadu_si128((const __m128i *)(bgra+x*4)),c=_mm_and_si128(p,rb);
+  __m128i q=_mm_or_si128(_mm_or_si128(_mm_slli_epi32(c,16),_mm_srli_epi32(c,16)),_mm_or_si128(_mm_and_si128(p,green),alpha));
+  diff=_mm_or_si128(diff,_mm_xor_si128(q,_mm_loadu_si128((const __m128i *)(rgba+x*4))));
+ }
+ if(_mm_movemask_epi8(_mm_cmpeq_epi8(diff,_mm_setzero_si128()))!=0xffff)return 1;
+#endif
+ for(;x<width;x++)if(rgba[x*4]!=bgra[x*4+2]||rgba[x*4+1]!=bgra[x*4+1]||rgba[x*4+2]!=bgra[x*4]||rgba[x*4+3]!=255)return 1;
+ return 0;
+}
+static int yd_frame_merge(uintptr_t handle,unsigned char *rgba,int w,int h,size_t stride,int rows,uint64_t *changed){
+ CVPixelBufferRef pixel=(CVPixelBufferRef)handle;
+ if(CVPixelBufferGetWidth(pixel)!=(size_t)w||CVPixelBufferGetHeight(pixel)!=(size_t)h)return 0;
+ if(CVPixelBufferLockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess)return 0;
+ const unsigned char *base=CVPixelBufferGetBaseAddress(pixel);size_t row=CVPixelBufferGetBytesPerRow(pixel);
+ int ok=base&&row>=(size_t)w*4;uint64_t found=0;
+ if(ok)for(int y=0;y<h;y++){
+  uint64_t band=1ull<<(y/rows);
+  // 段內一旦有變動就整段都要上傳，其餘的列直接轉換，不必再比較。
+  if(!(found&band)){if(!yd_row_differs(rgba+y*stride,base+y*row,w))continue;found|=band;}
+  yd_swap_rb_opaque(rgba+y*stride,base+y*row,w);
+ }
+ CVPixelBufferUnlockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly);*changed=found;return ok;
+}
 */
 import "C"
 
@@ -182,6 +221,21 @@ func (f *Frame) RGBA() *image.RGBA {
 	}
 	f.rgba = rgba
 	return rgba
+}
+
+// Merge 直接以這張影格更新 dst，不另外配置整張像素。內容相同的列不寫入；
+// changed 的第 i 位元表示從第 i*rows 列起的一段有變動。失敗時 dst 不變。
+func (f *Frame) Merge(dst *image.RGBA, rows int) (changed uint64, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w, h := f.bounds.Dx(), f.bounds.Dy()
+	if f.handle == 0 || dst == nil || rows < 1 || (h-1)/rows >= 64 || dst.Rect.Dx() != w || dst.Rect.Dy() != h ||
+		dst.Stride < w*4 || len(dst.Pix) < (h-1)*dst.Stride+w*4 {
+		return 0, false
+	}
+	var found C.uint64_t
+	ok = C.yd_frame_merge(C.uintptr_t(f.handle), (*C.uchar)(unsafe.Pointer(&dst.Pix[0])), C.int(w), C.int(h), C.size_t(dst.Stride), C.int(rows), &found) != 0
+	return uint64(found), ok
 }
 
 func (f *Frame) ColorModel() color.Model { return color.RGBAModel }

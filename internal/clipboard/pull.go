@@ -294,7 +294,7 @@ func (s *Sync) handlePullData(data []byte) bool {
 	s.pull.Unlock()
 	if ch != nil {
 		select {
-		case ch <- pullResult{data: append([]byte(nil), data[17:]...)}:
+		case ch <- pullResult{data: data[17:]}: // 每則訊息都是獨立的緩衝區。
 		default:
 		}
 	}

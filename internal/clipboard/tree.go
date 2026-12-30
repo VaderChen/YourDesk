@@ -16,8 +16,12 @@ import (
 const (
 	maxTreeEntries = 4096
 	// 夠大的檔案才值得各占一個檔案描述子；其餘合併存入單一快照檔。
-	cloneMinimum = 4 << 20
-	cloneLimit   = 128
+	// 不到 cloneLarge 的檔案最多使用一半名額，數量再多也不會擠掉大檔案。
+	cloneMinimum = 1 << 20
+	cloneLarge   = 4 << 20
+	cloneLimit   = 256
+	// 逐檔複製共用一個緩衝區；io.Copy 預設的 32 KiB 會多出數倍的讀寫呼叫。
+	treeCopyBuffer = 256 << 10
 )
 
 func validateTreeRoots(roots []fileEntry) error {
@@ -120,6 +124,7 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 	}()
 	writer := &treeWriter{file: archive, remaining: MaxFileBytes, progress: progress}
 	offset, clones := int64(0), 0
+	var buffer []byte
 	names := map[string]bool{}
 	for i, source := range paths {
 		// OpenRoot 約束所有子項目的存取範圍，避免掃描期間目錄被換成外部連結。
@@ -186,7 +191,11 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 			if !os.SameFile(info, actual) {
 				return errors.New("複製來源已變更")
 			}
-			if info.Size() >= cloneMinimum && clones < cloneLimit {
+			limit := cloneLimit
+			if info.Size() < cloneLarge {
+				limit /= 2
+			}
+			if info.Size() >= cloneMinimum && clones < limit {
 				if info.Size() > writer.remaining {
 					return errTreeTooLarge
 				}
@@ -195,8 +204,15 @@ func prepareTree(ctx context.Context, paths []string, progress func()) (snapshot
 				}
 			}
 			if added.clone == nil {
-				if _, e = io.CopyN(writer, treeReader{ctx: ctx, reader: f}, info.Size()); e != nil {
+				if buffer == nil {
+					buffer = make([]byte, treeCopyBuffer)
+				}
+				copied, e := io.CopyBuffer(writer, io.LimitReader(treeReader{ctx: ctx, reader: f}, info.Size()), buffer)
+				if e != nil {
 					return e
+				}
+				if copied != info.Size() {
+					return io.EOF // 複製期間檔案變短。
 				}
 				offset += info.Size()
 			} else {

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 	"yourdesk/internal/desktop"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/optimization"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/streamconfig"
@@ -38,6 +39,7 @@ type frameEncoder struct {
 	quality int
 	scaler  desktop.StreamScaler
 	size    image.Point // 縮放後的影像尺寸。
+	source  image.Point // 上一張來源畫面的尺寸。
 
 	// 以下由 restart 一起重設；video 為 nil 時使用 JPEG。
 	video    video.IntraEncoder
@@ -110,6 +112,10 @@ func (e *frameEncoder) encode(raw capturedFrame, recovery uint64) (encodedFrames
 	}
 	e.configure()
 	source := raw.Image.Bounds().Size()
+	if source != e.source {
+		e.source = source
+		framepool.Drain() // 切換到較小的螢幕後，舊尺寸的影格不會再用到；5K 一張約 59 MB。
+	}
 	img := e.scale(raw.Image)
 	e.negotiate()
 	batch := encodedFrames{ViewID: raw.ViewID, Epoch: raw.Epoch, Recovery: recovery}

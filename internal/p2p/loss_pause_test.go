@@ -3,6 +3,7 @@ package p2p
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -143,4 +144,89 @@ func TestScreenRecoversWhenRetransmissionIsLost(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestArrivalsKeepLargestRecentMessage(t *testing.T) {
+	var a arrivals
+	now := time.Unix(100, 0)
+	if a.total(now) != 0 {
+		t.Fatal("沒有訊息時應為零")
+	}
+	a.add(ClipboardChannel, 16_000, now)
+	a.add(ClipboardChannel, 100, now.Add(time.Millisecond)) // 前一筆可能仍未取走。
+	a.add(ControlChannel, 300, now.Add(time.Millisecond))
+	if got := a.total(now.Add(2 * time.Millisecond)); got != 16_300 {
+		t.Fatal(got)
+	}
+	now = now.Add(arrivalRecent + time.Millisecond)
+	if got := a.total(now); got != 0 {
+		t.Fatal("很久以前的訊息仍列入計算", got)
+	}
+	if a.add(ClipboardChannel, 100, now); a.total(now) != 100 {
+		t.Fatal("沿用了很久以前的大小", a.total(now))
+	}
+}
+
+// 貼上檔案時，每次確認都把剛送達而尚未取走的資料算進接收視窗。沒有掉包就不得當成缺口，
+// 否則之後至少一分鐘，整張更新的畫面都不能提早送出。
+func TestPastedDataIsNotMistakenForLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const frames = 60
+		var assembler frameAssembler
+		var received atomic.Int32
+		host, _ := delayedPeers(t, time.Millisecond, func(int, bool) bool { return false }, func(label string, data []byte) {
+			if label != ScreenChannel {
+				time.Sleep(200 * time.Microsecond) // 處理期間抵達的下一筆會暫存在接收端。
+			} else if _, ok := assembler.add(data); ok {
+				received.Add(1)
+			}
+		})
+		clipboard, err := host.pc.CreateDataChannel(ClipboardChannel, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host.clipboard = clipboard
+		open := make(chan struct{})
+		clipboard.OnOpen(func() { close(open) })
+		<-open
+		done := make(chan struct{})
+		var pasting sync.WaitGroup
+		stop := sync.OnceFunc(func() {
+			close(done)
+			pasting.Wait()
+			time.Sleep(time.Second) // 接收端仍在處理時結束測試會被判為死結。
+		})
+		defer stop()
+		pasting.Go(func() {
+			data := make([]byte, 17+clipboardChunk)
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if clipboard.BufferedAmount() < 64*1024 {
+					if err := host.sendData(clipboard, data); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				time.Sleep(500 * time.Microsecond)
+			}
+		})
+		for i := range frames {
+			frame := Frame{Codec: 1, Sequence: uint64(i + 1), Width: 1, Height: 1, Keyframe: true, JPEG: make([]byte, 4*1024)}
+			if err := host.SendFrameLimited(t.Context(), frame, func() int { return 20_000_000 }); err != nil {
+				t.Fatal(err)
+			}
+			if host.lossPause.overdue || host.screenPacer.hold != 0 {
+				t.Fatalf("第 %d 張影格時誤判為掉包", i)
+			}
+			time.Sleep(33 * time.Millisecond)
+		}
+		stop()
+		if received.Load() != frames {
+			t.Fatal("影格沒有全部送達", received.Load())
+		}
+	})
 }

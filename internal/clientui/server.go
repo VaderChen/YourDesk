@@ -3,6 +3,7 @@ package clientui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -336,8 +337,10 @@ func respond(w http.ResponseWriter, status int, value any) {
 }
 func fail(w http.ResponseWriter, err error) { respond(w, 400, map[string]string{"error": err.Error()}) }
 func decode(w http.ResponseWriter, r *http.Request, value any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
-	d := json.NewDecoder(r.Body)
+	return decodeStrict(http.MaxBytesReader(w, r.Body, 1024*1024), value)
+}
+func decodeStrict(r io.Reader, value any) error {
+	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
 		return fmt.Errorf("資料格式錯誤：%w", err)
@@ -882,10 +885,8 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 			scanner := bufio.NewScanner(output)
 			scanner.Buffer(make([]byte, 4096), 16<<20)
 			for scanner.Scan() {
-				line := scanner.Text()
-				if payload, ok := strings.CutPrefix(line, agentremote.Prefix); ok {
-					var response agentremote.Response
-					if json.Unmarshal([]byte(payload), &response) == nil {
+				if payload, ok := bytes.CutPrefix(scanner.Bytes(), []byte(agentremote.Prefix)); ok {
+					if response, err := agentremote.DecodeResponse(payload); err == nil {
 						s.mu.Lock()
 						if response.Error == "" && response.Visible != nil && p.mcpOwned {
 							p.mcpVisible = *response.Visible
@@ -901,6 +902,7 @@ func (s *server) start(kind, siteID, binary string, args []string) error {
 					}
 					continue
 				}
+				line := scanner.Text()
 				if payload, ok := strings.CutPrefix(line, "YOURDESK_UI_EVENT "); ok {
 					var event struct {
 						Session uint64              `json:"session"`

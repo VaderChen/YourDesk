@@ -95,9 +95,14 @@ func (s *Sync) transferLegacy(ctx context.Context, force bool) error {
 	if s.sentValid && s.sent == revision {
 		return nil
 	}
-	if s.observed != revision {
+	if s.observed != revision || s.order.filled(value.content) {
 		s.order.changed(revision, value.content)
 		s.observed = revision
+	}
+	if err == nil && value.Kind == "" {
+		s.order.stamp = 0
+		s.order.finished(errBoardEmpty, true)
+		return nil
 	}
 	s.order.finished(err, true)
 	if err != nil {

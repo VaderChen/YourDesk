@@ -38,8 +38,8 @@ func clipboardTestPeers(t testing.TB, handle func(Control)) (*Peer, *Peer) {
 		p.control = dc
 		p.mu.Unlock()
 		p.onMessage(dc, func(m webrtc.DataChannelMessage) {
-			var c Control
-			if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) {
+			c, err := receiveControl(m.Data)
+			if err == nil && !p.handleCommand(c) {
 				p.dispatchControl(c, handle)
 			}
 		})

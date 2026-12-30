@@ -17,6 +17,7 @@ type frameAssembler struct {
 	complete      bool
 }
 
+// add 接手 b 的記憶體，影格資料直接沿用，呼叫後不可再修改。資料通道的每則訊息都是獨立的緩衝區。
 func (a *frameAssembler) add(b []byte) (Frame, bool) {
 	if len(b) < frameHeaderSize {
 		return Frame{}, false
@@ -71,21 +72,19 @@ func (a *frameAssembler) add(b []byte) (Frame, bool) {
 	}
 	var jpeg []byte
 	if total == 1 {
-		// 常見的小影格只複製一次，不配置 map 或整個 chunkSize 的輸出。
-		jpeg = append([]byte(nil), b[headerSize:]...)
+		jpeg = b[headerSize:]
 	} else {
 		if a.chunks[idx] != nil {
 			return Frame{}, false
 		}
-		chunk := make([]byte, len(b)-headerSize)
-		copy(chunk, b[headerSize:])
+		chunk := b[headerSize:]
 		a.chunks[idx] = chunk
 		a.bytes += len(chunk)
 		a.received++
 		if a.received != total {
 			return Frame{}, false
 		}
-		// 可變長度分片仍相容；以實際長度配置，不按最大分片尺寸預留。
+		// 只在收齊後複製一次。可變長度分片仍相容；以實際長度配置，不按最大分片尺寸預留。
 		jpeg = make([]byte, 0, a.bytes)
 		for _, c := range a.chunks {
 			jpeg = append(jpeg, c...)

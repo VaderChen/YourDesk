@@ -78,72 +78,79 @@ func readGlobal(format uintptr, limit uintptr) ([]byte, error) {
 func readContent() (content, error)    { return readNativeContent(false) }
 func readLegacyText() (content, error) { return readNativeContent(true) }
 func readNativeContent(textOnly bool) (content, error) {
+	value, dib, err := readClipboard(textOnly)
+	if err != nil || dib == nil {
+		return value, err
+	}
+	// 大圖的轉換需要數百毫秒；剪貼簿已經關閉，期間其他程式仍可複製與貼上。
+	img, err := decodeDIB(dib)
+	if err != nil {
+		return content{}, contentError{err}
+	}
+	var output bytes.Buffer
+	if err = png.Encode(&output, img); err != nil {
+		return content{}, err
+	}
+	return content{Kind: "image", Data: output.Bytes()}, nil
+}
+
+// readClipboard 只在剪貼簿開啟期間取出內容；點陣圖以原始格式傳回，由呼叫端轉換。
+func readClipboard(textOnly bool) (value content, dib []byte, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := open(0); err != nil {
-		return content{}, err
+		return content{}, nil, err
 	}
 	defer closeClipboard.Call()
 	if textOnly && (available(15) || available(pngFormat()) || available(8) || available(17) || available(2)) {
-		return content{Kind: "unsupported"}, nil
+		return content{Kind: "unsupported"}, nil, nil
 	}
 	if available(15) {
 		h, _, _ := getData.Call(15)
 		count, _, _ := dragQueryFile.Call(h, 0xffffffff, 0, 0)
 		if count == 0 {
-			return content{}, fmt.Errorf("無法讀取剪貼簿檔案清單")
+			return content{}, nil, fmt.Errorf("無法讀取剪貼簿檔案清單")
 		}
 		if count > MaxFiles {
-			return content{}, contentError{fmt.Errorf("剪貼簿檔案數量超過限制")}
+			return content{}, nil, contentError{fmt.Errorf("剪貼簿檔案數量超過限制")}
 		}
 		paths := make([]string, 0, count)
 		for i := uintptr(0); i < count; i++ {
 			n, _, _ := dragQueryFile.Call(h, i, 0, 0)
 			if n == 0 || n > 32767 {
-				return content{}, fmt.Errorf("剪貼簿檔案路徑無效")
+				return content{}, nil, fmt.Errorf("剪貼簿檔案路徑無效")
 			}
 			name := make([]uint16, n+1)
 			dragQueryFile.Call(h, i, uintptr(unsafe.Pointer(&name[0])), n+1)
 			paths = append(paths, windows.UTF16ToString(name))
 		}
-		return content{Kind: "files", Paths: paths}, nil
+		return content{Kind: "files", Paths: paths}, nil, nil
 	}
 	if format := pngFormat(); available(format) {
 		data, err := readGlobal(format, MaxImageBytes)
-		return content{Kind: "image", Data: data}, err
+		return content{Kind: "image", Data: data}, nil, err
 	}
 	// Windows 可將 CF_BITMAP／CF_DIBV5 自動轉為 CF_DIB。
 	if available(8) || available(17) || available(2) {
 		data, err := readGlobal(8, 4*MaxPixels+1024*1024)
-		if err != nil {
-			return content{}, err
-		}
-		img, err := decodeDIB(data)
-		if err != nil {
-			return content{}, contentError{err}
-		}
-		var output bytes.Buffer
-		if err = png.Encode(&output, img); err != nil {
-			return content{}, err
-		}
-		return content{Kind: "image", Data: output.Bytes()}, nil
+		return content{}, data, err
 	}
 	if !available(13) {
-		return content{}, nil
+		return content{}, nil, nil
 	}
 	data, err := readGlobal(13, 2*(MaxTextBytes+1))
 	if err != nil {
-		return content{}, err
+		return content{}, nil, err
 	}
 	words := make([]uint16, 0, len(data)/2)
 	for i := 0; i+1 < len(data); i += 2 {
 		v := binary.LittleEndian.Uint16(data[i:])
 		if v == 0 {
-			return content{Kind: "text", Data: []byte(strings.ReplaceAll(windows.UTF16ToString(words), "\r\n", "\n"))}, nil
+			return content{Kind: "text", Data: []byte(strings.ReplaceAll(windows.UTF16ToString(words), "\r\n", "\n"))}, nil, nil
 		}
 		words = append(words, v)
 	}
-	return content{}, fmt.Errorf("剪貼簿文字未終止")
+	return content{}, nil, fmt.Errorf("剪貼簿文字未終止")
 }
 func setGlobal(format uintptr, data []byte) error {
 	h, _, _ := globalAlloc.Call(0x0002, uintptr(len(data)))

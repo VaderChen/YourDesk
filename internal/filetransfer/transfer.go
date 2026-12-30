@@ -5,7 +5,6 @@ package filetransfer
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,7 +24,9 @@ const (
 	ChunkSize = 4096
 	// 單次讀寫的上限；編碼後仍在指令參數與回覆的 16 KiB 以內。由 stat、begin 與 resume 告知連線端，
 	// 舊版連線端維持 4 KiB。
-	maxBlock            = 11 * 1024
+	maxBlock = 11 * 1024
+	// 兩端都能直接傳送原始位元組時的上限。在途最多 16 塊，區塊越大，遠距離的網路越能用滿頻寬。
+	maxRawBlock         = p2p.MaxCommandData
 	MaxFileSize   int64 = 2 << 30
 	maxUploads          = 4
 	maxPathBytes        = 1024
@@ -66,6 +67,7 @@ type session struct {
 	closed     bool
 	allowed    func() bool
 	alive      func() bool
+	rawData    func() bool // 對端接受原始位元組；未設定時一律使用 JSON。
 	filesystem *filesystemScope
 	sources    map[string]*sourceFile // 下載中的來源檔；以要求的路徑為鍵。
 }
@@ -111,6 +113,7 @@ func Register(peer *p2p.Peer, authorized func() bool) {
 		s.close()
 		return
 	}
+	s.rawData = peer.AcceptsRawData
 	s.alive = func() bool {
 		select {
 		case <-peer.Done():
@@ -121,20 +124,28 @@ func Register(peer *p2p.Peer, authorized func() bool) {
 	}
 	processHub.startMaintenance()
 	for _, method := range commandMethods {
-		name := method
-		handler := func(ctx context.Context, raw json.RawMessage) (any, error) {
-			return s.command(ctx, name, raw)
-		}
-		if name == "read" || name == "write" {
-			_ = peer.RegisterCommandWindow("xfer."+name, chunkWindow, handler)
+		if method == "read" || method == "write" {
+			_ = peer.RegisterCommandData("xfer."+method, chunkWindow, func(ctx context.Context, raw json.RawMessage, data []byte) (any, error) {
+				return s.commandData(ctx, method, raw, data)
+			})
 			continue
 		}
-		_ = peer.RegisterCommandParams("xfer."+name, handler)
+		_ = peer.RegisterCommandParams("xfer."+method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return s.command(ctx, method, raw)
+		})
 	}
 	go func() {
 		<-peer.Done()
 		s.detach()
 	}()
+}
+
+// block 是單次讀寫的上限，由 stat、begin 與 resume 告知連線端。
+func (s *session) block() int {
+	if s.rawData != nil && s.rawData() {
+		return maxRawBlock
+	}
+	return maxBlock
 }
 
 func newSession(home string, allowed func() bool) (*session, error) {
@@ -253,7 +264,12 @@ func (s *session) parent(name string) (*os.Root, string, error) {
 	return r, path.Base(name), err
 }
 
-func (s *session) command(ctx context.Context, method string, raw json.RawMessage) (result any, err error) {
+func (s *session) command(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	return s.commandData(ctx, method, raw, nil)
+}
+
+// commandData 的 data 是附在 write 參數之後的檔案內容；對端以 JSON 傳送時為空。
+func (s *session) commandData(ctx context.Context, method string, raw json.RawMessage, data []byte) (result any, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -274,6 +290,9 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 			err = errors.New("檔案操作失敗：檔案不存在、已存在、無存取權限或儲存空間不足")
 		}
 	}()
+	if len(data) != 0 && method != "write" {
+		return nil, errors.New("此操作不接受檔案內容")
+	}
 	switch method {
 	case "location":
 		if err := decode(raw, &struct{}{}); err != nil {
@@ -329,7 +348,7 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 		}
 		out := entry(name, info)
 		if !out.Directory {
-			out.Block = maxBlock
+			out.Block = s.block()
 		}
 		return out, nil
 	case "read":
@@ -339,7 +358,7 @@ func (s *session) command(ctx context.Context, method string, raw json.RawMessag
 	case "resume":
 		return s.resume(raw)
 	case "write":
-		return s.write(ctx, raw)
+		return s.write(ctx, raw, data)
 	case "commit", "cancel":
 		return s.finish(ctx, method, raw)
 	case "mkdir":
@@ -429,7 +448,7 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (any, error) {
 	if in.Length == 0 {
 		in.Length = ChunkSize
 	}
-	if in.Length < 1 || in.Length > maxBlock || in.Offset < 0 || in.Offset > in.Size || in.Size < 0 || in.Size > MaxFileSize || in.Modified == "" {
+	if in.Length < 1 || in.Length > s.block() || in.Offset < 0 || in.Offset > in.Size || in.Size < 0 || in.Size > MaxFileSize || in.Modified == "" {
 		return nil, errors.New("讀取大小、位移或版本無效")
 	}
 	f, err := s.source(in.Path, in.Size, in.Modified)
@@ -449,5 +468,19 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (any, error) {
 	} else if !ok || n != len(data) {
 		return nil, errSourceChanged
 	}
-	return map[string]any{"data": base64.StdEncoding.EncodeToString(data[:n]), "bytes": n, "nextOffset": in.Offset + int64(n), "eof": in.Offset+int64(n) == in.Size}, nil
+	return readResult{Data: data, readPosition: readPosition{Bytes: n, NextOffset: in.Offset + int64(n), EOF: in.Offset+int64(n) == in.Size}}, nil
 }
+
+type readPosition struct {
+	Bytes      int   `json:"bytes"`
+	NextOffset int64 `json:"nextOffset"`
+	EOF        bool  `json:"eof"`
+}
+
+// readResult 的 Data 在 JSON 中為 base64；對端支援時改以原始位元組傳送。
+type readResult struct {
+	Data []byte `json:"data"`
+	readPosition
+}
+
+func (r readResult) SplitData() (any, []byte) { return r.readPosition, r.Data }

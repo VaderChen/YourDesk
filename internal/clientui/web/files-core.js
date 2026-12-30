@@ -4,8 +4,8 @@ const YourDeskFiles = (() => {
   const MAX_ITEMS = 64, MAX_BYTES = 2 * 1024 ** 3, MAX_DEPTH = 16, CHUNK = 4096;
   // 瀏覽器對同一來源最多 6 條連線，留一條給目錄與狀態查詢；每次要求最多合併 4 塊，才能用滿被控端的 16 塊。
   const WINDOW = 16, REQUESTS = 5, BATCH = 4;
-  // 被控端允許時，每塊可放大到此大小；編碼後仍在單次指令的上限內。
-  const MAX_CHUNK = 11 * 1024;
+  // 被控端允許時，每塊可放大到此大小；舊版被控端最多 11 KiB。
+  const MAX_CHUNK = 32 * 1024;
   // 不超過此大小的檔案可同時傳送數個；總量不超過單一檔案原本可用的 16 塊。
   const SMALL = 4 * CHUNK;
   // 同時傳送的小檔案合計約需的上傳時間（毫秒）。超過時會拖慢同一條網路上的鍵鼠與影像。
@@ -146,8 +146,22 @@ const YourDeskFiles = (() => {
       fits:(count, bytes) => count < lanes.size() && (cost ? bytes * cost <= SHARED_TIME : bytes <= SMALL),
     };
   }
-  // 傳檔時每秒需編碼數百次；較新的系統元件內建編碼，舊系統沿用原本的寫法。
-  const base64 = bytes => typeof bytes.toBase64 === 'function' ? bytes.toBase64() : btoa(String.fromCharCode(...bytes));
+  // 上傳區塊直接附在 JSON 之後送給本機伺服器，不轉成 base64；格式見伺服器的 files_raw.go。
+  function requestBody(request) {
+    const {data,...params} = request.params || {};
+    if (!ArrayBuffer.isView(data)) return {type:'application/json',body:JSON.stringify(request)};
+    const info = new TextEncoder().encode(JSON.stringify({...request,params})), body = new Uint8Array(4 + info.length + data.length);
+    new DataView(body.buffer).setUint32(0,info.length); body.set(info,4); body.set(data,4 + info.length);
+    return {type:'application/octet-stream',body};
+  }
+  // 逐塊傳送到舊版被控端時才使用。較新的系統元件內建編碼，舊系統分段轉換，因為單次呼叫的參數數量有上限；
+  // 展開語法會逐一取值，比直接交付陣列慢六倍以上。
+  const base64 = bytes => {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+    let text = '';
+    for (let at = 0; at < bytes.length; at += 8192) text += String.fromCharCode.apply(null,bytes.subarray(at,at + 8192));
+    return btoa(text);
+  };
   // 多塊同時送出，但只依檔案順序確認；record.offset 永遠是連續且已確認的位置。
   // 任何情況都等在途區塊有結果才返回，呼叫端接著取消或續傳時不會與舊寫入交錯。
   async function writeBlocks(item, record, call, progress, check) {
@@ -162,8 +176,8 @@ const YourDeskFiles = (() => {
     };
     // 新版被控端接受提前抵達的區塊，由本機伺服器把一次要求拆成多塊同時送出。
     const send = async (offset, bytes, block) => {
-      const params = {id:record.id,offset,data:base64(bytes)};
-      const started = Date.now(), out = await (record.window > 1 ? call('writes',{...params,block}) : call('write',params));
+      const params = {id:record.id,offset}, started = Date.now();
+      const out = await (record.window > 1 ? call('writes',{...params,data:bytes,block}) : call('write',{...params,data:base64(bytes)}));
       if (out.nextOffset !== offset + bytes.length) throw new FileError('invalidReply');
       return {end:out.nextOffset,elapsed:Date.now() - started};
     };
@@ -243,6 +257,6 @@ const YourDeskFiles = (() => {
   }
   const contains = (parent, child) => child === parent || child.startsWith(parent + '/');
   const percent = (received,total,complete=false) => total > 0 ? Math.min(100,Math.floor(received / total * 100)) : complete ? 100 : 0;
-  return {MAX_ITEMS, MAX_BYTES, MAX_DEPTH, CHUNK, SMALL, FileError, component, relative, join, collect, transfer, upload, cancelUpload, sharedUploads, contains, percent};
+  return {MAX_ITEMS, MAX_BYTES, MAX_DEPTH, CHUNK, SMALL, FileError, component, relative, join, collect, transfer, upload, cancelUpload, sharedUploads, requestBody, contains, percent};
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = YourDeskFiles;

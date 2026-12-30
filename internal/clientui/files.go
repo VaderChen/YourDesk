@@ -18,7 +18,8 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		Action   string          `json:"action"`
 		Params   json.RawMessage `json:"params"`
 	}
-	if err := decode(w, r, &in); err != nil {
+	data, err := decodeFiles(w, r, &in)
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -26,6 +27,10 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 	case "status", "location", "list", "stat", "read", "begin", "resume", "write", "writes", "commit", "cancel", "mkdir", "remove":
 	default:
 		fail(w, errors.New("不支援的檔案操作"))
+		return
+	}
+	if (in.Action == "writes") != (data != nil) { // 只有上傳區塊附帶原始位元組。
+		fail(w, errRawBody)
 		return
 	}
 	s.mu.Lock()
@@ -51,9 +56,8 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		return s.callRemoteAgent(ctx, mcpAction{expectedProcess: p, patient: true, Session: in.Session, Action: "xfer." + action, Params: params})
 	}
 	var out agentremote.Response
-	var err error
 	if in.Action == "writes" { // 只存在於本機介面；對被控端仍是逐塊的 xfer.write。
-		out, err = writeFileBlocks(r.Context(), in.Params, func(ctx context.Context, params json.RawMessage) (agentremote.Response, error) {
+		out, err = writeFileBlocks(r.Context(), in.Params, data, func(ctx context.Context, params json.RawMessage) (agentremote.Response, error) {
 			return call(ctx, "write", params)
 		})
 	} else {
@@ -85,7 +89,7 @@ func (s *server) filesAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	respond(w, 200, out.Result)
+	respondFile(w, r, out.Result)
 }
 
 func filesSessionUnavailable(w http.ResponseWriter) {

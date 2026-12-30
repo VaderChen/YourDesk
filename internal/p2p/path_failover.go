@@ -362,6 +362,7 @@ func (p *Peer) watchPath(pc *webrtc.PeerConnection) {
 		moved := paths.use(path)
 		paths.through(localAddressOf(pair))
 		p.pathDelay.reset()
+		p.screenLink.reset()
 		if moved {
 			go p.resumeOnPath(pc)
 		}

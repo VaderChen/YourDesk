@@ -50,7 +50,8 @@
     if (!token || !session || !instance || state.closed || (!state.connected && action !== 'status')) throw new F.FileError('interrupted');
     const requestInstance=instance, controller=new AbortController(), timer=setTimeout(()=>controller.abort(),40000); // 網路中斷約 30 秒內恢復時可繼續，期限由本機伺服器決定。
     try {
-      const response=await fetch('/api/files',{method:'POST',headers:{'Content-Type':'application/json','X-YourDesk-Token':token},body:JSON.stringify({session,instance:requestInstance,action,params}),signal:controller.signal,cache:'no-store'});
+      const {type,body}=F.requestBody({session,instance:requestInstance,action,params});
+      const response=await fetch('/api/files',{method:'POST',headers:{'Content-Type':type,'X-YourDesk-Token':token},body,signal:controller.signal,cache:'no-store'});
       if ([401,403,410].includes(response.status)) throw new F.FileError('interrupted');
       const out=await response.json();
       if(out?.code==='files_session_unavailable')throw new F.FileError('interrupted');

@@ -34,6 +34,9 @@ const (
 var (
 	errRemoteNewer  = errors.New("對方已有較新的剪貼簿內容")
 	errBoardChanged = errors.New("本機剪貼簿已變更，不覆寫新內容")
+	// macOS 的程式複製時先清空再放入內容，序號只在清空時改變；大圖的轉換介於兩者之間，可達一百多毫秒。
+	// 這時讀到的空白不是最後結果，須再讀數次，否則這次複製永遠不會同步。
+	errBoardEmpty = errors.New("剪貼簿目前沒有內容")
 )
 
 // contentError 表示這份內容本身無法傳送。再次讀取的結果相同，而讀取大型圖片或資料夾的負擔很大，
@@ -98,6 +101,9 @@ func (o *order) notice(revision int64) int64 {
 	}
 	return o.noticed.stamp
 }
+
+// filled 表示先前讀到空白的同一個序號現在有內容了，要當成剛讀取的新內容。
+func (o *order) filled(value content) bool { return o.stamp == 0 && value.Kind != "" }
 
 // changed 記錄剛讀取的一份新內容。回傳 false 表示這是其他程式不斷重新發布剛收到的內容，
 // 例如虛擬機器的剪貼簿共用；再傳回去會在兩端之間無限循環。

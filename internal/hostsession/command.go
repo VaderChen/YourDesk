@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"yourdesk/internal/cpulimit"
 	"yourdesk/internal/filetransfer"
+	"yourdesk/internal/framepool"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/remotedata"
 	"yourdesk/internal/signaling"
@@ -22,6 +24,8 @@ func commandSession(ctx context.Context, sig *signaling.Client, options Options)
 		return errBusy
 	}
 	defer activeSession.Store(false)
+	defer cpulimit.Limit()() // 取得使用權後才限制，不影響同一程序中仍有畫面的連線。
+	defer framepool.SpaceGarbage()()
 	incomingPeer.Store(peer)
 	defer incomingPeer.CompareAndSwap(peer, nil)
 	var authorized atomic.Bool

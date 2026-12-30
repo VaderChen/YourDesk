@@ -4,7 +4,6 @@ package parentlink
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
@@ -16,8 +15,13 @@ const eventPrefix = "YOURDESK_UI_EVENT "
 // 單次寫入由執行階段序列化，同時送出的內容不會交錯。
 func send(prefix string, value any) {
 	if data, err := json.Marshal(value); err == nil {
-		fmt.Fprintln(os.Stdout, prefix+string(data))
+		sendLine(prefix, data)
 	}
+}
+
+func sendLine(prefix string, data []byte) {
+	line := make([]byte, 0, len(prefix)+len(data)+1)
+	os.Stdout.Write(append(append(append(line, prefix...), data...), '\n'))
 }
 
 // Emit 通知主介面連線狀態。
@@ -29,7 +33,11 @@ func Emit(event, message string) {
 func EmitData(value any) { send(eventPrefix, value) }
 
 // Reply 送回一項操作的結果。
-func Reply(response agentremote.Response) { send(agentremote.Prefix, response) }
+func Reply(response agentremote.Response) {
+	if data, err := agentremote.EncodeResponse(response); err == nil {
+		sendLine(agentremote.Prefix, data)
+	}
+}
 
 // Error 的內容已是可直接顯示的說明，介面有對應的翻譯。
 type Error string

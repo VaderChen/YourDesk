@@ -3,8 +3,10 @@ package video
 import (
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -111,4 +113,52 @@ func TestBoundedDecoderStatusAndCloseDoNotWaitForDriver(t *testing.T) {
 			t.Fatal("原生解碼讀到被呼叫端改寫的資料")
 		}
 	})
+}
+
+// settingsEncoder 記錄收到的設定與編碼的順序。
+type settingsEncoder struct{ log []string }
+
+func (e *settingsEncoder) Encode(image.Image, int) ([]byte, error) {
+	e.log = append(e.log, "編碼")
+	return []byte{1}, nil
+}
+func (e *settingsEncoder) Close() error { return nil }
+func (e *settingsEncoder) SetKeyframeInterval(n int) {
+	e.log = append(e.log, fmt.Sprint("間隔", n))
+}
+func (e *settingsEncoder) SetRate(rate, fps int) {
+	e.log = append(e.log, fmt.Sprint("流量", rate, "張數", fps))
+}
+func (e *settingsEncoder) SetStill(still bool) { e.log = append(e.log, fmt.Sprint("靜止", still)) }
+
+// 呼叫端每張影格都會重設全部項目。逐項交給工作者時，每張要多切換數次執行緒；
+// 只有變動的項目需要在編碼前套用。
+func TestBoundedEncoderAppliesChangedSettingsWithFrame(t *testing.T) {
+	var stalled atomic.Bool
+	inner := &settingsEncoder{}
+	encoder, err := boundEncoder(&stalled, func() (IntraEncoder, error) { return inner, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	picture := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	frame := func(interval, rate, fps int, still bool) {
+		t.Helper()
+		encoder.(GOPEncoder).SetKeyframeInterval(interval)
+		encoder.(RateEncoder).SetRate(rate, fps)
+		encoder.(StillEncoder).SetStill(still)
+		if _, err := encoder.Encode(picture, 80); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frame(10, 0, 20, false)
+	frame(10, 0, 20, false)
+	frame(10, 5000, 20, true)
+	frame(1, 5000, 5, false)
+	if err := encoder.Close(); err != nil { // 工作者結束後才能讀取紀錄。
+		t.Fatal(err)
+	}
+	want := []string{"間隔10", "流量0張數20", "編碼", "編碼", "流量5000張數20", "靜止true", "編碼", "間隔1", "流量5000張數5", "靜止false", "編碼"}
+	if !slices.Equal(inner.log, want) {
+		t.Fatalf("實際順序為 %v", inner.log)
+	}
 }

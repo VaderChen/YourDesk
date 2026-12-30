@@ -42,7 +42,7 @@ func TestReadReusesOpenSource(t *testing.T) {
 			if err != nil {
 				return "", err
 			}
-			return out.(map[string]any)["data"].(string), nil
+			return base64.StdEncoding.EncodeToString(out.(readResult).Data), nil
 		}
 		want := func(name string, size int, modified time.Time, reason string) *sourceFile {
 			t.Helper()
@@ -162,12 +162,11 @@ func TestReadBlockFitsReply(t *testing.T) {
 	}
 	var got []byte
 	for len(got) < len(data) {
-		out := mustCall(t, s, "read", map[string]any{"path": "file", "offset": len(got), "length": info.Block, "size": info.Size, "modified": info.Modified}).(map[string]any)
-		block, err := base64.StdEncoding.DecodeString(out["data"].(string))
-		if err != nil || len(block) == 0 {
-			t.Fatal(len(block), err)
+		out := mustCall(t, s, "read", map[string]any{"path": "file", "offset": len(got), "length": info.Block, "size": info.Size, "modified": info.Modified}).(readResult)
+		if len(out.Data) == 0 {
+			t.Fatal("沒有內容")
 		}
-		got = append(got, block...)
+		got = append(got, out.Data...)
 	}
 	if !bytes.Equal(got, data) {
 		t.Error("內容不符")

@@ -191,11 +191,13 @@ void yd_set_app_icon(void *tray, const void *bytes, size_t length) {
         NSImage *icon = [[NSImage alloc] initWithData:data];
         if (!icon) return;
         // 原始圖檔包含灰色外圍；以透明畫布與圓角裁切呈現。Dock 最大只顯示 256 像素，
-        // 沿用原圖尺寸會讓程序一直保留約 12 MB 的點陣圖。
+        // 沿用原圖尺寸會讓程序一直保留約 12 MB 的點陣圖。尺寸須標為像素的一半，
+        // 否則系統在 Retina 螢幕會另外保留一份 1024 像素、4 MB 的版本。
         const NSInteger pixels = 512;
-        NSSize size = NSMakeSize(pixels, pixels);
+        NSSize size = NSMakeSize(pixels / 2, pixels / 2);
         NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:pixels pixelsHigh:pixels
             bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+        bitmap.size = size;
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
         NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;

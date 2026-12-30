@@ -25,7 +25,7 @@ const (
 	chunkSize        = 28 * 1024
 	frameHeaderSize  = 44
 	maxScreenBuffer  = 2 * 1024 * 1024
-	tailProbes       = 3 // 此版本的 pion/sctp 須收到三次缺口回報才會提早重送。
+	tailProbes       = 1 // 傳輸層收到一次較晚資料的確認即可判定遺失。
 )
 
 type Frame struct {
@@ -113,6 +113,7 @@ type Peer struct {
 	controlSender    orderedControlSender
 	pathDelay        networkDelay
 	tail             tailProbe
+	stall            stallProbe
 }
 
 // 測試時清空，不連線到外部。
@@ -524,6 +525,7 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 	p.sentBytes.Add(uint64(len(data)))
 	now := time.Now()
 	p.tail.sent(dc.Label() == AudioChannel, now, p.tailProbeDelay(now), p.sendTailProbe)
+	p.stall.add(len(data), now, p.checkStall) // 手機只接收聲音，送出的都是需要送達的資料。
 	return nil
 }
 

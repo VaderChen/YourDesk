@@ -195,7 +195,7 @@ func TestFilesRemoteBinaryEndToEnd(t *testing.T) {
 	}
 	core, _ := filepath.Abs("web/files-core.js")
 	script := `const F=require(process.argv[1]),d=require('fs').readFileSync(process.argv[2]),url=process.argv[3];
-const call=async(action,params)=>{const r=await fetch(url+'/api/files',{method:'POST',headers:{'Content-Type':'application/json','X-YourDesk-Token':'local-e2e-token',Origin:url},body:JSON.stringify({session:'viewer:one',instance:'second',action,params})});const o=await r.json();if(!r.ok)throw Error(JSON.stringify(o));return o;};
+const call=async(action,params)=>{const {type,body}=F.requestBody({session:'viewer:one',instance:'second',action,params}),r=await fetch(url+'/api/files',{method:'POST',headers:{'Content-Type':type,'X-YourDesk-Token':'local-e2e-token',Origin:url},body});const o=await r.json();if(!r.ok)throw Error(JSON.stringify(o));return o;};
 F.upload({path:process.argv[4],size:d.length,file:new Blob([d])},call,()=>{},{}).catch(e=>{console.error(e);process.exit(1);});`
 	started = time.Now()
 	if output, err := exec.CommandContext(ctx, "node", "-e", script, core, filepath.Join(home, "source.bin"), web.URL, location.Path+"/uploaded.bin").CombinedOutput(); err != nil {

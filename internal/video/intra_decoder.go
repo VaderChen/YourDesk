@@ -13,6 +13,11 @@ type IntraDecoder interface {
 	Decode([]byte) (image.Image, error)
 	Close() error
 }
+
+// nativeDecoder 由能直接交出系統影像緩衝區的平台實作，省去先轉換整張 CPU 像素。
+type nativeDecoder interface {
+	DecodeNative([]byte) (image.Image, error)
+}
 type BackendReporter interface{ Backend() string }
 type DecodeSession struct {
 	mu      sync.Mutex
@@ -22,6 +27,16 @@ type DecodeSession struct {
 }
 
 func (s *DecodeSession) Decode(codec WireCodec, payload []byte) (image.Image, error) {
+	return s.decode(codec, payload, false)
+}
+
+// DecodeNative 在平台支援時回傳 *nativeframe.Frame，呼叫端用完須呼叫 Release；
+// 其他情況與 Decode 相同。
+func (s *DecodeSession) DecodeNative(codec WireCodec, payload []byte) (image.Image, error) {
+	return s.decode(codec, payload, true)
+}
+
+func (s *DecodeSession) decode(codec WireCodec, payload []byte, native bool) (image.Image, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key, err := IsKeyframe(codec, payload)
@@ -47,7 +62,11 @@ func (s *DecodeSession) Decode(codec WireCodec, payload []byte) (image.Image, er
 			configurable.SetDecodePolicy(optimization.Snapshot())
 		}
 	}
-	img, err := s.decoder.Decode(payload)
+	run := s.decoder.Decode
+	if value, ok := s.decoder.(nativeDecoder); ok && native {
+		run = value.DecodeNative
+	}
+	img, err := run(payload)
 	if err != nil && !errors.Is(err, ErrNeedKeyframe) {
 		s.decoder.Close()
 		s.decoder = nil

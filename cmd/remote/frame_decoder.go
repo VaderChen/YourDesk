@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"yourdesk/internal/authlog"
+	"yourdesk/internal/nativeframe"
 	"yourdesk/internal/video"
 )
 
@@ -19,6 +20,15 @@ type videoDecoder interface {
 	Close()
 	Backend() string
 	DecodingMode() string
+}
+
+var errNativePixels = errors.New("無法讀取解碼後的影像緩衝區")
+
+// nativeSession 讓解碼器直接交出系統影像緩衝區，由 show 更新目前的影格。
+type nativeSession struct{ *video.DecodeSession }
+
+func (s nativeSession) Decode(codec video.WireCodec, payload []byte) (image.Image, error) {
+	return s.DecodeNative(codec, payload)
 }
 
 // frameDecoder 依序解碼收到的影格並更新 game 的畫面。decode 只由佇列的工作者呼叫；
@@ -50,7 +60,7 @@ type frameDecoder struct {
 }
 
 func newFrameDecoder(ctx context.Context, g *game, jpeg video.JPEGDecoder, shown func()) *frameDecoder {
-	d := &frameDecoder{ctx: ctx, game: g, jpeg: jpeg, video: new(video.DecodeSession), recovery: newFrameRecovery(), refresh: make(chan struct{}, 1), shown: shown}
+	d := &frameDecoder{ctx: ctx, game: g, jpeg: jpeg, video: nativeSession{new(video.DecodeSession)}, recovery: newFrameRecovery(), refresh: make(chan struct{}, 1), shown: shown}
 	d.status.mode, d.status.sources = "unknown", map[byte]string{}
 	return d
 }
@@ -88,6 +98,9 @@ func (d *frameDecoder) decode(f receivedFrame) {
 	d.status.wire, d.status.mode = f.Codec, mode
 	d.status.codec = map[byte]string{0: "JPEG", 1: "H.264", 2: "HEVC", 3: "AV1"}[f.Codec]
 	d.status.Unlock()
+	if native, ok := img.(nativePicture); ok {
+		defer native.Release()
+	}
 	if d.show(f, img) {
 		d.shown()
 	} else {
@@ -220,13 +233,28 @@ func (d *frameDecoder) show(f receivedFrame, img image.Image) bool {
 		g.displayPending, g.skippedDisplay = false, 0
 	}
 	// 繪圖、截圖、補幀與超解析度都在 g.mu 內複製像素，換下的影格可交還重用。
-	var changed bool
-	g.frame, changed = replaceDecodedFrame(g.frame, img, image.Rect(0, 0, int(f.Width), int(f.Height)), int(f.X), int(f.Y), f.Keyframe)
-	g.dirty = g.dirty || changed || g.frameDisplay != f.Display || g.frameViewID != f.ViewID
+	bounds := image.Rect(0, 0, int(f.Width), int(f.Height))
+	var changed changedRows
+	if native, ok := img.(nativePicture); ok && f.X == 0 && f.Y == 0 && img.Bounds() == bounds {
+		if g.frame, changed, ok = mergeNativeFrame(g.frame, native, bounds); !ok {
+			g.mu.Unlock()
+			d.reportFailure(errNativePixels)
+			if f.Keyframe {
+				d.videoFailed.Store(true) // 再要求關鍵影格也讀不到像素，改收 JPEG。
+			}
+			d.recovery.request()
+			return false
+		}
+	} else {
+		g.frame, changed = replaceDecodedFrame(g.frame, nativeframe.Pixels(img), bounds, int(f.X), int(f.Y), f.Keyframe)
+	}
+	g.changed |= changed
+	g.dirty = g.dirty || changed != 0 || g.frameDisplay != f.Display || g.frameViewID != f.ViewID
 	g.frameViewID = f.ViewID
 	g.frameDisplay = f.Display
 	g.width, g.height = int(f.Width), int(f.Height)
 	g.mu.Unlock()
+	g.frameArrived()
 	if f.Keyframe {
 		restored := d.recovery.complete(f.recoveryEpoch)
 		if f.Codec == 0 {

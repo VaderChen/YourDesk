@@ -219,7 +219,7 @@ func (s *server) callRemoteAgent(ctx context.Context, in mcpAction) (agentremote
 	}
 	id := hex.EncodeToString(idBytes)
 	req := agentremote.Request{ID: id, Params: in.Params, Action: in.Action, X: in.X, Y: in.Y, Button: in.Button, Down: in.Down, Key: in.Key, Text: in.Text, Delta: in.Delta, Display: in.Display, Expires: time.Now().Add(timeout - 2*time.Second).UnixMilli()}
-	data, err := json.Marshal(map[string]any{"agent": req})
+	data, err := agentremote.EncodeRequest(req)
 	if err != nil {
 		return agentremote.Response{}, err
 	}
