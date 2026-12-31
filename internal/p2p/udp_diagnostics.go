@@ -64,7 +64,7 @@ type diagnosticUDP struct {
 	once   sync.Once
 }
 
-// 被控端待機時約有 15 個 socket，共用一個計時器取樣；沒有 socket 時不執行。
+// 被控端待機時約有 15 個 socket，共用一個計時器取樣；沒有 socket 或沒有開啟診斷紀錄時不執行。
 var diagnosticSockets struct {
 	mu   sync.Mutex
 	open map[*diagnosticUDP]struct{}
@@ -101,14 +101,11 @@ func untrackDiagnosticUDP(d *diagnosticUDP) {
 func sampleDiagnosticUDP(stop <-chan struct{}) {
 	ticker := time.NewTicker(diagnosticInterval)
 	defer ticker.Stop()
-	for {
+	for authlog.WaitEnabled(stop) {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
-		}
-		if !authlog.IsEnabled() {
-			continue
 		}
 		diagnosticSockets.mu.Lock()
 		sockets := slices.Collect(maps.Keys(diagnosticSockets.open))
@@ -162,6 +159,7 @@ func (d *diagnosticUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 	d.mu.Unlock()
 	return n, a, e
 }
+func (d *diagnosticUDP) SetWriteDeadline(t time.Time) error { return d.send.setDeadline(d.UDPConn, t) }
 func (d *diagnosticUDP) WriteTo(b []byte, a net.Addr) (int, error) {
 	n, e := d.send.writeTo(d.UDPConn, b, a)
 	if n > 0 {

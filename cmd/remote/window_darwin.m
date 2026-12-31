@@ -377,11 +377,13 @@ static void ydUpdateTitlebar(void) {
 @end
 
 static void ydUpdateTitlebarVisibility(void);
+void yd_wake(bool input);
 
 // 視窗內容是否真的顯示在螢幕上：尚未顯示完成、縮到 Dock、被完全遮住或螢幕休眠時為否。
 static atomic_bool windowVisible = false;
 static void ydRefreshWindowVisible(NSWindow *window) {
-    atomic_store(&windowVisible, window.visible && (window.occlusionState & NSWindowOcclusionStateVisible) != 0);
+    bool visible = window.visible && (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (atomic_exchange(&windowVisible, visible) != visible) yd_wake(false); // 立即開始或停止繪製。
 }
 int yd_window_visible(void) { return atomic_load(&windowVisible); }
 
@@ -391,6 +393,11 @@ void yd_prepare_window(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
             if (ydSupportsTitlebarControls(note.object)) ydRefreshWindowVisible(note.object);
         }];
+        for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                yd_wake(true); // 立即取得或釋放遠端控制。
+            }];
+        }
     }
 }
 
@@ -546,6 +553,13 @@ static void ydUpdateTitlebarVisibility(void) {
     NSWindow *window = titlebarWeb.window;
     if (!window) return;
     ydRefreshWindowVisible(window); // 每 50 ms 校正一次，不只依賴通知。
+    // 視窗不一定會收到 mouseMoved；指標在視窗內移動時，也讓等待中的主執行緒開始下一輪。
+    static NSPoint lastMouse;
+    NSPoint pointer = NSEvent.mouseLocation;
+    if (!NSEqualPoints(pointer, lastMouse)) {
+        lastMouse = pointer;
+        if (window.keyWindow && NSPointInRect(pointer, window.frame)) yd_wake(true);
+    }
     BOOL fullscreen = atomic_load(&fullscreenActive);
     // 僅在本視窗取得焦點時覆蓋系統列，切到其他 App 即還原。
     BOOL presentation = fullscreen && window.keyWindow && NSApp.active;

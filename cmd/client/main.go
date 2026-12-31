@@ -330,8 +330,8 @@ func main() {
 		}
 		// 剛服務完一次連線就立即重新註冊，對方關閉視窗後馬上再連不必等待；
 		// 其他情況維持間隔，避免伺服器異常時持續重試。
-		// 換網路已經過連續兩次確認，也不必再等；新網路若連不上，會改回原本的間隔。
-		if served.Swap(false) || errors.Is(err, p2p.ErrNetworkChanged) {
+		// 換網路已確認狀態穩定，從睡眠恢復則舊的註冊已經失效，也都不必再等；若連不上，會改回原本的間隔。
+		if served.Swap(false) || errors.Is(err, p2p.ErrNetworkChanged) || errors.Is(err, p2p.ErrResumed) {
 			continue
 		}
 		select {

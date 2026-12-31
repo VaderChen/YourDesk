@@ -99,6 +99,12 @@ func transmitTime(size, bitsPerSecond int) time.Duration {
 	return time.Duration((bits + rate - 1) / rate)
 }
 
+// linkOverloaded 判斷重送的封包是否也大量遺失；傳輸層只在這時把視窗縮到下限以下。
+func (p *Peer) linkOverloaded() bool {
+	window := p.rtc().SCTP().Stats().CongestionWindow
+	return window > 0 && window < sctpMinWindow
+}
+
 // waitScreenPace 等到可以送出 size 位元組的分片。
 func (p *Peer) waitScreenPace(ctx context.Context, dc *webrtc.DataChannel, size, bitsPerSecond int, timer *time.Timer) error {
 	if bitsPerSecond <= 0 {
@@ -108,11 +114,13 @@ func (p *Peer) waitScreenPace(ctx context.Context, dc *webrtc.DataChannel, size,
 	wait, early := p.screenPacer.take(transmitTime(size, bitsPerSecond), now)
 	ready := func(now time.Time) bool {
 		buffered, delay := dc.BufferedAmount(), p.networkDelay(now)
-		congested := p.lossPause.overdue || p.screenQueue.delay(buffered, now) > delay+screenBurstDelay
-		return p.screenPacer.ready(size, int(buffered), congested, now, delay)
+		return p.screenPacer.ready(size, int(buffered), p.screenQueue.delay(buffered, now) > delay+screenBurstDelay, now, delay)
 	}
 	var poll <-chan time.Time
 	if early {
+		if p.linkOverloaded() {
+			p.screenPacer.lost(now)
+		}
 		if ready(now) {
 			return nil
 		}

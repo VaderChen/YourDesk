@@ -227,6 +227,19 @@ macOS DMG 使用 ULMO（LZMA）壓縮，支援範圍涵蓋產品要求的 macOS 
 
 建置時由 `scripts/go_licenses.py` 依各平台實際編入的 Go 模組產生 `ThirdPartyLicenses/Go-modules-LICENSES.txt`；模組缺少授權檔時停止建置。Android 的同名檔案位於 `android/app/src/main/assets/third_party/go-modules`，由 `android_release.py build` 更新並納入版本控制；更新相依套件後若未重新產生，`scripts/test_go_licenses.py` 會失敗。
 
+桌面版與 Android 使用修改過的 `pion/sctp` 與 `pion/dtls`，放在 `android/core/third_party`，由兩個 `go.mod` 的 `replace` 指定；授權清單標示為 `(modified)`。升級時以新版原始碼取代（不含 `_test.go`、`testdata`、`examples` 與 `e2e`），保留 `yourdesk.go` 與 `yourdesk_test.go`，再重新套用標示 `YourDesk` 的部分：
+
+- `sctp`：`association.go`、`packet.go` 與 `ack_timer.go`。原因見[重送也遺失的封包](PACKET-LOSS-2026-12-25.md#由傳輸層補上重送也遺失的封包2026-12-30)與[減少 CPU](CPU-USAGE-2026-12-29.md#傳輸層的封包數與複製2026-12-30)。
+- `dtls`：`conn.go`。原因見[加密層的 goroutine](CPU-USAGE-2026-12-29.md#加密層的-goroutine2026-12-30)。
+
+桌面版的檢視端另使用修改過的 Ebitengine v2.9.11（`github.com/hajimehoshi/ebiten/v2`，Apache 2.0 授權），放在 `third_party/ebiten`，修改只影響 macOS。升級時：
+
+1. 以新版原始碼取代，只保留檢視端用到的套件目錄（`go list -deps ./cmd/remote` 列出的，加上 `internal/graphicsdriver/playstation5`，少了它 `go mod tidy` 會失敗），不含 `_test.go`。
+2. 保留檔名以 `yourdesk` 開頭的檔案，再重新套用 `internal/graphics` 的 `bytes.go`、`math.go`，`internal/graphicscommand/command.go`，`internal/graphicsdriver/graphics.go`，`internal/graphicsdriver/metal` 的 `graphics_darwin.go`、`mtl/mtl_darwin.go`，以及 `internal/ui` 的 `context.go`、`input_glfw.go`、`ui_glfw.go`、`window_glfw.go` 中標示 `YourDesk` 的部分（`context.go` 另移除了 `maxSkipCount`，改由 `yourdesk_*.go` 定義）。原因見[引擎的貼圖與上傳](VIEWER-REDRAW-2026-12-25.md#引擎的貼圖與上傳2026-12-31)、[靜止時等待系統事件](VIEWER-REDRAW-2026-12-25.md#靜止時等待系統事件2026-12-31)、[播放時的 CPU](VIEWER-REDRAW-2026-12-25.md#播放時的-cpu2026-12-31)與[直接顯示解碼結果](VIEWER-REDRAW-2026-12-25.md#直接顯示解碼結果2026-12-31)。
+3. 在專案根目錄執行 `go test -race github.com/hajimehoshi/ebiten/v2/internal/graphics github.com/hajimehoshi/ebiten/v2/internal/graphicsdriver/metal github.com/hajimehoshi/ebiten/v2/internal/ui`（不開啟視窗，需要有 Metal 的 Mac），並加上 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` 再執行一次；以及 `YOURDESK_WINDOW_SMOKE=1` 的 `./cmd/remote` 測試（會開啟視窗）。
+
+**`replace` 指向專案內的目錄時，`go get -u` 不會更新這三個函式庫，弱點掃描也可能略過。** 上游發布安全更新時須手動合併，尤其是負責加密的 `pion/dtls`；目前為 v3.1.8。
+
 ### Windows Portable 發行政策
 
 目前 Windows x64／ARM64 公開下載均使用 `-portable.zip`。首次安裝請完整解壓後執行 `YourDesk.exe`。新版 APP 偵測更新後會下載、驗證 GitHub 雜湊與套件清單／架構，退出後備份、解壓替換並重新啟動；失敗時嘗試還原，保留使用者額外檔案。已啟用的登入前服務沿用服務更新交接。舊 APP／舊服務尚不支援 Portable 協定時，第一次升級需手動處理。ZIP 內的 Windows EXE 仍未簽章。

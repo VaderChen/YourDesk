@@ -4,19 +4,23 @@ package eventqueue
 import "sync"
 
 type Queue[T any] struct {
-	mu      sync.Mutex
-	items   []T
-	head    int
-	count   int
-	ready   chan struct{}
-	replace func(previous, next T) bool
+	mu       sync.Mutex
+	items    []T // 環形；依需要放大到 capacity。
+	head     int
+	count    int
+	capacity int
+	ready    chan struct{}
+	replace  func(previous, next T) bool
 }
+
+// 上限是為了承受停滯，平時只有數筆；一開始就配置滿，剪貼簿的佇列每條連線會占用近 2 MB。
+const initialItems = 16
 
 func New[T any](capacity int, replace func(previous, next T) bool) *Queue[T] {
 	if capacity < 1 {
 		panic("事件佇列容量必須大於零")
 	}
-	return &Queue[T]{items: make([]T, capacity), ready: make(chan struct{}, 1), replace: replace}
+	return &Queue[T]{items: make([]T, min(capacity, initialItems)), capacity: capacity, ready: make(chan struct{}, 1), replace: replace}
 }
 
 // Push 不等待消費者。limit 為零時使用完整容量；合併不增加長度，
@@ -31,8 +35,14 @@ func (q *Queue[T]) Push(value T, limit int) bool {
 			return true
 		}
 	}
-	if q.count == len(q.items) || (limit > 0 && q.count >= limit) {
+	if q.count == q.capacity || (limit > 0 && q.count >= limit) {
 		return false
+	}
+	if q.count == len(q.items) {
+		items := make([]T, min(2*len(q.items), q.capacity))
+		n := copy(items, q.items[q.head:])
+		copy(items[n:], q.items[:q.head])
+		q.items, q.head = items, 0
 	}
 	q.items[(q.head+q.count)%len(q.items)] = value
 	q.count++

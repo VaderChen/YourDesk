@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 	"yourdesk/internal/agentvideo"
+	"yourdesk/internal/framepool"
 )
 
 type videoCommands map[string]func(context.Context, json.RawMessage) (any, error)
@@ -118,5 +119,32 @@ func TestAgentSnapshotLimits(t *testing.T) {
 	v.expires = time.Now().Add(-time.Second)
 	if _, err = c["video.snapshot.read"](context.Background(), params); err == nil || v.data != nil {
 		t.Fatal("未清除過期截圖")
+	}
+}
+
+type nativeShot struct {
+	*image.RGBA
+	released int
+}
+
+func (s *nativeShot) Release() { s.released++ }
+
+// 截圖可能直接持有系統的影像緩衝區，回收器看不出它的大小；裁切後須立即歸還。
+func TestAgentSnapshotReturnsSystemBuffer(t *testing.T) {
+	v, commands := newAgentVideo(), videoCommands{}
+	shot := &nativeShot{RGBA: image.NewRGBA(image.Rect(0, 0, 40, 20))}
+	converted := image.NewRGBA(shot.Bounds()) // 裁切時由系統緩衝區轉換的整張像素，用完也放回重用區。
+	framepool.Put(converted)
+	v.register(commands, func(context.Context, agentvideo.Request) (agentvideo.State, error) {
+		return agentvideo.State{Mode: "streaming", Region: agentvideo.Full()}, nil
+	}, func(context.Context, agentvideo.State) (image.Image, error) { return shot, nil }, func() bool { return true })
+	if _, err := commands["video.snapshot"](t.Context(), json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if shot.released != 1 {
+		t.Fatalf("歸還了 %d 次", shot.released)
+	}
+	if framepool.Get(40, 20) == converted {
+		t.Fatal("串流使用系統緩衝區時，仍保留不會重用的整張像素")
 	}
 }

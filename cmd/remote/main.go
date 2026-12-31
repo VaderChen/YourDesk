@@ -124,7 +124,9 @@ type game struct {
 	enhancementEnabled                          bool
 	peer                                        *p2p.Peer
 	mu                                          sync.RWMutex
-	frame                                       *image.RGBA
+	frame                                       *image.RGBA   // 最新影格的 CPU 像素；見 picture.go。
+	picture                                     nativePicture // 最新影格仍在解碼器的緩衝時不是 nil，此時 frame 為 nil。
+	surfacesFailed                              bool          // GPU 無法直接讀取解碼器的緩衝。
 	texture                                     *ebiten.Image
 	redraw                                      redrawGate
 	dirty                                       bool
@@ -411,7 +413,7 @@ func (g *game) DrawFinalScreen(screen ebiten.FinalScreen, _ *ebiten.Image, geoM 
 			if g.crop.composite != nil {
 				g.crop.composite.Dispose()
 			}
-			g.crop.composite = ebiten.NewImage(w, h)
+			g.crop.composite = newLargeImage(w, h)
 		}
 		g.drawFrame(g.crop.composite)
 		screen.DrawImage(g.crop.composite, &ebiten.DrawImageOptions{})
@@ -445,18 +447,26 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	dirty := g.dirty
 	iw, ih := 0, 0
 	g.mlNeeded = false
-	if g.frame != nil {
-		iw, ih = g.frame.Bounds().Dx(), g.frame.Bounds().Dy()
+	if g.hasFrame() {
+		size := g.frameSize()
+		iw, ih = size.X, size.Y
 		_, _, vw, vh := g.viewport(iw, ih)
 		g.mlNeeded = g.enhancementEnabled && g.superResolution > 0 && (int(vw) > iw || int(vh) > ih)
 	}
 	if g.mlNeeded && (dirty || !g.ml.initialized) {
-		g.ml.submit(g.frame, g.frameDisplay, int(g.superResolution)-1)
+		if frame := g.pixels(); frame != nil {
+			g.ml.submit(frame, g.frameDisplay, int(g.superResolution)-1)
+		}
 	} else if !g.mlNeeded && g.ml.initialized {
 		g.ml.reset() // 放大兩倍再縮小沒有益處；釋放放大後的影格。
 	}
 	mlReady := g.ml.current()
 	useML := g.mlNeeded && mlReady && !nativeFullscreenTransitioning()
+	// 縮放與畫面增強由 GPU 處理，不需要 CPU 像素。
+	held := g.picture != nil && !g.mlNeeded && !viewerInterpolation.Load()
+	if !held {
+		g.pixels()
+	}
 	baseFrame, baseDirty := g.frame, dirty
 	if useML {
 		baseFrame = g.ml.frame
@@ -470,8 +480,13 @@ func (g *game) drawFrame(screen viewerCanvas) {
 	g.lastInputMLRevision = g.ml.revision
 	// Core ML 只放大真實影格，再交給所選補幀方式；生成幀不再被另一個非同步佇列覆蓋。
 	renderFrame, visualDirty := g.interpolation.frame(baseFrame, g.frameDisplay, baseDirty, viewerInterpolation.Load())
-	if visualDirty && renderFrame != nil {
-		g.uploadFrame(renderFrame)
+	if visualDirty && held && !g.uploadPicture() {
+		held, renderFrame = false, g.pixels()
+	}
+	if visualDirty && (held || renderFrame != nil) {
+		if !held {
+			g.uploadFrame(renderFrame)
+		}
 		g.displayedDisplay = g.frameDisplay
 		g.displayedViewID = g.frameViewID
 	}
@@ -626,6 +641,7 @@ func main() {
 	}
 	passwords := parentlink.NewInput()
 	passwords.ProbeFPS = probeFPS
+	passwords.Queued = ebiten.ScheduleFrame // 背景操作不等下一輪定時檢查。
 	secret, err := passwords.Read(context.Background(), false)
 	if err != nil {
 		fatal(err)
@@ -680,6 +696,7 @@ func main() {
 		defer enhancer.Close()
 	}
 	g := &game{agentViewChanging: *mcpPaused, agentHeadless: *mcpHidden, agentRequests: passwords.Requests, rawHeld: make(map[int]rawkey.Event), quality: 1, qualitySent: -1, uiEvents: *interactiveAuth, clipboard: clipboard.NewViewer(), scaler: scaler, ml: ml, enhancer: enhancer, lastButtons: make(map[ebiten.MouseButton]bool), lastKeys: make(map[ebiten.Key]bool), controlEnabled: true, redraw: redrawGate{arrived: make(chan struct{}, 1)}}
+	setSleepInterrupt(g.redraw.arrived) // 新影格不等引擎休眠結束。
 	defer g.interpolation.reset()
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, 90*time.Second)
 	defer cancelHandshake()

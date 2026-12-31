@@ -3,9 +3,12 @@
 #include <VideoToolbox/VideoToolbox.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
+#include <unistd.h>
 #include "../pixelconv/swizzle.h"
 
 typedef struct { unsigned char *data; size_t size; OSStatus status; } yd_intra_result;
@@ -107,9 +110,9 @@ static void yd_intra_decode_callback(void *ref,void *source,OSStatus status,VTDe
  yd_intra_decoded *r=source;r->status=status;
  if(!status&&image)r->image=CVPixelBufferRetain(image);
 }
-typedef struct { VTDecompressionSessionRef session; CMVideoFormatDescriptionRef format; } yd_decoder;
+typedef struct { VTDecompressionSessionRef session; CMVideoFormatDescriptionRef format; int hardware; } yd_decoder; // hardware：0 未查詢、1 軟體、2 硬體。
 typedef struct { int width,height,mode; } yd_decode_policy;
-static void yd_decoder_close(yd_decoder *d) { if(d->session){VTDecompressionSessionInvalidate(d->session);CFRelease(d->session);} if(d->format)CFRelease(d->format); d->session=NULL;d->format=NULL; }
+static void yd_decoder_close(yd_decoder *d) { if(d->session){VTDecompressionSessionInvalidate(d->session);CFRelease(d->session);} if(d->format)CFRelease(d->format); d->session=NULL;d->format=NULL;d->hardware=0; }
 static OSStatus yd_intra_decode(yd_decoder *decoder,CMVideoCodecType codec,const unsigned char *data,size_t length,const yd_decode_policy *policy,int policyCount,CVPixelBufferRef *out,int *width,int *height,int *hardware) {
  *out=NULL;*width=0;*height=0;*hardware=-1;
  if(length<1||data[0]!=(codec==kCMVideoCodecType_HEVC?3:2))return -1;
@@ -152,11 +155,13 @@ static OSStatus yd_intra_decode(yd_decoder *decoder,CMVideoCodecType codec,const
  if(!s)s=VTDecompressionSessionDecodeFrame(session,sample,0,&result,NULL);
  if(session){OSStatus wait=VTDecompressionSessionWaitForAsynchronousFrames(session);if(!s)s=wait;}
  if(!s&&session){
+  // 解碼器在工作階段建立時就已選定；查詢須與系統的解碼程序同步往返，每個工作階段只查一次。
   CFTypeRef used=NULL;
-  if(VTSessionCopyProperty(session,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,NULL,&used)==noErr&&used){
-   if(CFGetTypeID(used)==CFBooleanGetTypeID())*hardware=CFBooleanGetValue((CFBooleanRef)used)?1:0;
+  if(!decoder->hardware&&VTSessionCopyProperty(session,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,NULL,&used)==noErr&&used){
+   if(CFGetTypeID(used)==CFBooleanGetTypeID())decoder->hardware=CFBooleanGetValue((CFBooleanRef)used)?2:1;
    CFRelease(used);
   }
+  if(decoder->hardware)*hardware=decoder->hardware-1;
  }
  if(!s)s=result.status;
  if(!s&&!result.image)s=-1;
@@ -170,6 +175,32 @@ static OSStatus yd_intra_decode(yd_decoder *decoder,CMVideoCodecType codec,const
  if(sample)CFRelease(sample);if(block)CFRelease(block);
  CFRelease(format);return s;
 }
+// 編碼與解碼各要等硬體數毫秒。若由 Go 直接呼叫，這段時間 Go 的監控執行緒無法休眠，會以 20 微秒的間隔輪詢，
+// 每張畫面多喚醒數十次。因此在系統的執行緒上依原本的順序執行，完成後寫入 signal 通知。
+// 優先級若用 DEFAULT，忙碌時每張的延遲會比直接呼叫略長。
+// 工作內容由 C 配置；指向 Go 記憶體的欄位須在完成前固定（runtime.Pinner）。
+typedef struct {
+ int signal; OSStatus status;
+ VTCompressionSessionRef session; uintptr_t pixel; int64_t sequence; int fps,keyframe; unsigned char *output; size_t size;
+} yd_encode_job;
+typedef struct {
+ int signal; OSStatus status;
+ yd_decoder decoder; CMVideoCodecType codec; const unsigned char *data; size_t length; const yd_decode_policy *policy; int policyCount;
+ CVPixelBufferRef image; int width,height,hardware;
+} yd_decode_job;
+static void yd_finish(int signal) {while(write(signal,"",1)<0&&errno==EINTR);}
+static void yd_encode_run(void *p) {
+ yd_encode_job *j=p;
+ j->status=yd_intra_encode(j->session,j->pixel,j->sequence,j->fps,j->keyframe,&j->output,&j->size);
+ yd_finish(j->signal);
+}
+static void yd_decode_run(void *p) {
+ yd_decode_job *j=p;
+ j->status=yd_intra_decode(&j->decoder,j->codec,j->data,j->length,j->policy,j->policyCount,&j->image,&j->width,&j->height,&j->hardware);
+ yd_finish(j->signal);
+}
+static void yd_encode_start(yd_encode_job *j) {dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),j,yd_encode_run);}
+static void yd_decode_start(yd_decode_job *j) {dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),j,yd_decode_run);}
 static OSStatus yd_decoded_copy(uintptr_t handle,unsigned char *out,size_t length) {
  if(!handle)return -1;
  CVPixelBufferRef image=(CVPixelBufferRef)handle;

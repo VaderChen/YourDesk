@@ -28,6 +28,17 @@ static double yd_pointer_time(void){
 static atomic_bool preciseScroll=false;
 int yd_precise_scroll(void){return atomic_load(&preciseScroll);}
 
+static atomic_bool localInput=false;
+int yd_take_local_input(void){return atomic_exchange(&localInput,false);}
+
+// 讓等待系統事件的主執行緒立即開始下一輪；input 表示同時視為本機操作。可由任何執行緒呼叫。
+void yd_wake(bool input){
+    if(input)atomic_store(&localInput,true);
+    @autoreleasepool{
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+    }
+}
+
 // AppKit 主執行緒直接取系統游標，不依賴 GLFW 收到 mouseMoved。
 // 合併尚未執行的請求，UI 忙碌時不累积主執行緒工作。
 void yd_poll_native_pointer(void){
@@ -35,8 +46,10 @@ void yd_poll_native_pointer(void){
     dispatch_async(dispatch_get_main_queue(), ^{
         static dispatch_once_t once;
         dispatch_once(&once,^{
-            [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent *(NSEvent *event){
-                atomic_store(&preciseScroll,event.hasPreciseScrollingDeltas);
+            const NSEventMask system=NSEventMaskAppKitDefined|NSEventMaskSystemDefined|NSEventMaskApplicationDefined|NSEventMaskPeriodic|NSEventMaskCursorUpdate;
+            [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskAny&~system handler:^NSEvent *(NSEvent *event){
+                atomic_store(&localInput,true);
+                if(event.type==NSEventTypeScrollWheel)atomic_store(&preciseScroll,event.hasPreciseScrollingDeltas);
                 return event;
             }];
         });

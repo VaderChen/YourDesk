@@ -278,7 +278,7 @@ func (g *game) drawCrop(screen viewerCanvas) {
 		if c.overlay != nil {
 			c.overlay.Dispose()
 		}
-		c.overlay = ebiten.NewImage(b.Dx(), b.Dy())
+		c.overlay = newLargeImage(b.Dx(), b.Dy())
 	}
 	dst := c.overlay
 	dst.Clear()

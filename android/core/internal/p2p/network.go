@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"net"
+	"time"
 
 	"github.com/pion/transport/v4"
 	"github.com/pion/transport/v4/stdnet"
@@ -30,6 +31,8 @@ func (n *boundedNet) ListenUDP(network string, address *net.UDPAddr) (transport.
 	}
 	return &boundedUDP{UDPConn: conn}, nil
 }
+
+func (c *boundedUDP) SetWriteDeadline(t time.Time) error { return c.send.setDeadline(c.UDPConn, t) }
 
 func (c *boundedUDP) WriteTo(b []byte, to net.Addr) (int, error) {
 	return c.send.writeTo(c.UDPConn, b, to)

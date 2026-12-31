@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type boundedSender struct {
 	mu       sync.Mutex // 系統本來就逐一送出，不增加等待。
 	deadline time.Time
 	stalled  bool
+	changed  atomic.Bool // 外層設定過期限；寫入期間 mu 被占用，不能直接修改 deadline。
 }
 
 type datagramWriter interface {
@@ -31,9 +33,18 @@ type datagramWriter interface {
 	WriteTo([]byte, net.Addr) (int, error)
 }
 
+// setDeadline 轉交外層設定的期限。加密層關閉連線時會設定再清除，之後的封包必須重新套用自己的上限，否則可能一直等待。
+func (s *boundedSender) setDeadline(conn datagramWriter, t time.Time) error {
+	defer s.changed.Store(true)
+	return conn.SetWriteDeadline(t)
+}
+
 func (s *boundedSender) writeTo(conn datagramWriter, b []byte, to net.Addr) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.changed.Swap(false) {
+		s.deadline = time.Time{}
+	}
 	now := time.Now()
 	switch {
 	case s.stalled:

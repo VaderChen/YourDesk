@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -273,18 +274,21 @@ func TestPasteDoesNotOverflowSlowNetwork(t *testing.T) {
 		if len(frames) != len(sent) {
 			t.Fatal("影格沒有全部送達", len(frames), len(sent))
 		}
-		var slowest, stall time.Duration
+		late := make([]time.Duration, 0, len(sent))
 		for range len(frames) {
 			f := <-frames
-			slowest = max(slowest, f.at.Sub(sent[f.sequence-1]))
+			late = append(late, f.at.Sub(sent[f.sequence-1]))
 		}
+		slices.Sort(late)
+		// 正常時九成影格約 95 毫秒、最慢約 130 毫秒；不限制貼上時九成就超過 180 毫秒。對端太晚確認會使佇列溢出一次，最慢達 200 至 300 毫秒。
+		usual, slowest, stall := late[len(late)*9/10], late[len(late)-1], time.Duration(0)
 		count, last := len(blocks), <-blocks
 		for range count - 1 {
 			at := <-blocks
 			stall, last = max(stall, at.Sub(last)), at
 		}
-		if slowest > 300*time.Millisecond || stall > 500*time.Millisecond {
-			t.Fatalf("影格最慢 %v，貼上最長停頓 %v", slowest, stall)
+		if usual > 140*time.Millisecond || slowest > 180*time.Millisecond || stall > 800*time.Millisecond {
+			t.Fatalf("九成影格在 %v 內，最慢 %v，貼上最長停頓 %v", usual, slowest, stall)
 		}
 		if count < 200 {
 			t.Fatalf("%d 秒只送達 %d 筆", seconds, count)

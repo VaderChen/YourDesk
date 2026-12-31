@@ -35,6 +35,7 @@ func (g *game) applyAgentVideo(result agentVideoResult) {
 		g.agentViewChanging = false
 		if result.frame != nil {
 			bounds := result.frame.Bounds()
+			g.dropPicture()
 			g.frame = agentvideo.Full().Crop(result.frame)
 			g.changed = allRows(bounds.Dy())
 			g.width, g.height = bounds.Dx(), bounds.Dy()
@@ -323,7 +324,7 @@ func (g *game) agentVideoStatus(r agentremote.Request) agentremote.Response {
 	if g.agentViewID == 0 {
 		region = agentvideo.Full()
 	}
-	status := map[string]any{"contractVersion": 1, "mode": mode, "region": region, "viewID": g.agentViewID, "display": g.display, "displayCount": g.displayCount, "inputReady": ready && g.frame != nil, "changing": g.agentViewChanging, "controlEnabled": g.controlEnabled, "capabilitiesKnown": g.peer.RemoteCommands().Version == 1, "capabilities": map[string]bool{"region": stream, "pause": stream, "freshSnapshot": snapshot}}
+	status := map[string]any{"contractVersion": 1, "mode": mode, "region": region, "viewID": g.agentViewID, "display": g.display, "displayCount": g.displayCount, "inputReady": ready && g.hasFrame(), "changing": g.agentViewChanging, "controlEnabled": g.controlEnabled, "capabilitiesKnown": g.peer.RemoteCommands().Version == 1, "capabilities": map[string]bool{"region": stream, "pause": stream, "freshSnapshot": snapshot}}
 	out.Result, _ = json.Marshal(status)
 	return out
 }

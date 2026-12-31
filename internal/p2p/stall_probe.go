@@ -12,12 +12,9 @@ const (
 	// 傳輸層的尾端探測在安靜兩個往返後送出，而任何新資料都會使它重新計時；補送必須更晚，
 	// 否則只是單一封包遺失時，反而壓住能補上缺口的探測。
 	stallProbeMargin = 20 * time.Millisecond
-	// 停滯約一秒時傳輸層已全部重送過一次，之後對端的回報不再觸發重送。中斷前一刻送達的聲音又會使
-	// 它把整段中斷算進往返時間，逾時從恢復時重新起算數秒；播放聲音時因此只在這段時間內補送。
-	stallProbeAudioLimit = 900 * time.Millisecond
 	// 停滯時較常檢查，網路一恢復就能開始補齊。
 	stallWatchInterval = 10 * time.Millisecond
-	// 恢復後，傳輸層每次被喚醒只重送約兩個封包，再等對端回應；遺失 100 KB 就要數十個往返。
+	// 恢復後的最初一個往返，傳輸層每次被喚醒只重送數個封包，再等對端回應。
 	// 送出極小的訊息也會喚醒它，因此在補齊之前持續送出，速度約為每秒 4 Mbit。
 	stallRefillInterval = 5 * time.Millisecond
 	// 每次至少重送一個封包。次數足夠後就停止，否則會使傳輸層的尾端探測一直重新計時。
@@ -60,8 +57,8 @@ func (s *stallProbe) arm(after time.Duration, check func()) {
 	}
 }
 
-// due 由計時器呼叫，決定是否送出；全部確認後停止計時。limit 不為零時，停滯超過此時間就不再補送。
-func (s *stallProbe) due(buffered func() uint64, now time.Time, interval, limit time.Duration, check func()) bool {
+// due 由計時器呼叫，決定是否送出；全部確認後停止計時。
+func (s *stallProbe) due(buffered func() uint64, now time.Time, interval time.Duration, check func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 送出端先增加未確認量再呼叫 add，並在那裡等待鎖，因此不會在停止計時之後漏掉新的資料。
@@ -87,7 +84,7 @@ func (s *stallProbe) due(buffered func() uint64, now time.Time, interval, limit 
 	}
 	s.stalled, s.refills = true, 0
 	s.arm(stallWatchInterval, check)
-	if now.Sub(s.probed) < interval || limit > 0 && stalled >= limit {
+	if now.Sub(s.probed) < interval {
 		return false
 	}
 	s.probed = now
@@ -100,13 +97,10 @@ func (p *Peer) checkStall() {
 		return
 	default:
 	}
-	now, limit := time.Now(), time.Duration(0)
-	if p.audioPlaying(now) {
-		limit = stallProbeAudioLimit
-	}
+	now := time.Now()
 	// 不用傳輸層的平滑往返時間：它把中斷也算進去，而點擊與按鍵的樣本很少，之後很久仍有數秒，等於沒有補送。
 	interval := max(stallProbeInterval, 3*p.networkDelay(now)+stallProbeMargin)
-	if p.stall.due(p.reliableBuffered, now, interval, limit, p.checkStall) {
+	if p.stall.due(p.reliableBuffered, now, interval, p.checkStall) {
 		p.exposeLoss()
 	}
 }
@@ -117,9 +111,15 @@ func (p *Peer) reliableBuffered() (total uint64) {
 	channels := [...]*webrtc.DataChannel{p.screen, p.control, p.clipboard}
 	p.mu.RUnlock()
 	for _, dc := range channels {
-		if dc != nil {
-			total += dc.BufferedAmount()
-		}
+		total += unacked(dc)
 	}
 	return total
+}
+
+// unacked 是通道尚未獲得確認的位元組。通道關閉後傳輸層不再更新數量，當時的餘額會一直留著，因此不計入。
+func unacked(dc *webrtc.DataChannel) uint64 {
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return 0
+	}
+	return dc.BufferedAmount()
 }

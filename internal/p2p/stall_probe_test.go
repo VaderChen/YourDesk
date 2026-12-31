@@ -15,27 +15,26 @@ func TestStallProbeWaitsForStalledData(t *testing.T) {
 	defer func() { s.timer.Stop() }()
 	start := time.Now()
 	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
-	check := func(ms int, outstanding uint64, limit time.Duration, want bool) {
+	check := func(ms int, outstanding uint64, want bool) {
 		t.Helper()
-		if got := s.due(func() uint64 { return outstanding }, at(ms), interval, limit, func() {}); got != want {
+		if got := s.due(func() uint64 { return outstanding }, at(ms), interval, func() {}); got != want {
 			t.Fatalf("%d 毫秒時判斷為 %v，應為 %v", ms, got, want)
 		}
 	}
 	s.add(3000, start, func() {})
-	check(100, 3000, 0, false) // 尚在等待確認。
-	check(200, 3000, 0, true)
-	check(300, 3000, 0, false) // 與上次補送相隔太近。
-	check(400, 3000, 0, true)
-	check(600, 3000, 500*time.Millisecond, false) // 播放聲音時的期限。
+	check(100, 3000, false) // 尚在等待確認。
+	check(200, 3000, true)
+	check(300, 3000, false) // 與上次補送相隔太近。
+	check(400, 3000, true)
 	s.add(500, at(650), func() {})
-	check(700, 3500, 0, true) // 送出新資料不是進展。
-	check(900, 2600, 0, true) // 停滯後有進展，催促傳輸層補齊其餘的資料。
-	check(905, 2600, 0, true)
-	check(910, 1300, 0, true)
-	check(915, 1300, 0, false) // 次數足夠後停止。
-	check(1000, 1300, 0, false)
-	check(1100, 1300, 0, true)
-	check(1300, 0, 0, false)
+	check(700, 3500, true) // 送出新資料不是進展。
+	check(900, 2600, true) // 停滯後有進展，催促傳輸層補齊其餘的資料。
+	check(905, 2600, true)
+	check(910, 1300, true)
+	check(915, 1300, false) // 次數足夠後停止。
+	check(1000, 1300, false)
+	check(1100, 1300, true)
+	check(1300, 0, false)
 	if s.armed {
 		t.Fatal("全部確認後仍在計時")
 	}
@@ -43,7 +42,7 @@ func TestStallProbeWaitsForStalledData(t *testing.T) {
 	if !s.armed {
 		t.Fatal("新資料未重新開始計時")
 	}
-	check(5100, 100, 0, false) // 閒置期間不算停滯。
+	check(5100, 100, false) // 閒置期間不算停滯。
 }
 
 // addAudio 在模擬的連線建立聲音通道。
@@ -98,12 +97,15 @@ func TestPictureReturnsSoonAfterOutage(t *testing.T) {
 	}{
 		"半秒":      {delay: 50 * time.Millisecond, outage: 450 * time.Millisecond, limit: 300 * time.Millisecond},
 		"半秒並播放聲音": {delay: 50 * time.Millisecond, outage: 450 * time.Millisecond, limit: 300 * time.Millisecond, voice: 20 * time.Millisecond},
-		"傳輸層逾時之後": {delay: 50 * time.Millisecond, outage: 1200 * time.Millisecond, limit: 1400 * time.Millisecond},
-		// 第 3 秒的重送約在恢復後 0.8 秒；聲音的確認若在此之前使逾時重新起算，要等約 3 秒。
-		"逾時之後並播放聲音": {delay: 5 * time.Millisecond, outage: 2200 * time.Millisecond, limit: 1200 * time.Millisecond, voice: 20 * time.Millisecond},
+		// 傳輸層在中斷期間已重送過一次而再度遺失，恢復後不得等到第 3 秒的逾時。
+		"逾時之後":      {delay: 50 * time.Millisecond, outage: 1200 * time.Millisecond, limit: 500 * time.Millisecond},
+		"逾時之後並播放聲音": {delay: 5 * time.Millisecond, outage: 2200 * time.Millisecond, limit: 200 * time.Millisecond, voice: 20 * time.Millisecond},
+		"四秒並播放聲音":   {delay: 20 * time.Millisecond, outage: 4 * time.Second, limit: 250 * time.Millisecond, voice: 20 * time.Millisecond},
+		// 前一次中斷不得使傳輸層縮小視窗，否則這次連補送都送不出去。
+		"多次較長的中斷": {delay: 5 * time.Millisecond, outage: 5 * time.Second, limit: 200 * time.Millisecond, size: 6000},
 		// 傳輸層每個往返只重送數個封包，遺失的資料愈多就愈慢。
 		"較大的影格":      {delay: 60 * time.Millisecond, outage: 600 * time.Millisecond, limit: 900 * time.Millisecond, size: 40_000},
-		"較大的影格並播放聲音": {delay: 60 * time.Millisecond, outage: 2200 * time.Millisecond, limit: 1600 * time.Millisecond, size: 40_000, voice: 20 * time.Millisecond},
+		"較大的影格並播放聲音": {delay: 60 * time.Millisecond, outage: 2200 * time.Millisecond, limit: 900 * time.Millisecond, size: 40_000, voice: 20 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -147,7 +149,9 @@ func TestPictureReturnsSoonAfterOutage(t *testing.T) {
 				for _, wait := range waits {
 					total += wait
 				}
-				if average := total / rounds; average > tc.limit {
+				average := total / rounds
+				t.Logf("平均 %v：%v", average, waits)
+				if average > tc.limit {
 					t.Fatalf("網路恢復後平均等待 %v，應在 %v 以內：%v", average, tc.limit, waits)
 				}
 			})
@@ -162,6 +166,7 @@ func TestTapArrivesSoonAfterOutage(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var mu sync.Mutex
 				var from, until, arrived time.Time
+				var taps int
 				viewer, _ := delayedPeers(t, delay, func(int, bool) bool {
 					mu.Lock()
 					defer mu.Unlock()
@@ -170,8 +175,10 @@ func TestTapArrivesSoonAfterOutage(t *testing.T) {
 				}, func(label string, data []byte) {
 					mu.Lock()
 					defer mu.Unlock()
-					if label == ControlChannel && arrived.IsZero() {
-						arrived = time.Now()
+					if label == ControlChannel {
+						if taps--; taps == 0 {
+							arrived = time.Now()
+						}
 					}
 				})
 				control, err := viewer.pc.CreateDataChannel(ControlChannel, &webrtc.DataChannelInit{Ordered: boolPtr(true)})
@@ -192,33 +199,40 @@ func TestTapArrivesSoonAfterOutage(t *testing.T) {
 					tap()
 					time.Sleep(500 * time.Millisecond)
 				}
-				// 前幾次較長的中斷使平滑往返時間變長，只計算之後的短暫中斷。
+				// 前幾次較長的中斷使平滑往返時間變長，之後的短暫中斷也不得受影響。
 				const long, short = 5, 8
-				var total time.Duration
+				var total [2]time.Duration
 				for i := range long + short {
-					outage := 3 * time.Second
+					outage, count := 2600*time.Millisecond+time.Duration(i)*370*time.Millisecond, 8
 					if i >= long {
+						count = 1
 						outage = time.Duration(400+(i-long)*70) * time.Millisecond
 					}
 					mu.Lock()
-					arrived, from = time.Time{}, time.Now()
+					arrived, from, taps = time.Time{}, time.Now(), count
 					until = from.Add(outage)
 					end := until
 					mu.Unlock()
-					time.Sleep(20 * time.Millisecond)
-					tap()
+					for range count { // 中斷期間連續點擊，全部送達才算恢復。
+						time.Sleep(20 * time.Millisecond)
+						tap()
+						time.Sleep(280 * time.Millisecond)
+					}
 					time.Sleep(15 * time.Second)
 					mu.Lock()
 					if arrived.IsZero() {
 						t.Fatal("點擊未送達")
 					}
 					if i >= long {
-						total += arrived.Sub(end)
+						total[1] += arrived.Sub(end)
+					} else {
+						total[0] += arrived.Sub(end)
 					}
 					mu.Unlock()
 				}
-				if average := total / short; average > 500*time.Millisecond {
-					t.Fatalf("網路恢復後平均等待 %v 才送達", average)
+				after, limit := [2]time.Duration{total[0] / long, total[1] / short}, 8*delay
+				if t.Logf("較長與較短的中斷後，平均等待 %v", after); after[0] > limit || after[1] > limit {
+					t.Fatalf("網路恢復後平均等待 %v 才送達，應在 %v 以內", after, limit)
 				}
 			})
 		})

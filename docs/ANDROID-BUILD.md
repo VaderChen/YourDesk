@@ -143,6 +143,8 @@ Android 播放實際使用 MediaCodec／JPEG，因此移除只有版本探測用
 ```sh
 (cd android/core && go test -mod=readonly -race -vet=all ./...)
 (cd android/core/third_party/anet && go test -mod=readonly -race -vet=all ./...)
+(cd android/core/third_party/sctp && go test -mod=readonly -race -vet=all ./...)
+(cd android/core/third_party/dtls && go test -mod=readonly -race -vet=all ./...)
 node android/tests/frontend-regression.mjs
 bash android/tests/run-policy-tests.sh
 VIDEO_TEST_JDK="$JAVA_HOME" bash android/app/src/testHost/run-video-tests.sh

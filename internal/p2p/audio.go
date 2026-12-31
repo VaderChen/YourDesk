@@ -1,7 +1,6 @@
 package p2p
 
 import (
-	"bytes"
 	"errors"
 	"time"
 
@@ -19,8 +18,6 @@ const (
 	audioSteadyDelay = 30 * time.Millisecond
 	// 接收視窗低於此值時，資料會留在本機等待。
 	audioMinWindow = 16 * 1024
-	// 這麼久沒有送出聲音，就視為目前沒有播放。
-	playbackPause = 200 * time.Millisecond
 )
 
 // 聲音不重傳也不保證順序：有序通道遺失一包後，其後各包都要等待傳輸層確認放棄，
@@ -76,37 +73,6 @@ func (p *Peer) SendAudio(data []byte) error {
 		return nil
 	}
 	now := time.Now()
-	p.audioSent = now
-	if now.Before(p.audioResume) {
-		if len(p.audioHeld) < lossAudioHeld {
-			p.audioHeld = append(p.audioHeld, bytes.Clone(data))
-		}
-		return nil
-	}
-	held := p.audioHeld
-	p.audioHeld = nil
-	for _, earlier := range held {
-		if err := p.writeAudio(dc, earlier, now); err != nil {
-			return err
-		}
-	}
-	return p.writeAudio(dc, data, now)
-}
-
-func (p *Peer) audioPlaying(now time.Time) bool {
-	p.audioWriteMu.Lock()
-	defer p.audioWriteMu.Unlock()
-	return now.Sub(p.audioSent) < playbackPause
-}
-
-// holdAudio 使 resume 之前的聲音先保留，之後一起送出。
-func (p *Peer) holdAudio(resume time.Time) {
-	p.audioWriteMu.Lock()
-	defer p.audioWriteMu.Unlock()
-	p.audioResume = resume
-}
-
-func (p *Peer) writeAudio(dc *webrtc.DataChannel, data []byte, now time.Time) error {
 	if !p.audioAllowed(dc, len(data), now) {
 		return nil
 	}

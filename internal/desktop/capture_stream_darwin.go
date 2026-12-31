@@ -142,13 +142,14 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	return c.screenshot(display, id)
 }
 
-// screenshot 改用一般截圖，只能以順序指定螢幕，因此先確認這個順序仍是同一個螢幕；
+// screenshot 改用一般截圖。先確認這個順序仍是同一個螢幕；
 // 配置剛改變時略過這一次，由下一張影格重新選擇。
 func (c *liveCapturer) screenshot(display int, id uint32) (image.Image, error) {
-	if at(c.layout(0), display).id != id {
+	current := at(c.layout(0), display)
+	if current.id != id {
 		return nil, ErrNoNewFrame
 	}
-	return c.ScreenshotCapturer.Capture(display)
+	return captureScreen(current)
 }
 
 // Snapshot 沿用持續擷取的來源與色彩設定；一般截圖不轉換螢幕色域，

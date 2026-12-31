@@ -32,11 +32,9 @@ func (g *game) updateWindowFit() {
 		return
 	}
 	g.mu.Lock()
-	iw, ih := 0, 0
-	if g.frame != nil {
-		iw, ih = g.frame.Bounds().Dx(), g.frame.Bounds().Dy()
-	}
+	size := g.frameSize()
 	g.mu.Unlock()
+	iw, ih := size.X, size.Y
 	if iw <= 0 || ih <= 0 {
 		return
 	}

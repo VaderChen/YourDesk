@@ -18,6 +18,7 @@ type simulatedLink struct {
 	sent, queue, out float64
 	history          []float64 // 每一步結束時已離開佇列的位元組。
 	longest          time.Duration
+	waited           time.Duration // 影格產生後，最後一片最久等了多久才送出。
 }
 
 const linkStep = 500 * time.Microsecond
@@ -41,7 +42,7 @@ func (s *simulatedLink) run(duration, interval, lowest time.Duration, size int) 
 		if pending == 0 && !s.now.Before(next) {
 			pending, next = size, s.now.Add(interval)
 		}
-		for pending > 0 {
+		for pending > 0 && s.queue < s.rate*screenQueueDelay.Seconds() { // 排隊上限與 screenWritable 相同。
 			if ok, _ := s.link.allows(s.buffered(), 0, 1<<30, lowest, s.now); !ok {
 				break
 			}
@@ -50,6 +51,9 @@ func (s *simulatedLink) run(duration, interval, lowest time.Duration, size int) 
 			s.sent += float64(piece)
 			s.queue += float64(piece)
 			s.link.add(piece, s.buffered(), 0, 1<<30, s.now)
+			if pending == 0 {
+				s.waited = max(s.waited, s.now.Sub(next.Add(-interval)))
+			}
 		}
 		s.longest = max(s.longest, time.Duration(s.queue/s.rate*float64(time.Second)))
 		served := min(s.queue, s.rate*linkStep.Seconds())
@@ -103,6 +107,59 @@ func TestScreenLinkFollowsBandwidth(t *testing.T) {
 	s.run(3*time.Second, frameInterval, s.rtt, size)
 	if used := s.run(5*time.Second, frameInterval, s.rtt, size) / (s.rate * 5); used < 0.75 {
 		t.Errorf("頻寬恢復後只使用 %.0f%%", used*100)
+	}
+}
+
+// 短暫變慢之後線路已經很快：不得一直停在每個往返只送一片，使每張畫面多等一至兩個往返。
+func TestScreenLinkReleasesFastNetwork(t *testing.T) {
+	for _, rtt := range []time.Duration{10 * time.Millisecond, 40 * time.Millisecond, 100 * time.Millisecond} {
+		for _, size := range []int{45_000, 60_000, 100_000} {
+			s := newSimulatedLink(3, rtt)
+			s.run(3*time.Second, time.Second/15, rtt, size)
+			if s.link.limited.IsZero() {
+				t.Fatal("測試沒有用滿線路")
+			}
+			s.rate = 100e6 / 8 // 送完一片的時間比 screenLinkMargin 長，只送一片時量到的速度不會自行增加。
+			s.run(3*time.Second, time.Second/15, rtt, size)
+			slow := 0
+			for range 75 {
+				s.waited = 0
+				if s.run(time.Second/15, time.Second/15, rtt, size); s.waited > 5*time.Millisecond {
+					slow++
+				}
+			}
+			if slow > 4 { // 每 2 秒排空一次佇列時，可以有一張稍慢。
+				t.Errorf("往返 %v、每張 %d 位元組：線路恢復 3 秒後，75 張影格仍有 %d 張要等候才能送出", rtt, size, slow)
+			}
+		}
+	}
+}
+
+// 線路快的時候送過一張大影格，留下很高的速度；線路變慢後必須忘記它，否則推算的上限過高，限制完全不生效。
+func TestScreenLinkForgetsFastRate(t *testing.T) {
+	for _, first := range []int{60_000, 600_000, 2_000_000} {
+		s := newSimulatedLink(100, 40*time.Millisecond)
+		s.run(200*time.Millisecond, 200*time.Millisecond, s.rtt, first)
+		s.run(5*time.Second, time.Second/15, s.rtt, 60_000)
+		s.rate = 6e6 / 8
+		s.run(3*time.Second, time.Second/15, s.rtt, 60_000)
+		s.longest = 0
+		s.run(10*time.Second, time.Second/15, s.rtt, 60_000)
+		if limit := 100 * time.Millisecond; s.longest > limit {
+			t.Errorf("第一張 %d 位元組：線路變慢 3 秒後仍排隊 %v", first, s.longest)
+		}
+	}
+}
+
+// 線路一直很快時，定期排空佇列也會短暫受限，不得因此愈放愈多，使線路變慢時一次送出過多。
+func TestScreenLinkBoundsProbing(t *testing.T) {
+	const size = 45_000
+	s := newSimulatedLink(3, 10*time.Millisecond)
+	s.run(3*time.Second, time.Second/15, s.rtt, size)
+	s.rate = 100e6 / 8
+	s.run(5*time.Minute, time.Second/15, s.rtt, size)
+	if s.link.extra > 2*size {
+		t.Errorf("每張影格只有 %d KB，卻多放了 %.0f KB", size/1000, s.link.extra/1000)
 	}
 }
 

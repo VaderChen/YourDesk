@@ -60,8 +60,8 @@ func (s *fsrScaler) Scale(src *ebiten.Image, w, h int, dirty bool) *ebiten.Image
 	if s.width != w || s.height != h || s.sw != sw || s.sh != sh {
 		s.reset()
 		s.width, s.height, s.sw, s.sh = w, h, sw, sh
-		s.intermediate = ebiten.NewImage(w, h)
-		s.output = ebiten.NewImage(w, h)
+		s.intermediate = newLargeImage(w, h)
+		s.output = newLargeImage(w, h)
 	}
 	if s.pending {
 		vertices := []ebiten.Vertex{

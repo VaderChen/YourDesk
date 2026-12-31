@@ -34,6 +34,39 @@ func TestBoundedQueueMergesTailWithoutLosingDiscreteEvents(t *testing.T) {
 	}
 }
 
+// 平時只配置少量空間；放大時環形的起點不在開頭，順序與上限都不得改變。
+func TestQueueGrowsInOrderUpToCapacity(t *testing.T) {
+	const capacity = 100 // 不是初始大小的整數倍。
+	q := New[int](capacity, nil)
+	if len(q.items) >= capacity {
+		t.Fatal("尚未使用就配置了全部空間", len(q.items))
+	}
+	next, want := 1, 1
+	pop := func() {
+		if value, _ := q.Pop(nil); value != want {
+			t.Fatalf("取得 %d，應為 %d", value, want)
+		}
+		want++
+	}
+	for range initialItems / 2 { // 讓起點離開開頭。
+		q.Push(next, 0)
+		next++
+		pop()
+	}
+	for q.Push(next, 0) {
+		next++
+	}
+	if q.Len() != capacity || len(q.items) != capacity {
+		t.Fatal("可容納的數量不是上限", q.Len(), len(q.items))
+	}
+	for q.Len() > 0 {
+		pop()
+	}
+	if want != next {
+		t.Fatal("遺失事件", want, next)
+	}
+}
+
 func TestQueueWakeAndCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := New[int](2, nil)

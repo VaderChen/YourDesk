@@ -252,6 +252,7 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		select {
 		case <-ctx.Done():
 		case <-peer.Done():
+			wakeEventWait() // 立即顯示中斷或開始重新連線。
 		}
 		connection.Close()
 	}()

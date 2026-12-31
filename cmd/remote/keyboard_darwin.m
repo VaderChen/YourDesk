@@ -6,6 +6,7 @@
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 typedef struct {int code,down,repeat,reset;uint64_t mods,flags;} YDKey;
 static YDKey events[1024];
@@ -64,6 +65,7 @@ static void ydRecordKey(int keyCode, BOOL flagsChanged, BOOL isDown, BOOL isRepe
  pthread_mutex_unlock(&keyMutex);
 }
 static void ydUpdateKeyTap(void);
+void yd_wake(bool input);
 static CGEventRef ydKeyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
  if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput){
   if(keyEventTap && ydViewerCapturingWindow(nil))CGEventTapEnable(keyEventTap,true);
@@ -91,6 +93,7 @@ static CGEventRef ydKeyEventTapCallback(CGEventTapProxy proxy, CGEventType type,
  }else return event;
  BOOL isRepeat=type==kCGEventKeyDown && CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)!=0;
  ydRecordKey(keyCode,type==kCGEventFlagsChanged,type==kCGEventKeyDown,isRepeat,rawFlags);
+ yd_wake(true); // 攔下的按鍵不會再成為視窗事件。
  return NULL;
 }
 static void ydUpdateKeyTap(void) {

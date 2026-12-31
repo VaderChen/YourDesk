@@ -25,6 +25,7 @@ static int yd_frame_info(uintptr_t handle,int *w,int *h){
 // 擷取來源會附上 sRGB 描述，編碼器會據此改寫位元流的色彩資訊；移除後與
 // 先前自行建立的緩衝區相同，各平台的解碼端不會收到不同的色彩標記。
 static void yd_frame_untag(uintptr_t handle){CVBufferRemoveAllAttachments((CVPixelBufferRef)handle);}
+static uintptr_t yd_frame_surface(uintptr_t handle){return (uintptr_t)CVPixelBufferGetIOSurface((CVPixelBufferRef)handle);}
 static void yd_frame_retain(uintptr_t handle){CVPixelBufferRetain((CVPixelBufferRef)handle);}
 static void yd_frame_release(uintptr_t handle){CVPixelBufferRelease((CVPixelBufferRef)handle);}
 // direction 0 讀出 RGBA，1 寫入 BGRA。
@@ -142,6 +143,16 @@ func (f *Frame) Handle() uintptr {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.handle
+}
+
+// Surface 回傳 GPU 可直接讀取的 IOSurfaceRef，僅在釋放前有效；緩衝區不是由 IOSurface 建立時為 0。
+func (f *Frame) Surface() uintptr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.handle == 0 {
+		return 0
+	}
+	return uintptr(C.yd_frame_surface(C.uintptr_t(f.handle)))
 }
 
 // Clone 取得同一緩衝區的獨立參考；已釋放時返回 nil。

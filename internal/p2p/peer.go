@@ -124,13 +124,8 @@ type Peer struct {
 	screenLink          screenLink
 	screenWakeOnce      sync.Once
 	screenWake          chan struct{} // 影像已確認到需要再次檢查的量；由 screenWakeOnce 建立。
-	lossPause           lossPause     // 只由影像的傳送工作者使用。
-	arrivals            arrivals
 	screenPacer         screenPacer
 	audioQueue          screenQueue
-	audioSent           time.Time // 最近一次送出聲音；以下三項由 audioWriteMu 保護。
-	audioResume         time.Time // 在此之前先保留聲音。
-	audioHeld           [][]byte
 	pathDelay           networkDelay
 	paths               *pathFailover // 建立連線時設定，之後不變。
 	pathMoves           atomic.Uint32 // 檢視端改道的次數。
@@ -260,7 +255,7 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	}
 	// 直連已有 Viewer 等候；虛擬傳輸自行處理網路切換。
 	if link == nil && !signal.IsDirect() && addressErr == nil {
-		go watchNetwork(waiting, offered, readLocalAddresses, networkWatchInterval, func() { stopWaiting(ErrNetworkChanged) })
+		go watchNetwork(waiting, offered, readLocalAddresses, watchAddresses(waiting), networkWatchInterval, stopWaiting)
 	}
 	reply, replied := directReply(waiting, signal, link != nil)
 	e, err := signal.OfferAndReceive(reply, description)
@@ -271,8 +266,8 @@ func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode pe
 	stopWaiting(nil)
 	if err != nil {
 		_ = pc.Close()
-		if errors.Is(context.Cause(waiting), ErrNetworkChanged) {
-			return nil, ErrNetworkChanged
+		if cause := context.Cause(waiting); errors.Is(cause, ErrNetworkChanged) || errors.Is(cause, ErrResumed) {
+			return nil, cause
 		}
 		return nil, err
 	}
@@ -521,9 +516,6 @@ func (p *Peer) SendFrameLimited(ctx context.Context, f Frame, limit func() int) 
 		if err := p.waitScreenPace(ctx, dc, size, limit(), timer); err != nil {
 			return err
 		}
-		if err := p.waitLossRecovery(ctx, dc); err != nil {
-			return err
-		}
 		return p.waitScreenWritable(ctx, dc)
 	})
 }
@@ -697,11 +689,7 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 	}
 	p.sentBytes.Add(uint64(len(data)))
 	now := time.Now()
-	label := dc.Label()
-	audio := label == AudioChannel
-	if label != ScreenChannel {
-		p.arrivals.add(label, len(data), now)
-	}
+	audio := dc.Label() == AudioChannel
 	p.tail.sent(audio, now, p.tailProbeDelay(now), p.sendTailProbe)
 	if !audio {
 		p.stall.add(len(data), now, p.checkStall)

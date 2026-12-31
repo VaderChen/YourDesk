@@ -22,6 +22,8 @@ const (
 	screenLinkDrain = 0.8
 	// 影像用滿線路時，剪貼簿可以使用的比例；兩者相加才不會使佇列溢出。
 	screenLinkPaste = 0.25
+	// 受限而沒有排隊時，每個往返多放這麼多。
+	screenLinkProbe = screenBurstPiece / 4
 	// 兩次檢查相隔超過此時間時，不知道實際何時獲得確認。
 	screenLinkGap = 10 * time.Millisecond
 )
@@ -30,6 +32,7 @@ type linkMark struct {
 	start, end uint64 // 這一片在累計位元組中的起點與終點。
 	delivered  uint64 // 送出時影像與剪貼簿合計已獲得確認的位元組。
 	at         time.Time
+	clear      bool      // 送出時前面沒有排隊。
 	started    bool      // 對端已確認這一片的開頭。
 	entered    time.Time // 進入傳輸層視窗的時間；在那之前留在本機等待，不代表線路在排隊。
 }
@@ -50,6 +53,11 @@ type screenLink struct {
 	rateAt   time.Time
 	delayAt  time.Time
 	drainage time.Time // 上次排空的時間。
+	queued   time.Time // 上次看到排隊的時間。
+	queuing  time.Time // 這次排隊從何時持續到現在；沒有排隊時為零值。
+	clear    bool      // 上次允許送出時，前面沒有排隊。
+	extra    float64   // 受限期間沒有看到排隊時，另外多放的量。
+	probedAt time.Time // 上次增加 extra 的時間。
 }
 
 // buffered 與 pasting 是影像與剪貼簿目前的未確認量，window 是傳輸層目前允許的在途量。
@@ -61,7 +69,7 @@ func (l *screenLink) add(size int, buffered, pasting, window uint64, now time.Ti
 	}
 	start := l.sent
 	l.sent += uint64(size)
-	l.marks = append(l.marks, linkMark{start: start, end: l.sent, delivered: l.delivered(buffered, pasting), at: now})
+	l.marks = append(l.marks, linkMark{start: start, end: l.sent, delivered: l.delivered(buffered, pasting), at: now, clear: l.clear})
 	l.enter(buffered, pasting, window, now)
 }
 
@@ -87,7 +95,7 @@ func (l *screenLink) delivered(buffered, pasting uint64) uint64 {
 func (l *screenLink) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.full, l.rates, l.delays = false, [2]float64{}, [2]time.Duration{}
+	l.full, l.extra, l.rates, l.delays, l.queuing = false, 0, [2]float64{}, [2]time.Duration{}, time.Time{}
 	l.marks = l.marks[:0] // 在舊路徑送出的資料不能用來估計新路徑。
 }
 
@@ -99,13 +107,14 @@ func (l *screenLink) allows(buffered, pasting, window uint64, lowest time.Durati
 	l.enter(buffered, pasting, window, now)
 	l.observe(buffered, pasting, lowest, now)
 	rate := max(l.rates[0], l.rates[1])
+	l.clear = buffered == 0 || float64(buffered+pasting) <= rate*(lowest+screenLinkMargin).Seconds()
 	if buffered == 0 || !l.full || rate == 0 {
 		return true, 0
 	}
-	limit := rate * (l.delay(lowest) + screenLinkMargin).Seconds()
+	limit := rate*(l.delay(lowest)+screenLinkMargin).Seconds() + l.extra
 	drain := now.Sub(l.drainage) >= screenLinkDelay
 	if drain {
-		limit *= screenLinkDrain
+		limit = (limit - l.extra) * screenLinkDrain // 多放的量也要排空，否則往返時間會一次比一次長。
 	}
 	if float64(buffered+pasting) <= limit {
 		if drain {
@@ -142,8 +151,20 @@ func (l *screenLink) observe(buffered, pasting uint64, lowest time.Duration, now
 		if now.Sub(l.delayAt) >= screenLinkDelay {
 			l.delays, l.delayAt = [2]time.Duration{l.delays[1], 0}, now
 		}
-		if elapsed := now.Sub(m.at); l.delays[1] == 0 || elapsed < l.delays[1] {
+		// 還沒有往返時間時，已經在排隊的不算，否則會把自己造成的排隊當成往返時間；在此之前先用最短的往返時間，
+		// 很快就會等到沒有排隊的時候。
+		if elapsed := now.Sub(m.at); l.delays[1] != 0 && elapsed < l.delays[1] || l.delays[1] == 0 && (m.clear || l.delays[0] != 0) {
 			l.delays[1] = elapsed
+		}
+		// 受限時每個往返只送出這麼多，量到的速度也就只有這麼多；線路恢復後要多送才看得出來。開頭很快獲得確認，
+		// 表示前面沒有排隊，每個往返就多放一些；開始排隊就逐步收回，不會使佇列短的線路溢出。還在本機等待
+		// 傳輸層視窗的不算：真正的限制是視窗，多放看不出影響，會累積到視窗放大時才一次溢出。定期排空也會
+		// 短暫受限，因此多放的量不超過這一片送出後實際在途的量，否則線路一直很快時會無止境增加。
+		if waited, ok := m.waited(now); ok && waited <= l.delay(lowest)+screenLinkMargin && l.limited.After(m.at) && m.entered.Equal(m.at) &&
+			now.Sub(l.queued) >= screenLinkRate && now.Sub(l.probedAt) >= l.delay(lowest) && l.extra < float64(l.sent-m.start) {
+			l.extra, l.probedAt = l.extra+screenLinkProbe, now
+		} else if ok && waited > l.delay(lowest)+2*screenLinkMargin {
+			l.extra = max(0, l.extra-screenLinkProbe)
 		}
 	}
 	n := 0
@@ -153,15 +174,33 @@ func (l *screenLink) observe(buffered, pasting uint64, lowest time.Duration, now
 		if elapsed <= 0 {
 			continue
 		}
-		// 沒有用滿線路時量到的速度偏低，不能取代先前的值。
-		if l.limited.After(m.at) && now.Sub(l.rateAt) >= screenLinkRate {
+		waited, ok := m.waited(now)
+		slow := waited > l.delay(lowest)+screenBurstDelay
+		if ok && !slow {
+			l.queuing = time.Time{}
+		}
+		// 沒有用滿線路時量到的速度偏低，不能取代先前的值。線路變慢後，依舊速度推算的上限可能高到不會受限，
+		// 因此持續排隊也視為用滿；偶爾一次可能只是抖動，不算。
+		queuing := !l.queuing.IsZero() && now.Sub(l.queuing) >= screenLinkRate
+		// 受限卻一直沒有排隊，量到的只是自己放出的量，不是線路的速度。
+		spare := l.extra > 0 && now.Sub(l.queued) >= screenLinkDelay
+		if (queuing || !spare && l.limited.After(m.at)) && now.Sub(l.rateAt) >= screenLinkRate {
+			if queuing && l.rates[1] < l.rates[0]/2 { // 依過高的速度送出時一直在排隊，那段期間的往返時間也不可信。
+				l.delays = [2]time.Duration{}
+				for i := range l.marks {
+					l.marks[i].clear = false
+				}
+			}
 			l.rates, l.rateAt = [2]float64{l.rates[1], 0}, now
 		}
 		l.rates[1] = max(l.rates[1], float64(delivered-min(delivered, m.delivered))/elapsed.Seconds())
-		if waited, ok := m.waited(now); accurate && ok {
+		if accurate && ok {
 			// 較快的線路受到限制後，每一片很快就獲得確認；從送出到確認都沒有受限，才表示線路有餘裕。
-			if slow := waited > l.delay(lowest)+screenBurstDelay; slow || !l.limited.After(m.at) {
-				l.full = slow
+			if slow || !l.limited.After(m.at) {
+				l.full, l.extra = slow, 0
+			}
+			if slow {
+				l.queued = now
 			}
 		}
 	}
@@ -169,7 +208,12 @@ func (l *screenLink) observe(buffered, pasting uint64, lowest time.Duration, now
 	// 沒有等待時不會頻繁檢查，改由仍未確認的分片判斷。
 	for _, m := range l.marks {
 		if waited, ok := m.waited(now); ok {
-			l.full = l.full || waited > l.delay(lowest)+screenBurstDelay
+			if waited > l.delay(lowest)+screenBurstDelay {
+				l.full, l.queued = true, now
+				if l.queuing.IsZero() {
+					l.queuing = now
+				}
+			}
 			break
 		}
 	}
@@ -229,8 +273,5 @@ func (p *Peer) pasting() uint64 {
 	p.mu.RLock()
 	dc := p.clipboard
 	p.mu.RUnlock()
-	if dc == nil {
-		return 0
-	}
-	return dc.BufferedAmount()
+	return unacked(dc)
 }

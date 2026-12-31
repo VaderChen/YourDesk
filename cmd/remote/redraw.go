@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -18,6 +19,12 @@ const (
 	redrawConfirm = 100 * time.Millisecond
 	// 不需要重畫時每一輪的時間，與螢幕同步時相近，Update 維持每秒 60 次。
 	redrawRound = time.Second / 60
+	// 沒有本機操作時改為等待系統事件，最久這麼久執行一次 Update。輸入、新影格、背景操作、
+	// 連線結束與視窗狀態改變都會立即結束等待；其餘只在 Update 檢查的變化最多晚這麼久。
+	// 每次等待都會讓 Go 的監控執行緒醒來約 60 次，間隔太短反而比每秒 60 輪更耗電。
+	idleRound = 500 * time.Millisecond
+	// 最近一次本機或背景操作後，仍照常執行這麼久。
+	idleAfter = time.Second
 )
 
 // skipsUnchangedFrames 限定已在實機驗證的平台；其他平台維持每次螢幕更新都重畫。
@@ -46,6 +53,9 @@ type redrawGate struct {
 	size           image.Point   // 最近一次繪製的最終畫布尺寸。
 	round          time.Time     // 上一輪結束的時間。
 	arrived        chan struct{} // 有新影格；未設定時只依時間執行。
+	touched        time.Time     // 最近一次本機操作。
+	followed       time.Time     // 看不到視窗時，最近一次跟上新影格。
+	idle           atomic.Bool   // 下一輪會等待系統事件，新影格須另外喚醒。
 }
 
 func (r *redrawGate) needed(now time.Time, state redrawState, dirty bool) bool {
@@ -80,21 +90,94 @@ func (r *redrawGate) wait() (arrived bool) {
 	}
 }
 
+// wakeEventWait 結束引擎的等待；測試時替換。
+var wakeEventWait = ebiten.ScheduleFrame
+
 // frameArrived 在設定 dirty 後呼叫。
 func (g *game) frameArrived() {
+	r := &g.redraw
 	select {
-	case g.redraw.arrived <- struct{}{}:
+	case r.arrived <- struct{}{}:
 	default:
 	}
+	// 順序與 scheduleRound 相反，兩者至少有一方會發現對方。
+	if r.idle.CompareAndSwap(true, false) {
+		wakeEventWait()
+	}
+}
+
+// scheduleRound 在每次 Draw 結束時決定下一輪要等待系統事件多久。
+func (g *game) scheduleRound(now time.Time) {
+	if !skipsUnchangedFrames {
+		return
+	}
+	r := &g.redraw
+	d := g.idleWait(now)
+	if r.idle.Store(d > 0); d > 0 && len(r.arrived) > 0 {
+		r.idle.Store(false)
+		d = 0
+	}
+	setEventWait(d)
+	tps := ebiten.DefaultTPS
+	if d > 0 {
+		tps = ebiten.SyncWithFPS // 每輪只執行一次 Update，不補足等待期間的次數。
+	}
+	ebiten.SetTPS(tps)
+}
+
+// idleWait 傳回下一輪最多可以等待系統事件多久；0 表示照常每秒執行 60 輪。
+func (g *game) idleWait(now time.Time) time.Duration {
+	r := &g.redraw
+	if takeLocalInput() || g.engaged() {
+		r.touched = now
+	}
+	if !r.started || now.Sub(r.touched) < idleAfter || now.Sub(g.agentUsedAt) < idleAfter {
+		return 0
+	}
+	return r.untilNext(now)
+}
+
+// engaged 回報是否有依賴持續輪詢的工作：按住的按鍵、切換中的畫面、背景操作與重新連線。
+func (g *game) engaged() bool {
+	// 已中斷又不重新連線時，視窗只等使用者關閉。
+	if g.disconnected && g.reconnect != nil && g.reconnect.running || !g.disconnected && g.peer != nil && !g.peer.Connected() || g.systemShortcut != nil || g.crop.blockInput() ||
+		g.restorePreferences || g.suppressFullscreenKey || !g.agentDeadline.IsZero() || len(g.rawHeld) > 0 || g.ml != nil && g.ml.busy() {
+		return true
+	}
+	for _, down := range g.lastButtons {
+		if down {
+			return true
+		}
+	}
+	for _, down := range g.lastKeys {
+		if down {
+			return true
+		}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.displayPending || g.agentViewChanging
+}
+
+// untilNext 傳回沒有新影格時，距離下一次需要重畫還有多久；最多 idleRound。
+// 影格陸續到達時不等待系統事件：每張都要重新進入等待，喚醒次數比每秒 60 輪更多。
+func (r *redrawGate) untilNext(now time.Time) time.Duration {
+	if r.hidden {
+		if now.Sub(r.followed) < redrawConfirm {
+			return 0
+		}
+		return idleRound
+	}
+	if !r.confirmed || r.last.animated || now.Sub(r.changed) < redrawSettle {
+		return 0
+	}
+	return min(idleRound, max(0, redrawHeartbeat-now.Sub(r.drawn)))
 }
 
 func (g *game) redrawNeeded(now time.Time) bool {
 	g.mu.RLock()
 	dirty := g.dirty
-	var frame image.Point
-	if g.frame != nil {
-		frame = g.frame.Bounds().Size()
-	}
+	frame := g.frameSize()
 	g.mu.RUnlock()
 	return g.redraw.needed(now, redrawState{
 		visible: nativeWindowVisible(), mode: g.mode, fit: viewerFitWindow.Load(), fullscreen: g.isFullscreen(), toolbar: g.toolbarHeight(),
@@ -116,11 +199,12 @@ func (g *game) followWhileHidden(visible bool) bool {
 	r := &g.redraw
 	r.hidden = r.started && !visible
 	g.mu.Lock()
-	ready := g.frame != nil
+	ready := g.hasFrame()
 	fresh := r.hidden && ready && g.dirty
 	if fresh {
 		g.displayedDisplay, g.displayedViewID = g.frameDisplay, g.frameViewID
 		g.dirty, r.stale = false, true
+		r.followed = time.Now()
 	} else if !r.hidden && r.stale {
 		g.dirty, r.stale = ready, false
 	}
@@ -148,6 +232,11 @@ func (g *game) followWhileHidden(visible bool) bool {
 // 沒有繪製就不會等待螢幕同步，因此在這裡等待。
 // 其他平台由引擎每次清除中間畫布，視為已改動。
 func (g *game) Draw(offscreen *ebiten.Image) {
+	defer func() { g.scheduleRound(time.Now()) }()
+	select {
+	case <-g.redraw.arrived: // 以下會檢查 dirty，不必再為這次通知多跑一輪。
+	default:
+	}
 	if g.followWhileHidden(nativeWindowVisible()) {
 		return
 	}

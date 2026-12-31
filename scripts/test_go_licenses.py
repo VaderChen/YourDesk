@@ -22,12 +22,13 @@ class ModuleLicenses(unittest.TestCase):
                               'unused/unused.go': 'package unused\n', 'unused/LICENSE': 'Unused\n'})
         self.module('beta', {'LICENCE.md': 'MIT Alpha\r\n'})
         self.module('app/own', {})
+        self.module('app/patched', {'LICENSE': 'MIT Patched\n'})
         self.module('unlicensed', {})
         app = self.root / 'app'
-        names = {'alpha': '../alpha', 'beta': '../beta', 'own': './own', 'unlicensed': '../unlicensed'}
+        names = {'alpha': '../alpha', 'beta': '../beta', 'own': './own', 'patched': './patched', 'unlicensed': '../unlicensed'}
         (app / 'go.mod').write_text('module example.com/app\n\ngo 1.21\n' + ''.join(
             f'\nrequire example.com/{name} v1.0.0\n\nreplace example.com/{name} => {path}\n' for name, path in names.items()))
-        self.write(app / 'good/main.go', 'package main\n\nimport (\n\t_ "example.com/alpha"\n\t_ "example.com/alpha/nested"\n\t_ "example.com/beta"\n\t_ "example.com/own"\n)\n\nfunc main() {}\n')
+        self.write(app / 'good/main.go', 'package main\n\nimport (\n\t_ "example.com/alpha"\n\t_ "example.com/alpha/nested"\n\t_ "example.com/beta"\n\t_ "example.com/own"\n\t_ "example.com/patched"\n)\n\nfunc main() {}\n')
         self.write(app / 'bad/main.go', 'package main\n\nimport _ "example.com/unlicensed"\n\nfunc main() {}\n')
 
     def write(self, path, text):
@@ -49,6 +50,8 @@ class ModuleLicenses(unittest.TestCase):
         self.assertIn('Alpha notice', text)
         self.assertIn('example.com/alpha v1.0.0 (nested/COPYING)\n' + '-' * 80 + '\nBSD Nested\n', text)
         self.assertIn('Go standard library', text)
+        # 放在專案目錄內的修改版仍須附上原授權。
+        self.assertIn('example.com/patched v1.0.0 (modified)\n' + '-' * 80 + '\nMIT Patched\n', text)
         for absent in ('Unused', 'package alpha', 'example.com/own', 'example.com/unlicensed'):
             self.assertNotIn(absent, text)
         self.assertEqual([path.name for path in target.parent.iterdir()], [target.name])

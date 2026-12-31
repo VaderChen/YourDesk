@@ -12,7 +12,11 @@ require (
 	github.com/pion/webrtc/v4 v4.2.20
 )
 
-replace github.com/wlynxg/anet => ./third_party/anet
+replace (
+	github.com/pion/dtls/v3 => ./third_party/dtls
+	github.com/pion/sctp => ./third_party/sctp
+	github.com/wlynxg/anet => ./third_party/anet
+)
 
 require (
 	github.com/google/uuid v1.6.0 // indirect

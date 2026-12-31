@@ -12,6 +12,7 @@ import (
 // ICE 仍存活不代表 SCTP／控制命令仍可往返。舊版未公告 ping 時不啟用。
 func (p *Peer) startLiveness() {
 	p.livenessOnce.Do(func() {
+		go p.leaveAfterSleep()
 		{
 			go func() {
 				ticker := time.NewTicker(10 * time.Second)

@@ -26,8 +26,9 @@ type diagnosticDecoder struct {
 	lastDisplay  int
 }
 
+// 與實際觀看相同，不把解碼結果複製成像素；5K 螢幕每張約 14 MB，測速用不到。
 func newDiagnosticDecoder(jpeg video.JPEGDecoder) *diagnosticDecoder {
-	return &diagnosticDecoder{jpeg: jpeg, video: new(video.DecodeSession), recovery: newFrameRecovery(), first: make(chan struct{}, 1)}
+	return &diagnosticDecoder{jpeg: jpeg, video: nativeSession{new(video.DecodeSession)}, recovery: newFrameRecovery(), first: make(chan struct{}, 1)}
 }
 
 func (d *diagnosticDecoder) close() {

@@ -27,6 +27,8 @@ var macEncoderStalled, macDecoderStalled [4]atomic.Bool
 type nativeIntraEncoder struct {
 	mu                         sync.Mutex
 	session                    C.VTCompressionSessionRef
+	job                        *C.yd_encode_job
+	waiter                     *nativeWaiter
 	av1Sequence                []byte
 	codec                      C.CMVideoCodecType
 	width, height              int
@@ -99,7 +101,30 @@ func (e *nativeIntraEncoder) Close() error {
 		C.yd_intra_close(e.session)
 		e.session = 0
 	}
+	if e.job != nil {
+		C.free(unsafe.Pointer(e.job))
+		e.waiter.close()
+		e.job, e.waiter = nil, nil
+	}
 	return nil
+}
+
+// run 在系統執行緒上編碼並等待完成。
+func (e *nativeIntraEncoder) run(frame *nativeframe.Frame, fps int, keyframe C.int) (*C.yd_encode_job, error) {
+	if e.job == nil {
+		var err error
+		if e.waiter, err = newNativeWaiter(); err != nil {
+			return nil, err
+		}
+		e.job = (*C.yd_encode_job)(C.calloc(1, C.sizeof_yd_encode_job))
+		e.job.signal = C.int(e.waiter.signal.Fd())
+	}
+	j := e.job
+	j.session, j.pixel, j.sequence, j.fps, j.keyframe = e.session, C.uintptr_t(frame.Handle()), C.int64_t(e.sequence), C.int(fps), keyframe
+	C.yd_encode_start(j)
+	e.waiter.wait()
+	runtime.KeepAlive(frame)
+	return j, nil
 }
 func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error) {
 	e.mu.Lock()
@@ -148,16 +173,17 @@ func (e *nativeIntraEncoder) Encode(src image.Image, quality int) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	var output *C.uchar
-	var size C.size_t
 	e.sequence++
 	now := time.Now()
 	keyframe, force := e.keyframes.due(now), C.int(0)
 	if keyframe {
 		force = 1
 	}
-	status := C.yd_intra_encode(e.session, C.uintptr_t(frame.Handle()), C.int64_t(e.sequence), C.int(fps), force, &output, &size)
-	runtime.KeepAlive(frame)
+	job, err := e.run(frame, fps, force)
+	if err != nil {
+		return nil, err
+	}
+	status, output, size := job.status, job.output, job.size
 	e.keyframes.encoded(now, keyframe, int(size))
 	if output != nil {
 		defer C.free(unsafe.Pointer(output))
@@ -199,7 +225,8 @@ func (e *nativeIntraEncoder) releaseConverted() {
 }
 
 type platformDecoder struct {
-	native C.yd_decoder
+	job    *C.yd_decode_job
+	waiter *nativeWaiter
 	codec  WireCodec
 	mode   string
 	policy []C.yd_decode_policy
@@ -235,7 +262,41 @@ func newIntraDecoder(codec WireCodec) (IntraDecoder, error) {
 		return &platformDecoder{codec: codec}, nil
 	})
 }
-func (d *platformDecoder) Close() error         { C.yd_decoder_close(&d.native); return nil }
+func (d *platformDecoder) Close() error {
+	if d.job != nil {
+		C.yd_decoder_close(&d.job.decoder)
+		C.free(unsafe.Pointer(d.job))
+		d.waiter.close()
+		d.job, d.waiter = nil, nil
+	}
+	return nil
+}
+
+// run 在系統執行緒上解碼並等待完成。
+func (d *platformDecoder) run(kind C.CMVideoCodecType, payload []byte) (*C.yd_decode_job, error) {
+	if d.job == nil {
+		var err error
+		if d.waiter, err = newNativeWaiter(); err != nil {
+			return nil, err
+		}
+		d.job = (*C.yd_decode_job)(C.calloc(1, C.sizeof_yd_decode_job))
+		d.job.signal = C.int(d.waiter.signal.Fd())
+	}
+	var pinned runtime.Pinner
+	defer pinned.Unpin()
+	j := d.job
+	pinned.Pin(&payload[0])
+	j.codec, j.data, j.length = kind, (*C.uchar)(unsafe.Pointer(&payload[0])), C.size_t(len(payload))
+	j.policy, j.policyCount = nil, C.int(len(d.policy))
+	if len(d.policy) > 0 {
+		pinned.Pin(&d.policy[0])
+		j.policy = &d.policy[0]
+	}
+	C.yd_decode_start(j)
+	d.waiter.wait()
+	j.data, j.policy = nil, nil
+	return j, nil
+}
 func (d *platformDecoder) Backend() string      { return "VideoToolbox / " + d.mode }
 func (d *platformDecoder) DecodingMode() string { return d.mode }
 func (d *platformDecoder) Decode(payload []byte) (image.Image, error) {
@@ -262,13 +323,11 @@ func (d *platformDecoder) decode(payload []byte, native bool) (image.Image, stri
 	default:
 		return nil, "unknown", ErrVideoUnavailable
 	}
-	var output C.CVPixelBufferRef
-	var w, h, hardware C.int
-	var policy *C.yd_decode_policy
-	if len(d.policy) > 0 {
-		policy = &d.policy[0]
+	job, err := d.run(kind, payload)
+	if err != nil {
+		return nil, "unknown", err
 	}
-	status := C.yd_intra_decode(&d.native, kind, (*C.uchar)(unsafe.Pointer(&payload[0])), C.size_t(len(payload)), policy, C.int(len(d.policy)), &output, &w, &h, &hardware)
+	status, output, w, h, hardware := job.status, job.image, job.width, job.height, job.hardware
 	if status != 0 || output == 0 {
 		if output != 0 {
 			C.yd_pixel_close(C.uintptr_t(output))

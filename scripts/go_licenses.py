@@ -36,8 +36,9 @@ def collect(packages, cwd, env=None, flags=(), go='go'):
     for line in sorted(set(filter(None, listed.splitlines()))):
         module, version, root, folder = line.split('\t')
         root, folder = Path(root).resolve(), Path(folder).resolve()
-        if root.is_relative_to(project):
-            continue  # replace 指向的自行實作，屬於本專案。
+        modified = root.is_relative_to(project)
+        if modified and not license_files(root):
+            continue  # replace 指向的自行實作，屬於本專案；附有授權檔的是修改過的第三方模組。
         if not license_files(root):
             raise ValueError(f'{module} 沒有授權檔；請確認可否散布')
         # 模組內可能另含他人的程式，其授權放在該套件或上層目錄。
@@ -47,7 +48,7 @@ def collect(packages, cwd, env=None, flags=(), go='go'):
                 if (module, name) in seen:
                     continue
                 seen.add((module, name))
-                user = f'{module} {version}' + (f' ({name})' if '/' in name else '')
+                user = f'{module} {version}' + (' (modified)' if modified else '') + (f' ({name})' if '/' in name else '')
                 text = item.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n').strip('\n') + '\n'
                 users = found.setdefault(text, [])
                 if user not in users:

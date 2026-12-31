@@ -303,3 +303,32 @@ func TestIdleGateNoticesOtherProcess(t *testing.T) {
 		waitGate(t, l, false)
 	}
 }
+
+// 平時不記錄；等待者不得自行醒來，開始記錄時立即返回。
+func TestWaitEnabled(t *testing.T) {
+	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
+	stop := make(chan struct{})
+	close(stop)
+	if WaitEnabled(stop) {
+		t.Fatal("沒有開啟卻傳回 true")
+	}
+	result := make(chan bool, 1)
+	go func() { result <- WaitEnabled(nil) }()
+	select {
+	case <-result:
+		t.Fatal("開啟之前就返回")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := SetDebug(true); err != nil {
+		t.Fatal(err)
+	}
+	defer SetDebug(false)
+	select {
+	case enabled := <-result:
+		if !enabled || !WaitEnabled(stop) {
+			t.Fatal("開啟後仍傳回 false")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("開啟後沒有返回")
+	}
+}

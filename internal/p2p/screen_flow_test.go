@@ -32,13 +32,6 @@ func TestScreenQueueDelayTracksOldestUnacknowledged(t *testing.T) {
 	if d := q.delay(150, at(50)); d != 40*time.Millisecond {
 		t.Fatal("部分確認計算錯誤", d)
 	}
-	// 剛收齊的分片與尚未收齊的分片，都算接收端可能還沒取走的資料。
-	for buffered, want := range map[uint64]uint64{200: 100, 150: 50, 100: 100} {
-		c := screenQueue{sent: q.sent, marks: []screenMark{{100, at(0)}, {200, at(10)}, {300, at(20)}}}
-		if got := c.partial(buffered); got != want {
-			t.Fatalf("未確認 %d 時，未取走的分片為 %d，應為 %d", buffered, got, want)
-		}
-	}
 	if q.delay(0, at(50)) != 0 || len(q.marks) != 0 {
 		t.Fatal("全部確認後仍有延遲或保留紀錄")
 	}
@@ -71,6 +64,14 @@ func delayedPeers(t *testing.T, delay time.Duration, drop func(size int, fromHos
 // limitedPeers 的 rate 是往檢視端的每秒位元數，零表示不限制；來不及送出的資料在路由器排隊。
 func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size int, fromHost bool) bool, receive func(label string, data []byte)) (*Peer, *webrtc.DataChannel) {
 	t.Helper()
+	return channelPeers(t, delay, rate, drop, func(dc *webrtc.DataChannel) {
+		dc.OnMessage(func(m webrtc.DataChannelMessage) { receive(dc.Label(), m.Data) })
+	})
+}
+
+// channelPeers 把檢視端收到的每個通道交給 accept。
+func channelPeers(t *testing.T, delay time.Duration, rate int, drop func(size int, fromHost bool) bool, accept func(*webrtc.DataChannel)) (*Peer, *webrtc.DataChannel) {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -80,6 +81,7 @@ func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", MinDelay: delay, LoggerFactory: logging.NewDefaultLoggerFactory()})
 	check(err)
 	const hostIP = "10.0.0.1"
+	paths := newPathFailover()
 	connect := func(ip string) *webrtc.PeerConnection {
 		n, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{ip}})
 		check(err)
@@ -94,6 +96,10 @@ func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 		var settings webrtc.SettingEngine
 		tuneSCTP(&settings)
 		settings.SetNet(n)
+		if ip == hostIP {
+			check(paths.apply(&settings, true))
+			settings.SetNet(&probeLimitNet{Net: n, paths: paths})
+		}
 		pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
 		check(err)
 		t.Cleanup(func() { _ = pc.Close() })
@@ -105,13 +111,12 @@ func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 	})
 	check(router.Start())
 	t.Cleanup(func() { _ = router.Stop() })
-	p := &Peer{pc: host, done: make(chan struct{})}
+	p := &Peer{pc: host, done: make(chan struct{}), paths: paths}
+	p.watchPath(host)
 	dc, err := host.CreateDataChannel(ScreenChannel, screenChannelOptions())
 	check(err)
 	p.screen = dc
-	viewer.OnDataChannel(func(dc *webrtc.DataChannel) {
-		dc.OnMessage(func(m webrtc.DataChannelMessage) { receive(dc.Label(), m.Data) })
-	})
+	viewer.OnDataChannel(accept)
 	open := make(chan struct{})
 	dc.OnOpen(func() { close(open) })
 	exchange := func(from, to *webrtc.PeerConnection, create func() (webrtc.SessionDescription, error)) {

@@ -23,7 +23,7 @@ func (g *game) receiveDisplays(c p2p.Control) (missed bool) {
 		return false
 	}
 	if !g.displayKnown || selected != g.display {
-		g.displayPending = g.frame == nil || g.frameDisplay != selected
+		g.displayPending = !g.hasFrame() || g.frameDisplay != selected
 	}
 	g.displayKnown, g.display, g.displayCount = true, selected, c.DisplayCount
 	missed = g.skippedDisplay == selected+1

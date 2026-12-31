@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 	"yourdesk/internal/agentvideo"
+	"yourdesk/internal/framepool"
 )
 
 // gate 與送影格階段共用，暫停確認後不再排入影格；已在途影格由 ViewID 丟棄。
@@ -101,7 +102,12 @@ func (v *agentVideo) register(peer videoCommandRegistrar, configure func(context
 			if err != nil {
 				return nil, err
 			}
-			img = state.Region.Crop(img)
+			full := img
+			img = state.Region.Crop(full)
+			framepool.Put(full) // 裁切結果是另一份像素；系統緩衝區不等回收才釋放。
+			if _, pixels := full.(*image.RGBA); !pixels || state.Mode == "paused" {
+				framepool.Drain() // 沒有串流會重用整張像素；串流使用系統緩衝區時也是如此。
+			}
 			w, h := img.Bounds().Dx(), img.Bounds().Dy()
 			if max(w, h) > 1280 {
 				scale := 1280.0 / float64(max(w, h))

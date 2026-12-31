@@ -64,22 +64,17 @@ func (r changedRows) each(height int, yield func(y0, y1 int)) {
 	}
 }
 
+// newLargeImage 建立與畫面差不多大的影像，不併入引擎的圖集。圖集只會變大，改回較小的解析度後不會縮小；
+// 邊長又必須是 2 的次方，5K 的影像會占用一倍以上的記憶體。
+func newLargeImage(width, height int) *ebiten.Image {
+	return ebiten.NewImageWithOptions(image.Rect(0, 0, width, height), &ebiten.NewImageOptions{Unmanaged: true})
+}
+
 // uploadFrame 將影格上傳到 g.texture，呼叫端須持有 g.mu。只有貼圖仍是同一路影格的舊內容時，才能只上傳變動的列；
 // 補幀與超解析度的輸出、尺寸改變，以及沒有記錄變動範圍時都上傳整張。
 func (g *game) uploadFrame(frame *image.RGBA) {
 	size := frame.Bounds().Size()
-	if g.texture == nil || g.texture.Bounds() != frame.Bounds() {
-		resized := g.texture != nil
-		if resized {
-			g.texture.Dispose()
-		}
-		// 不併入引擎的圖集：圖集只會變大，改回較小的解析度後不會縮小。
-		g.texture = ebiten.NewImageWithOptions(image.Rect(0, 0, size.X, size.Y), &ebiten.NewImageOptions{Unmanaged: true})
-		g.textureFollows = false
-		if resized {
-			dropUploadBuffers()
-		}
-	}
+	g.prepareTexture(frame.Bounds())
 	changed, follows := g.changed, frame == g.frame
 	if !follows || !g.textureFollows || changed == 0 {
 		changed = allRows(size.Y)
@@ -88,6 +83,22 @@ func (g *game) uploadFrame(frame *image.RGBA) {
 		g.texture.SubImage(image.Rect(0, y0, size.X, y1)).(*ebiten.Image).WritePixels(frame.Pix[y0*frame.Stride : y1*frame.Stride])
 	})
 	g.changed, g.textureFollows = 0, follows
+}
+
+// prepareTexture 在影格的尺寸改變時重新建立 g.texture。
+func (g *game) prepareTexture(bounds image.Rectangle) {
+	if g.texture != nil && g.texture.Bounds() == bounds {
+		return
+	}
+	resized := g.texture != nil
+	if resized {
+		g.texture.Dispose()
+	}
+	g.texture = newLargeImage(bounds.Dx(), bounds.Dy())
+	g.textureFollows = false
+	if resized {
+		dropUploadBuffers()
+	}
 }
 
 // dropUploadBuffers 清空引擎的上傳緩衝池。緩衝以「夠大就用」挑選，改成較小的解析度後，

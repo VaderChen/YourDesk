@@ -34,6 +34,13 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	if os.Getenv("YOURDESK_ROUND_HELPER") == "1" {
+		if err := runRoundWindow(); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 
@@ -99,7 +106,8 @@ func (w *wakeWindow) sleepAndWake() error {
 		wakeup.Post()
 		time.Sleep(500 * time.Millisecond)
 		before := w.ticks.Load()
-		if !eventually(func() bool { return w.ticks.Load() > before+10 }) {
+		// 看不到視窗時每秒約 2 輪。
+		if !eventually(func() bool { return w.ticks.Load() > before+3 }) {
 			return fmt.Errorf("第 %d 次喚醒後程式停住", i)
 		}
 	}

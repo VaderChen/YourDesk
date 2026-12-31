@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"yourdesk/internal/framepool"
+	"yourdesk/internal/nativeframe"
 	"yourdesk/internal/p2p"
 	"yourdesk/internal/video"
 )
 
-// 同一串影格分別送進正式的接收方式，以及每張另外轉換一整張像素的對照組；期間隨機遺失影格、
-// 改變解析度與切換格式。兩者的畫面必須逐位元組相同，只上傳回報的變動範圍時，貼圖也必須與畫面相同。
+// 同一串影格分別送進由 CPU 更新像素與保留解碼器緩衝的兩種接收方式，以及每張另外轉換一整張像素的對照組；
+// 期間隨機遺失影格、改變解析度、切換格式，並穿插需要 CPU 像素的操作。三者的畫面必須逐位元組相同；
+// 由 CPU 更新時，只上傳回報的變動範圍，貼圖也必須與畫面相同。
 // YOURDESK_SOAK_SECONDS 可延長時間，YOURDESK_SOAK_SEED 指定亂數種子。
 func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 	seed, _ := strconv.ParseUint(os.Getenv("YOURDESK_SOAK_SEED"), 10, 64)
@@ -27,14 +29,15 @@ func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 	random := rand.New(rand.NewPCG(seed, 9))
 	defer framepool.Drain()
 
-	var decoders [2]*frameDecoder
+	var decoders [3]*frameDecoder
 	for i := range decoders {
 		jpegDecoder, _ := video.NewJPEGDecoder(false)
 		decoders[i] = newFrameDecoder(context.Background(), &game{}, jpegDecoder, func() {})
 		defer decoders[i].close()
 	}
 	decoders[1].video = new(video.DecodeSession)
-	actual, expected := decoders[0].game, decoders[1].game
+	actual, expected, holding := decoders[0].game, decoders[1].game, decoders[2].game
+	actual.surfacesFailed = true
 
 	encoders := map[video.Codec]video.IntraEncoder{}
 	for _, codec := range []video.Codec{video.CodecHardwareHEVC, video.CodecHardwareH264} {
@@ -52,7 +55,7 @@ func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 	source, texture := image.NewRGBA(image.Rectangle{Max: size}), []byte(nil)
 	var sequence uint64
 	restart := true
-	var shown, dropped, skipped, partial, worst int
+	var shown, dropped, skipped, partial, held, converted, worst int
 	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
 	for step := 0; step < 400 || time.Now().Before(deadline); step++ {
 		if random.IntN(60) == 0 {
@@ -97,7 +100,7 @@ func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 		for _, d := range decoders {
 			d.decode(receivedFrame{Frame: frame, recoveryEpoch: d.recovery.epoch()})
 		}
-		if decoders[0].recovery.pending() != decoders[1].recovery.pending() {
+		if pending := decoders[0].recovery.pending(); pending != decoders[1].recovery.pending() || pending != decoders[2].recovery.pending() {
 			t.Fatalf("第 %d 步：是否需要補送的判斷不同", step)
 		}
 		if actual.frame == nil {
@@ -106,8 +109,29 @@ func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 		if actual.frame.Rect != expected.frame.Rect || !bytes.Equal(actual.frame.Pix, expected.frame.Pix) {
 			t.Fatalf("第 %d 步：畫面與對照組不同", step)
 		}
-		if actual.dirty != expected.dirty {
+		if actual.dirty != expected.dirty || expected.dirty && !holding.dirty {
 			t.Fatalf("第 %d 步：是否重畫的判斷不同", step)
+		}
+		if holding.picture != nil && holding.frame != nil {
+			t.Fatalf("第 %d 步：同時保留解碼器的緩衝與 CPU 像素", step)
+		}
+		if holding.picture != nil {
+			held++
+		}
+		if random.IntN(5) == 0 { // 截圖等需要 CPU 像素的操作，之後的影格須能接續。
+			if holding.picture != nil {
+				converted++
+			}
+			if holding.pixels(); holding.picture != nil {
+				t.Fatalf("第 %d 步：轉換後仍保留解碼器的緩衝", step)
+			}
+		}
+		latest := image.Image(holding.frame)
+		if holding.picture != nil {
+			latest = nativeframe.Pixels(holding.picture)
+		}
+		if got := latest.(*image.RGBA); holding.frameSize() != expected.frame.Rect.Size() || !bytes.Equal(got.Pix[:len(expected.frame.Pix)], expected.frame.Pix) {
+			t.Fatalf("第 %d 步：保留解碼器的緩衝時，畫面與對照組不同", step)
 		}
 		if decoders[0].recovery.pending() {
 			skipped++
@@ -130,12 +154,12 @@ func TestUnstableStreamKeepsPictureCorrect(t *testing.T) {
 		if !bytes.Equal(texture, actual.frame.Pix) {
 			t.Fatalf("第 %d 步：只上傳變動範圍後，貼圖與畫面不同", step)
 		}
-		for _, g := range []*game{actual, expected} {
+		for _, g := range []*game{actual, expected, holding} {
 			g.changed, g.dirty = 0, false
 		}
 	}
-	t.Logf("顯示 %d 張、遺失 %d 張、等待完整影格 %d 張、局部上傳 %d 次，與來源的平均差最高 %d", shown, dropped, skipped, partial, worst)
-	if shown < 200 || dropped < 10 || partial < 30 {
+	t.Logf("顯示 %d 張、遺失 %d 張、等待完整影格 %d 張、局部上傳 %d 次、保留緩衝 %d 張、轉換 %d 次，與來源的平均差最高 %d", shown, dropped, skipped, partial, held, converted, worst)
+	if shown < 200 || dropped < 10 || partial < 30 || held < 100 || converted < 20 {
 		t.Fatal("測試沒有涵蓋預期的情況")
 	}
 	if worst > 12 {

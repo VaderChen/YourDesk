@@ -92,3 +92,10 @@ require (
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8 // indirect
 )
+
+// 修改見各目錄內的 yourdesk.go；dtls 與 sctp 由桌面版與 Android 共用同一份。
+replace (
+	github.com/hajimehoshi/ebiten/v2 => ./third_party/ebiten
+	github.com/pion/dtls/v3 => ./android/core/third_party/dtls
+	github.com/pion/sctp => ./android/core/third_party/sctp
+)

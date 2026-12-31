@@ -33,6 +33,8 @@ type Input struct {
 	Requests chan agentremote.Request
 	// ProbeFPS 接收暫時提高來源 FPS 的要求；沒有畫面的連線不需要設定。
 	ProbeFPS func(fps int)
+	// Queued 在操作放入 Requests 後呼叫，可以不設定；定時才檢查佇列的一方不必縮短間隔。
+	Queued func()
 
 	values   chan passwordValue
 	start    sync.Once
@@ -89,6 +91,9 @@ func (p *Input) Read(ctx context.Context, prompt bool) ([]byte, error) {
 				if valid && envelope.Agent != nil {
 					select {
 					case p.Requests <- *envelope.Agent:
+						if p.Queued != nil {
+							p.Queued()
+						}
 					default:
 						Reply(agentremote.Response{ID: envelope.Agent.ID, Code: agentremote.CodeRequestInterrupted, Error: "操作佇列已滿"})
 					}

@@ -104,6 +104,27 @@ func TestBoundedSenderGivesUpOnStalledSocket(t *testing.T) {
 	})
 }
 
+// 外層清除期限之後，socket 若停住，下一個封包仍只能等到自己的上限。
+func TestBoundedSenderRearmsAfterOuterDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sender boundedSender
+		conn := newStalledWrites()
+		conn.update(func() { conn.stalled = false })
+		if _, err := sender.writeTo(conn, []byte{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(sender.setDeadline(conn, time.Now().Add(time.Millisecond)), sender.setDeadline(conn, time.Time{})); err != nil {
+			t.Fatal(err)
+		}
+		conn.update(func() { conn.stalled = true })
+		time.AfterFunc(time.Minute, func() { conn.update(func() { conn.stalled = false }) })
+		start := time.Now()
+		if _, err := sender.writeTo(conn, []byte{1}, nil); !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != sendWaitLimit {
+			t.Fatalf("等待 %v：%v", time.Since(start), err)
+		}
+	})
+}
+
 func TestLinkLocalAddressesOnlyWhenNeeded(t *testing.T) {
 	address := func(values ...string) (result []net.Addr) {
 		for _, value := range values {

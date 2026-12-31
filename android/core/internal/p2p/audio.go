@@ -1,8 +1,6 @@
 package p2p
 
 import (
-	"time"
-
 	"github.com/pion/webrtc/v4"
 )
 
@@ -47,6 +45,3 @@ func (p *Peer) ReadAudioPacket() []byte {
 		return nil
 	}
 }
-
-// audioPlaying 供中斷後的補送判斷是否正在送出聲音；手機只接收聲音。
-func (p *Peer) audioPlaying(time.Time) bool { return false }

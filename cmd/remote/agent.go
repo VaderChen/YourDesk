@@ -87,15 +87,16 @@ func (g *game) agentAction(r agentremote.Request) (out agentremote.Response) {
 		out.Error = "遠端畫面尚未就緒"
 		return
 	}
-	g.mu.RLock()
+	g.mu.Lock()
 	out.Display, out.DisplayCount = g.display, g.displayCount
-	frame := g.frame
 	var snapshot *image.RGBA
-	if r.Action == "screenshot" && frame != nil {
-		snapshot = image.NewRGBA(frame.Bounds())
-		copy(snapshot.Pix, frame.Pix)
+	if r.Action == "screenshot" {
+		if frame := g.pixels(); frame != nil {
+			snapshot = image.NewRGBA(frame.Bounds())
+			copy(snapshot.Pix, frame.Pix)
+		}
 	}
-	g.mu.RUnlock()
+	g.mu.Unlock()
 	if r.Action == "screenshot" {
 		if snapshot == nil {
 			out.Error = "尚未收到畫面"
@@ -194,7 +195,7 @@ func (g *game) runAgentHidden(ctx context.Context) bool {
 	var handled time.Time
 	refresh := func() {
 		g.mu.Lock()
-		ready := g.frame != nil && !g.displayPending
+		ready := g.hasFrame() && !g.displayPending
 		if ready {
 			g.displayedDisplay = g.frameDisplay
 			g.displayedViewID = g.frameViewID

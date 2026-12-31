@@ -83,11 +83,11 @@ func (s *imageScaler) Scale(src *ebiten.Image, width, height int, dirty bool) *e
 		for w, h := sw, sh; w != width || h != height; {
 			if w != width {
 				w = max(width, (w+3)/4)
-				s.stages = append(s.stages, ebiten.NewImage(w, h))
+				s.stages = append(s.stages, newLargeImage(w, h))
 			}
 			if h != height {
 				h = max(height, (h+3)/4)
-				s.stages = append(s.stages, ebiten.NewImage(w, h))
+				s.stages = append(s.stages, newLargeImage(w, h))
 			}
 		}
 		dirty = true

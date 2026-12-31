@@ -217,7 +217,7 @@ func (d *frameDecoder) show(f receivedFrame, img image.Image) bool {
 		g.mu.Unlock()
 		return false
 	}
-	if !f.Keyframe && (g.frame == nil || g.frame.Bounds().Dx() != int(f.Width) || g.frame.Bounds().Dy() != int(f.Height)) {
+	if !f.Keyframe && g.frameSize() != image.Pt(int(f.Width), int(f.Height)) {
 		g.mu.Unlock()
 		d.recovery.request()
 		return false
@@ -236,7 +236,9 @@ func (d *frameDecoder) show(f receivedFrame, img image.Image) bool {
 	bounds := image.Rect(0, 0, int(f.Width), int(f.Height))
 	var changed changedRows
 	if native, ok := img.(nativePicture); ok && f.X == 0 && f.Y == 0 && img.Bounds() == bounds {
-		if g.frame, changed, ok = mergeNativeFrame(g.frame, native, bounds); !ok {
+		if g.holdPicture(native) {
+			changed = allRows(bounds.Dy())
+		} else if changed, ok = g.mergePicture(native, bounds); !ok {
 			g.mu.Unlock()
 			d.reportFailure(errNativePixels)
 			if f.Keyframe {
@@ -246,7 +248,7 @@ func (d *frameDecoder) show(f receivedFrame, img image.Image) bool {
 			return false
 		}
 	} else {
-		g.frame, changed = replaceDecodedFrame(g.frame, nativeframe.Pixels(img), bounds, int(f.X), int(f.Y), f.Keyframe)
+		g.frame, changed = replaceDecodedFrame(g.pixels(), nativeframe.Pixels(img), bounds, int(f.X), int(f.Y), f.Keyframe)
 	}
 	g.changed |= changed
 	g.dirty = g.dirty || changed != 0 || g.frameDisplay != f.Display || g.frameViewID != f.ViewID

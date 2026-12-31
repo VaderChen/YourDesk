@@ -26,7 +26,15 @@ const (
 	idleInterval = 10 * time.Second // 平時關閉；每次檢查都會喚醒處理器，不宜過密。
 )
 
-type gateState struct{ enabled bool }
+type gateState struct {
+	enabled bool
+	ended   chan struct{} // 切換成另一個狀態時關閉。
+}
+
+func newGate(enabled bool) *gateState {
+	return &gateState{enabled: enabled, ended: make(chan struct{})}
+}
+
 type metadata struct{ version, mode string }
 type logRecord struct {
 	state   *gateState
@@ -71,7 +79,7 @@ func logDir() string {
 }
 func newLogger(dir string, sink logSink) *logger {
 	l := &logger{dir: dir, queue: make(chan logRecord, 128), idle: idleInterval, switched: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), sink: sink}
-	l.gate.Store(&gateState{})
+	l.gate.Store(newGate(false))
 	return l
 }
 func activeLogger() *logger {
@@ -100,7 +108,8 @@ func (l *logger) setGate(enabled bool) {
 			return
 		}
 		// 每次切換使用新世代，避免關閉前排隊的紀錄在重新開啟後補寫。
-		if l.gate.CompareAndSwap(old, &gateState{enabled: enabled}) {
+		if l.gate.CompareAndSwap(old, newGate(enabled)) {
+			close(old.ended)
 			select {
 			case l.switched <- struct{}{}:
 			default:
@@ -139,6 +148,23 @@ func (l *logger) watchGate() {
 
 // IsEnabled 僅讀取快取；跨程序開關由背景輪詢同步，不在網路回呼內 Stat。
 func IsEnabled() bool { return activeLogger().gate.Load().enabled }
+
+// WaitEnabled 等到開始記錄；stop 關閉時傳回 false。供定期取樣使用，平時不記錄就不必醒來。
+func WaitEnabled(stop <-chan struct{}) bool {
+	for {
+		l := activeLogger()
+		gate := l.gate.Load()
+		if gate.enabled {
+			return true
+		}
+		select {
+		case <-stop:
+			return false
+		case <-l.stop:
+		case <-gate.ended:
+		}
+	}
+}
 
 // CheckEnabled 在快取為關閉時直接查詢，供使用者剛開啟後就執行的操作使用；會存取檔案，不可用於網路回呼。
 func CheckEnabled() bool {

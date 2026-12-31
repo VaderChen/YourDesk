@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -79,7 +80,7 @@ func TestWatchNetwork(t *testing.T) {
 						return nil, errors.New("unavailable")
 					}
 					return current, nil
-				}, 5*time.Second, func() { changed++ })
+				}, nil, 5*time.Second, func(error) { changed++ })
 				if (changed == 1) != tc.want || changed > 1 {
 					t.Fatalf("changed=%d reads=%d", changed, n)
 				}
@@ -88,8 +89,124 @@ func TestWatchNetwork(t *testing.T) {
 	}
 }
 
+// 系統會通知位址變動時，平時很少讀取；變動後仍須確認狀態穩定，通知失效則改回定期讀取。
+func TestWatchNetworkEvents(t *testing.T) {
+	authlog.IsEnabled()
+	const interval = 5 * time.Second
+	offered, switched := addressSet("192.168.1.5"), addressSet("172.20.10.2")
+	type step struct {
+		at      time.Duration
+		current map[netip.Addr]bool
+		silent  bool // 變動但沒有收到通知。
+	}
+	for _, tc := range []struct {
+		name   string
+		steps  []step
+		closed time.Duration // 何時關閉通知通道。
+		want   time.Duration // 應在何時通知變更；0 代表不應通知。
+	}{
+		{name: "stable"},
+		{name: "unrelated", steps: []step{{at: time.Minute, current: offered}}},
+		{name: "switched", steps: []step{{at: 62 * time.Second, current: switched}}, want: 67 * time.Second},
+		{name: "through-offline", steps: []step{{at: 61 * time.Second, current: addressSet()}, {at: 64 * time.Second, current: switched}}, want: 69 * time.Second},
+		{name: "repeated", steps: []step{{at: 61 * time.Second, current: switched}, {at: 63 * time.Second, current: switched}, {at: 65 * time.Second, current: switched}}, want: 66 * time.Second},
+		{name: "brief-flap", steps: []step{{at: 61 * time.Second, current: switched}, {at: 63 * time.Second, current: offered}}},
+		{name: "missed", steps: []step{{at: 66 * time.Second, current: switched, silent: true}}, want: 100 * time.Second},
+		{name: "closed", steps: []step{{at: 72 * time.Second, current: switched, silent: true}}, closed: 71 * time.Second, want: 81 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				begin, events := time.Now(), make(chan struct{}, 1)
+				current := offered
+				var mu sync.Mutex
+				for _, s := range tc.steps {
+					time.AfterFunc(s.at, func() {
+						mu.Lock()
+						current = s.current
+						mu.Unlock()
+						if !s.silent {
+							events <- struct{}{}
+						}
+					})
+				}
+				if tc.closed > 0 {
+					time.AfterFunc(tc.closed, func() { close(events) })
+				}
+				reads, at := 0, time.Duration(0)
+				watchNetwork(ctx, offered, func() (map[netip.Addr]bool, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					reads++
+					return current, nil
+				}, events, interval, func(error) { at = time.Since(begin) })
+				if at != tc.want {
+					t.Errorf("在 %v 通知，應為 %v", at, tc.want)
+				}
+				if limit := int(time.Hour/networkRecheckInterval) + 5; reads > limit {
+					t.Errorf("一小時讀取 %d 次，最多應為 %d 次", reads, limit)
+				}
+			})
+		})
+	}
+}
+
+// 睡眠期間伺服器已移除註冊；恢復後不必等到確認舊連線沒有回應。
+func TestWatchNetworkResumes(t *testing.T) {
+	authlog.IsEnabled()
+	offered := addressSet("192.168.1.5")
+	defer func(clock func() time.Time) { wallClock = clock }(wallClock)
+	for _, tc := range []struct {
+		name        string
+		slept       time.Duration
+		poll, quiet bool          // 沒有系統通知，只定期讀取；有通知但恢復時沒有收到。
+		want        time.Duration // 從恢復到通知的時間；負值代表不應通知。
+	}{
+		{name: "short", slept: 25 * time.Second, want: -1},
+		{name: "long", slept: 90 * time.Second},
+		{name: "missed-event", slept: 90 * time.Second, quiet: true, want: 33 * time.Second},
+		{name: "polling", slept: 90 * time.Second, poll: true, want: 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				var slept atomic.Int64
+				wallClock = func() time.Time { return time.Now().Round(0).Add(time.Duration(slept.Load())) }
+				begin := time.Now()
+				var events chan struct{}
+				if !tc.poll {
+					events = make(chan struct{}, 1)
+				}
+				const at = 62 * time.Second
+				time.AfterFunc(at, func() {
+					slept.Store(int64(tc.slept))
+					if !tc.poll && !tc.quiet {
+						events <- struct{}{}
+					}
+				})
+				var cause error
+				watchNetwork(ctx, offered, func() (map[netip.Addr]bool, error) { return offered, nil }, events, 5*time.Second, func(err error) { cause = err })
+				if tc.want < 0 {
+					if cause != nil {
+						t.Fatalf("短暫停止也重新註冊：%v", cause)
+					}
+				} else if elapsed := time.Since(begin) - at; !errors.Is(cause, ErrResumed) || elapsed != tc.want {
+					t.Fatalf("恢復後 %v 通知 %v，應為 %v", elapsed, cause, tc.want)
+				}
+			})
+		})
+	}
+}
+
 // 正式 Host 流程：待機中切換網路須結束舊 offer，由上層重新註冊。
 func TestWaitingHostLeavesChangedNetwork(t *testing.T) {
+	t.Run("polling", func(t *testing.T) { testWaitingHostLeaves(t, nil) })
+	t.Run("events", func(t *testing.T) { testWaitingHostLeaves(t, make(chan struct{}, 1)) })
+}
+
+func testWaitingHostLeaves(t *testing.T, events chan struct{}) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"yourdesk.local"}})
 		if err != nil {
@@ -109,8 +226,9 @@ func TestWaitingHostLeavesChangedNetwork(t *testing.T) {
 	}
 	t.Setenv("YOURDESK_TLS_CA", ca)
 	var switched atomic.Bool
-	read, interval := readLocalAddresses, networkWatchInterval
-	defer func() { readLocalAddresses, networkWatchInterval = read, interval }()
+	read, interval, watch := readLocalAddresses, networkWatchInterval, watchAddresses
+	defer func() { readLocalAddresses, networkWatchInterval, watchAddresses = read, interval, watch }()
+	watchAddresses = func(context.Context) <-chan struct{} { return events }
 	networkWatchInterval = 50 * time.Millisecond
 	readLocalAddresses = func() (map[netip.Addr]bool, error) {
 		if switched.Load() {
@@ -137,6 +255,9 @@ func TestWaitingHostLeavesChangedNetwork(t *testing.T) {
 	case <-time.After(6 * time.Second):
 	}
 	switched.Store(true)
+	if events != nil {
+		events <- struct{}{}
+	}
 	select {
 	case err := <-result:
 		if !errors.Is(err, ErrNetworkChanged) {

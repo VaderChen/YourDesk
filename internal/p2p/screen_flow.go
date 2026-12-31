@@ -52,8 +52,6 @@ type screenMark struct {
 type screenQueue struct {
 	mu    sync.Mutex
 	sent  uint64
-	start uint64 // 最近一個完整確認的分片，在累計位元組中的起點與終點。
-	acked uint64
 	marks []screenMark
 }
 
@@ -75,29 +73,11 @@ func (q *screenQueue) delay(buffered uint64, now time.Time) time.Duration {
 	return now.Sub(q.marks[0].at)
 }
 
-// partial 是最近獲得確認的分片已送達的部分。分片收齊並取走之前暫存在接收端，
-// 而確認在取走之前就送出，所以剛收齊的分片也包括在內。
-func (q *screenQueue) partial(buffered uint64) uint64 {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.prune(buffered)
-	if acknowledged := q.sent - min(q.sent, buffered); acknowledged > q.acked {
-		return acknowledged - q.acked
-	}
-	return q.acked - q.start
-}
-
 func (q *screenQueue) prune(buffered uint64) {
 	acknowledged := q.sent - min(q.sent, buffered)
 	n := 0
 	for n < len(q.marks) && q.marks[n].end <= acknowledged {
 		n++
-	}
-	if n > 0 {
-		q.start, q.acked = q.acked, q.marks[n-1].end
-		if n > 1 {
-			q.start = q.marks[n-2].end
-		}
 	}
 	// 往前搬移而非切片前移，讓底層陣列維持有界並可重用。
 	q.marks = q.marks[:copy(q.marks, q.marks[n:])]
