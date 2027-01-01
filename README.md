@@ -43,7 +43,7 @@ IP 白名單預設開啟且只允許 `127.0.0.1`；名單內免 Token、名單�
 
 ## 下載與開始使用
 
-網路掉包或變慢時畫面與聲音更穩定，中斷與睡眠後恢復更快，macOS 觀看遠端畫面的 CPU 與記憶體用量也更低。本次更新與驗證範圍見 [1.26.1231 build 1839 發行說明](docs/RELEASE-1.26.1231-build-1839.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
+連線被路由器擋住或對外位址改變時會自動改走其他路徑，畫面靜止與閒置時的 CPU 用量更低，macOS 的記憶體用量也減少。本次更新與驗證範圍見 [1.27.0101 build 2217 發行說明](docs/RELEASE-1.27.0101-build-2217.md)。Android 支援[自動偵測與下載更新](docs/ANDROID-UPDATES.md)；1.26.1003 build 2028 以前的版本須先手動安裝一次，後續更新安裝仍由 Android 系統確認。
 
 桌面版從 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) 下載；手機版請使用 [Android 1.26.1110 build 1451 發行頁](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)。
 

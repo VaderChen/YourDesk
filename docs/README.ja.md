@@ -40,7 +40,7 @@ IP 許可リストは初期状態で有効、許可先は `127.0.0.1` のみで�
 
 ## ダウンロードと使い方
 
-パケット損失や速度低下があっても画面と音声が安定し、中断やスリープの後の復帰も速くなりました。macOS でリモート画面を表示するときの CPU とメモリの使用量も減りました。変更内容と検証範囲は [1.26.1231 build 1839 リリースノート](RELEASE-1.26.1231-build-1839.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
+ルーターによる接続の遮断やグローバルアドレスの変更があっても、自動で別の経路に切り替わります。画面が静止しているときや操作していないときの CPU 使用量と、macOS でのメモリ使用量も減りました。変更内容と検証範囲は [1.27.0101 build 2217 リリースノート](RELEASE-1.27.0101-build-2217.md)を参照してください。Android は[更新の自動検出・ダウンロード](ANDROID-UPDATES.md)に対応します。1.26.1003 build 2028 より前の版は最初に一度手動更新が必要です。更新のインストールは毎回 Android で確認してください。
 
 [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest) から、macOS Apple Silicon 用 DMG、Windows x64 または Windows ARM64 用 Portable ZIPをダウンロードしてください。macOS 版は署名・Apple 公証済みです。スマートフォン向け Viewer は [Android リリース](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451)からダウンロードしてください。
 

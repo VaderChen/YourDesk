@@ -41,7 +41,7 @@ Local endpoint: `http://127.0.0.1:12345/mcp`. Remote windows are hidden by defau
 
 ## Download and start
 
-Picture and sound are steadier on lossy or slowing networks, recovery after interruptions and sleep is faster, and viewing a remote screen on macOS uses less CPU and memory. See the [1.26.1231 build 1839 release notes](RELEASE-1.26.1231-build-1839.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
+YourDesk now switches paths automatically when a router blocks a connection or the public address changes, uses less CPU while the picture is still or the app is idle, and uses less memory on macOS. See the [1.27.0101 build 2217 release notes](RELEASE-1.27.0101-build-2217.md) for changes and validation limits. Android supports [automatic update detection/download](ANDROID-UPDATES.md). Versions before 1.26.1003 build 2028 require one manual upgrade; Android still confirms every update installation.
 
 Download desktop packages from [GitHub Releases](https://github.com/VaderChen/YourDesk/releases/latest). For the phone Viewer, use the [Android release](https://github.com/VaderChen/YourDesk/releases/tag/1.26.1110-build-1451).
 
