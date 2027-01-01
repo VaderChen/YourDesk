@@ -7,7 +7,9 @@ package desktop
 #include <stdlib.h>
 void *yd_capture_open(unsigned int,int,int,char*,int);
 int yd_capture_take(void*,void**,int,int,char*,int);
-int yd_capture_snapshot(void*,void**,int,int);
+void yd_capture_notify(void*,int);
+int yd_capture_sample(void*);
+int yd_capture_sampled(void*,void**,int,int);
 void yd_capture_close(void*);
 int yd_capture_displays(int*,int);
 int yd_capture_allowed(void);
@@ -17,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -28,9 +31,11 @@ import (
 type liveCapturer struct {
 	ScreenshotCapturer
 	stream unsafe.Pointer
-	id     uint32
-	w, h   int
-	retry  captureRetry
+	// 有新影格或取樣完成時由擷取端寫入 signal；在 done 等待不占用系統執行緒。
+	done, signal *os.File
+	id           uint32
+	w, h         int
+	retry        captureRetry
 
 	// 代理切換視野時會從命令的執行緒詢問螢幕數與範圍，與擷取同時進行。
 	layoutMu sync.Mutex
@@ -43,7 +48,59 @@ func (c *liveCapturer) Close() {
 	if c.stream != nil {
 		C.yd_capture_close(c.stream)
 		c.stream = nil
+		_ = c.done.Close()
+		_ = c.signal.Close()
 	}
+}
+
+// open 啟動持續擷取；失敗時返回原因。
+func (c *liveCapturer) open() (reason string) {
+	done, signal, err := os.Pipe()
+	if err != nil {
+		return err.Error()
+	}
+	var message [512]C.char
+	stream := C.yd_capture_open(C.uint(c.id), C.int(c.w), C.int(c.h), &message[0], 512)
+	if stream == nil {
+		_ = done.Close()
+		_ = signal.Close()
+		return C.GoString(&message[0])
+	}
+	c.stream, c.done, c.signal = stream, done, signal
+	C.yd_capture_notify(stream, C.int(signal.Fd()))
+	return ""
+}
+
+const (
+	frameWait  = 100 * time.Millisecond
+	sampleWait = time.Second
+)
+
+// awaitFrame 反覆呼叫 take，直到有結果或超過 limit。take 返回 0 之後，有結果時擷取端才會通知。
+func (c *liveCapturer) awaitFrame(limit time.Duration, take func(pixel *unsafe.Pointer) int) (unsafe.Pointer, int) {
+	var received [1]byte
+	for deadline := time.Now().Add(limit); ; {
+		var pixel unsafe.Pointer
+		if status := take(&pixel); status != 0 {
+			return pixel, status
+		}
+		_ = c.done.SetReadDeadline(deadline)
+		if n, _ := c.done.Read(received[:]); n == 0 {
+			return nil, 0
+		}
+	}
+}
+
+// take 等待下一張新影格；status 為 0 表示沒有，-1 表示擷取中斷。
+func (c *liveCapturer) take() (pixel unsafe.Pointer, status int, reason string) {
+	var message [512]C.char
+	pixel, status = c.awaitFrame(frameWait, func(pixel *unsafe.Pointer) int {
+		return int(C.yd_capture_take(c.stream, pixel, C.int(c.w), C.int(c.h), &message[0], 512))
+	})
+	if status < 0 {
+		reason = C.GoString(&message[0])
+	}
+	return pixel, status, reason
 }
 
 type screen struct {
@@ -108,12 +165,11 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 		c.retry = captureRetry{}
 	}
 	if started := time.Now(); c.stream == nil && c.retry.ready(started) {
-		var message [512]C.char
-		c.stream = C.yd_capture_open(C.uint(id), C.int(c.w), C.int(c.h), &message[0], 512)
+		reason := c.open()
 		if c.stream == nil {
 			now := time.Now()
 			c.retry.failed(now, now.Sub(started) < time.Second && C.yd_capture_allowed() != 0)
-			slog.Warn("持續擷取不可用，暫用截圖", "原因", C.GoString(&message[0]))
+			slog.Warn("持續擷取不可用，暫用截圖", "原因", reason)
 		} else {
 			c.retry.started(time.Now())
 			slog.Info("持續擷取啟用", "width", c.w, "height", c.h)
@@ -122,9 +178,7 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	if c.stream == nil {
 		return c.screenshot(display, id)
 	}
-	var message [512]C.char
-	var pixel unsafe.Pointer
-	status := int(C.yd_capture_take(c.stream, &pixel, C.int(c.w), C.int(c.h), &message[0], 512))
+	pixel, status, reason := c.take()
 	if status == 1 {
 		// 緩衝區的參考移交給影格，擷取回呼不會再覆寫；需要 CPU 像素的下游才轉換。
 		frame, err := nativeframe.Adopt(uintptr(pixel))
@@ -138,7 +192,7 @@ func (c *liveCapturer) Capture(display int) (image.Image, error) {
 	}
 	c.Close()
 	c.retry.failed(time.Now(), true)
-	slog.Warn("持續擷取中斷，暫用截圖", "原因", C.GoString(&message[0]))
+	slog.Warn("持續擷取中斷，暫用截圖", "原因", reason)
 	return c.screenshot(display, id)
 }
 
@@ -152,6 +206,16 @@ func (c *liveCapturer) screenshot(display int, id uint32) (image.Image, error) {
 	return captureScreen(current)
 }
 
+// sample 取得目前畫面；status 不是 1 時須改用其他截圖方式。
+func (c *liveCapturer) sample() (unsafe.Pointer, int) {
+	if C.yd_capture_sample(c.stream) == 0 {
+		return nil, -1
+	}
+	return c.awaitFrame(sampleWait, func(pixel *unsafe.Pointer) int {
+		return int(C.yd_capture_sampled(c.stream, pixel, C.int(c.w), C.int(c.h)))
+	})
+}
+
 // Snapshot 沿用持續擷取的來源與色彩設定；一般截圖不轉換螢幕色域，
 // 兩者交替會讓靜止與更新中的畫面顏色不同，並觸發整張重新編碼。
 //
@@ -163,8 +227,7 @@ func (c *liveCapturer) Snapshot(display int) (image.Image, error) {
 		return nil, ErrNoNewFrame
 	}
 	if c.stream != nil && c.w == b.Dx() && c.h == b.Dy() {
-		var pixel unsafe.Pointer
-		if C.yd_capture_snapshot(c.stream, &pixel, C.int(c.w), C.int(c.h)) == 1 {
+		if pixel, status := c.sample(); status == 1 {
 			if frame, err := nativeframe.Adopt(uintptr(pixel)); err == nil {
 				return frame, nil
 			}

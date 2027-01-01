@@ -29,6 +29,11 @@ public final class VideoDecoderHostTest {
     resetAndKeyframeRecovery();
     recoveryPreservesCodecAndResubmitsEarlyConfiguration();
     adaptiveRecoveryWaitsForIdrWithoutFlushing();
+    burstWaitsForInputInsteadOfDroppingReferences();
+    lostSurfaceKeepsDecoderCandidate();
+    delayedOutputIsTracked();
+    framesAreSpacedWithoutFallingBehind();
+    qualcommOutputsInDecodeOrder();
     parserFuzz();
     largeAccessUnitStress();
     System.out.println("VideoDecoderHostTest PASS: " + assertions + " assertions (API fakes, no hardware decode)");
@@ -46,6 +51,89 @@ public final class VideoDecoderHostTest {
       check(decoder.needsKeyframe() && codec.flushes==0 && !codec.released,"adaptive recovery preserves valid native output");
       check(decoder.queue(frame(false),surface)==0,"adaptive recovery rejects dependent frame");
       check(decoder.queue(frame(true),surface)==1 && codec.configurations==0,"adaptive IDR resumes without flushing or resending CSD");
+    }
+  }
+
+  /** 影格成批到達時輸入槽會暫時用完；稍等即可，不可丟掉相依鏈。輸出必須指定時間，系統才會捨棄過期的影格。 */
+  private static void burstWaitsForInputInsteadOfDroppingReferences() {
+    resetFakes();
+    MediaCodecList.infos = new MediaCodecInfo[]{info("vendor.avc", "video/avc", true)};
+    MediaCodec.Plan plan = plan("vendor.avc");
+    try (MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder()) {
+      Surface surface = new Surface();
+      int shown = decoder.queue(frame(true), surface);
+      for (int i = 0; i < 20; i++) { plan.busyInputs = 3; shown += decoder.queue(frame(false), surface); }
+      MediaCodec codec = MediaCodec.instances.get(0);
+      check(shown == 21 && codec.queued == 21 && !decoder.needsKeyframe(), "busy input keeps every dependent frame");
+      check(codec.untimed == 0, "every output carries a presentation time");
+      check(!decoder.hasPendingOutput(), "nothing left to poll after every output is taken");
+    }
+  }
+
+  /** 兩張幾乎同時完成時要分在兩次螢幕更新；積壓更多時直接跟上，不可愈排愈晚。 */
+  private static void framesAreSpacedWithoutFallingBehind() {
+    resetFakes();
+    MediaCodecList.infos = new MediaCodecInfo[]{info("vendor.avc", "video/avc", true)};
+    MediaCodecVideoDecoder.setDisplayTiming(20, 30_000_000); // 週期放大為 50 毫秒，不受測試機器的排程影響。
+    try (MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder()) {
+      Surface surface = new Surface();
+      long begin = System.nanoTime();
+      for (int i = 0; i < 20; i++) decoder.queue(frame(i == 0), surface);
+      java.util.ArrayList<Long> times = MediaCodec.instances.get(0).times;
+      long gap = times.get(1) - times.get(0), end = System.nanoTime();
+      check(gap > 48_000_000 && gap <= 50_000_000, "adjacent frames use separate refreshes: " + gap);
+      for (long time : times) {
+        check(time >= begin + 30_000_000, "requested time allows for the compositor deadline");
+        check(time <= end + 80_000_000, "burst never schedules beyond one refresh");
+      }
+    } finally { MediaCodecVideoDecoder.setDisplayTiming(60, 16_666_667); }
+  }
+
+  /** 高通解碼器預設保留數張等待重新排序，靜止後最後幾次更新不會出現。 */
+  private static void qualcommOutputsInDecodeOrder() {
+    for (String name : new String[]{"OMX.qcom.video.decoder.avc", "c2.qti.avc.decoder", "OMX.Exynos.avc.dec"}) {
+      resetFakes();
+      MediaCodecList.infos = new MediaCodecInfo[]{info(name, "video/avc", true)};
+      try (MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder()) {
+        check(decoder.queue(frame(true), new Surface()) == 1, name + " starts");
+        check(MediaCodec.instances.get(0).configured.containsKey("vendor.qti-ext-dec-picture-order.enable") != name.contains("Exynos"),
+            name + " decode-order output");
+      }
+    }
+  }
+
+  /** 有些解碼器要收到後面幾張才輸出；仍要知道還有輸出可取，重設後則不再等待。 */
+  private static void delayedOutputIsTracked() {
+    resetFakes();
+    MediaCodecList.infos = new MediaCodecInfo[]{info("late", "video/avc", true)};
+    plan("late").outputDelay = 4;
+    try (MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder()) {
+      Surface surface = new Surface();
+      int shown = decoder.queue(frame(true), surface);
+      for (int i = 1; i < 200; i++) shown += decoder.queue(frame(false), surface);
+      check(shown == 196 && decoder.hasPendingOutput(), "delayed decoder still shows every available frame");
+      decoder.reset();
+      check(!decoder.hasPendingOutput(), "reset forgets frames that will never arrive");
+    }
+  }
+
+  /** 系統收回 Surface 造成的錯誤與解碼器無關，換上新的 Surface 後仍要能用同一個解碼器。 */
+  private static void lostSurfaceKeepsDecoderCandidate() {
+    resetFakes();
+    MediaCodecList.infos = new MediaCodecInfo[]{info("only", "video/avc", true)};
+    MediaCodec.Plan plan = plan("only");
+    try (MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder()) {
+      plan.losesSurface = plan.configureThrows = true;
+      decoder.queue(frame(true), new Surface());
+      check(decoder.failedWireCodec() == 0 && decoder.needsKeyframe(), "configure on a lost Surface is not a codec failure");
+      plan.configureThrows = false;
+      Surface surface = new Surface();
+      check(decoder.queue(frame(true), surface) == 1, "same candidate starts on the next Surface");
+      plan.drainThrows = true;
+      decoder.queue(frame(false), surface);
+      check(decoder.failedWireCodec() == 0 && decoder.consecutiveFailures() == 0, "losing the Surface while playing is not a codec failure");
+      plan.drainThrows = false;
+      check(decoder.queue(frame(true), new Surface()) == 1 && "only".equals(decoder.backend()), "playback resumes after the Surface returns");
     }
   }
 

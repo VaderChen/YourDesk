@@ -3814,7 +3814,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 				continue
 			}
 
-			if uint32(a.inflightQueue.getNumBytes())+dataLen > a.CWND() { //nolint:gosec // G115
+			if uint32(a.inflightQueue.getNumBytes())+dataLen > a.CWND() && !a.probeLocked() { // YourDesk
 				break // would exceeds cwnd
 			}
 

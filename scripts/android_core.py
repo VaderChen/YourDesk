@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import zipfile
 
+import android_apk_classes
+
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "android/core"
 AAR = ROOT / "android/libs/androidcore.aar"
@@ -128,6 +130,14 @@ def elf_error(data, machine=None):
     return None if loads else "缺少 PT_LOAD"
 
 
+def has_symbols(data):
+    """是否仍帶有執行時用不到的符號表；除錯資訊必定與它一起出現，合計約占 Go 程式庫的一半。"""
+    offset = struct.unpack_from("<Q", data, 40)[0]
+    size, count = struct.unpack_from("<HH", data, 58)
+    return any(struct.unpack_from("<I", data, offset + index * size + 4)[0] == 2  # SHT_SYMTAB
+               for index in range(count) if offset + index * size + 8 <= len(data))
+
+
 def verify_native(archive, apk=False):
     errors = []
     with zipfile.ZipFile(archive) as z:
@@ -140,6 +150,8 @@ def verify_native(archive, apk=False):
             problem = elf_error(z.read(member), machine)
             if problem:
                 errors.append(member.filename + ": " + problem)
+            elif member.filename.endswith("/libgojni.so") and has_symbols(z.read(member)):
+                errors.append(member.filename + ": 仍包含除錯資訊，會使 APK 增加約 12 MB")
             if apk and member.compress_type == zipfile.ZIP_STORED:
                 with open(archive, "rb") as stream:
                     stream.seek(member.header_offset)
@@ -277,7 +289,8 @@ def build(force=False):
         candidate = stage / "androidcore.aar"
         subprocess.run([str(stage / ("gomobile" + extension)), "bind", "-target=android/arm64", "-androidapi=26",
                         "-javapkg=com.yourdesk.androidcore", "-trimpath",
-                        "-ldflags=-extldflags=-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
+                        # 移除除錯資訊與符號表；Go 的當機紀錄使用另一份對照表，函式名稱與行號仍完整。
+                        "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
                         "-o", str(candidate), "."], cwd=source, env=env, check=True)
         verify_native(candidate)
         verify_private_paths(candidate)
@@ -308,7 +321,8 @@ def main():
                 parser.error("verify-apk 需要 --apk")
             verify_native(args.apk, apk=True)
             verify_private_paths(args.apk)
-            print("APK 所有 64-bit native ELF／ZIP 對齊與建置路徑驗證通過；仍需 16 KB 裝置實測。")
+            android_apk_classes.verify(args.apk)
+            print("APK 所有 64-bit native ELF／ZIP 對齊、建置路徑與以名稱建立的類別驗證通過；仍需 16 KB 裝置實測。")
     except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         parser.exit(1, str(error) + "\n")
 

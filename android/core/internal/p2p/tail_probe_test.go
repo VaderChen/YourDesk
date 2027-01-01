@@ -50,7 +50,7 @@ func TestLostTapRecoversQuickly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewer := &Peer{pc: viewerPC, done: make(chan struct{}), audioInbox: make(chan []byte, 8)}
+	viewer := &Peer{pc: viewerPC, done: make(chan struct{})}
 	defer viewer.Close()
 	host, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {

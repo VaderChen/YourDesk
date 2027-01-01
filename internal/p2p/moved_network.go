@@ -67,12 +67,13 @@ func localAddressOf(pair *webrtc.ICECandidatePair) netip.Addr {
 	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap().WithZone("")
 }
 
-// leaveLostNetwork 在路徑中斷期間留意本機是否已換到另一個網路，例如改連另一個 Wi-Fi。這時原連線無法
-// 恢復，提早結束讓上層重新連線，不必等 ICE 在 30 秒後判定失效。
+// leaveLostNetwork 在路徑中斷期間留意本機是否已換到另一個網路，例如改連另一個 Wi-Fi，或對外的位址是否
+// 已改變。這時原連線無法恢復，提早結束讓上層重新連線，不必等 ICE 在 30 秒後判定失效。
 func (p *Peer) leaveLostNetwork(pc *webrtc.PeerConnection) {
 	ticker := time.NewTicker(movedGrace / 5)
 	defer ticker.Stop()
 	var since time.Time
+	p.paths.public.interrupted()
 	for {
 		select {
 		case <-p.Done():
@@ -84,16 +85,20 @@ func (p *Peer) leaveLostNetwork(pc *webrtc.PeerConnection) {
 		}
 		current, err := p.paths.addresses()
 		network := p.paths.localNetwork()
-		if err != nil || !network.left(current) {
+		left, patience := err == nil && network.left(current), readdressedGrace
+		if left {
+			patience = network.patience(current)
+		}
+		if readdressed := p.paths.public.changed(); !left && !readdressed {
 			since = time.Time{}
 			continue
 		}
 		if since.IsZero() {
 			since = time.Now()
 		}
-		if time.Since(since) >= network.patience(current) {
-			slog.Warn("本機已換到另一個網路，結束無法恢復的連線")
-			authlog.Event("session-network-changed", nil)
+		if time.Since(since) >= patience {
+			slog.Warn("本機的網路或對外位址已改變，結束無法恢復的連線")
+			authlog.Event("session-network-changed", map[string]any{"publicAddress": !left})
 			p.markClosedReason(networkMovedMessage)
 			_ = p.Close()
 			return

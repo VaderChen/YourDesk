@@ -35,3 +35,13 @@ func TestPendingInstalledNotesSurviveNewReleaseCheck(t *testing.T) {
 		t.Fatal("已確認的說明再次顯示")
 	}
 }
+
+// 版號的月日在跨年後變小，仍須視為較新；標籤與畫面格式的比較結果相同。
+func TestVersionOrderAcrossYears(t *testing.T) {
+	order := []string{"1.26.1230 build 1446", "1.26.1231-build-1839", "1.27.0101 build 0000", "v1.27.0101-build.2359", "1.27.1231 build 0001", "2.27.0101 build 0000"}
+	for i := 1; i < len(order); i++ {
+		if older, newer := versionKey(order[i-1]), versionKey(order[i]); older == "" || newer <= older {
+			t.Errorf("%s（%q）應比 %s（%q）新", order[i], newer, order[i-1], older)
+		}
+	}
+}

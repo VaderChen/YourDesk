@@ -277,7 +277,7 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 	captureFPS.Store(int32(captureTickFPS))
 	encoder := newFrameEncoder(settings, options, policy, jpegEncoder, peer.SendControl, func(fps int) { captureFPS.Store(int32(fps)) })
 	defer encoder.close()
-	var lastDisplayReport time.Time
+	var announcement p2p.Repeat
 	var idleRefresh idleFrameRefresh
 	captureUnavailable := false
 	captureFailure := "" // 每張影格都會重試，相同的原因只記錄一次。
@@ -326,10 +326,9 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 		}
 		lastCapture = time.Now()
 		shown := view.next(capturer, lastCapture)
-		if shown.changed || shown.answer || time.Since(lastDisplayReport) >= time.Second {
+		if announcement.Due(lastCapture, shown.changed || shown.answer) {
 			_ = peer.SendControl(p2p.Control{Type: "keyboard-capabilities", Platform: runtime.GOOS, AppVersion: options.Version, EnhancementSupported: true, PixelScroll: input.PixelScroll, StreamCapabilities: streamconfig.Advertise(settings.session)})
 			_ = peer.SendControl(p2p.Control{Type: "displays", Display: &shown.index, DisplayCount: shown.count, DisplayRequest: shown.request})
-			lastDisplayReport = time.Now()
 		}
 		unavailable := func() {
 			select {
@@ -350,7 +349,8 @@ func Stream(ctx context.Context, sig *signaling.Client, options Options) error {
 			framepool.Drain()
 			return capturedFrame{}, streampipeline.Skip
 		}
-		img, refresh, err := idleRefresh.capture(recovery.capture.Swap(false) || shown.changed || captureTickFPS == minimumStreamFPS,
+		idleRefresh.everyTick = captureTickFPS == minimumStreamFPS
+		img, refresh, err := idleRefresh.capture(recovery.capture.Swap(false) || shown.changed,
 			func() (image.Image, error) { return capturer.Capture(shown.index) },
 			func() (image.Image, error) { return desktop.Snapshot(capturer, shown.index) })
 		if err != nil {

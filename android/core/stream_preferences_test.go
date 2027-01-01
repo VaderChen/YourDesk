@@ -53,7 +53,9 @@ func TestStreamResultRequiresCurrentSessionAndRevision(t *testing.T) {
 		}
 	}
 	result := streamconfig.Result{SessionID: r.SessionID, Revision: r.Revision, Accepted: false, Error: "host rejected"}
-	v.receiveStreamControl(p2p.Control{Type: "stream-config-result", StreamResult: &result}, 0)
+	if !v.receiveStreamControl(p2p.Control{Type: "stream-config-result", StreamResult: &result}, 0) {
+		t.Fatal("result did not notify the reader")
+	}
 	var state struct {
 		Pending bool
 		Error   string

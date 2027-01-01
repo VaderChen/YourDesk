@@ -19,9 +19,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.SurfaceView;
 import android.view.Surface;
-import android.view.TextureView;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -56,6 +54,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.activity.ComponentActivity;
 
+import com.yourdesk.androidcore.core.FrameListener;
 import com.yourdesk.androidcore.core.TerminalSession;
 import com.yourdesk.androidcore.core.Viewer;
 import com.yourdesk.android.video.DecoderSupport;
@@ -70,7 +69,7 @@ public final class MainActivity extends ComponentActivity {
   private WebView web;
   private View contentRoot;
   private DeltaImageView nativeScreen;
-  private TextureView nativeVideo;
+  private DesktopVideoView nativeVideo;
   private Surface videoSurface;
   private final AsyncVideoDecoder videoDecoder = new AsyncVideoDecoder();
   private EncodedVideoFrame pendingVideoFrame;
@@ -118,6 +117,9 @@ public final class MainActivity extends ComponentActivity {
   private volatile boolean displayInputBlocked;
   private volatile int inputDisplay = -1;
   private String lastDisplayState = "", displayError = "";
+  private String displayStateSource = ""; // 上次處理過的核心回報與當時的輸入限制，未改變時略過解析。
+  private boolean displayStateBlocked;
+  private String frameStatus = ""; // 目前顯示在頁面上的影格資訊；影片每秒數十張，內容相同時不重送。
   private boolean keyboardVisible;
   private int keyboardRequestGeneration;
   private boolean desktopFullscreen;
@@ -273,9 +275,9 @@ public final class MainActivity extends ComponentActivity {
     });
     // 等所有子 View 完成配置再定位，也涵蓋只有 padding／標題列改變的重排。
     root.getViewTreeObserver().addOnGlobalLayoutListener(this::layoutBackPosition);
-    SurfaceView surface = new SurfaceView(this);
-    surface.setBackgroundColor(Color.BLACK);
-    root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
+    View backdrop = new View(this);
+    backdrop.setBackgroundColor(Color.BLACK);
+    root.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
 
     if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
       WebView.setWebContentsDebuggingEnabled(true);
@@ -308,6 +310,7 @@ public final class MainActivity extends ComponentActivity {
           String message = homeMessage; homeMessage = "";
           view.evaluateJavascript("window.showNotice&&window.showNotice(" + org.json.JSONObject.quote(message) + ")", null);
         }
+        if (url.endsWith("/desktop.html") && !frameStatus.isEmpty()) view.evaluateJavascript(frameStatus, null);
       }
       @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
         // 系統已終止 renderer；由 Activity 重建所有本地頁面與 native session。
@@ -334,32 +337,28 @@ public final class MainActivity extends ComponentActivity {
     });
     root.addView(web, new FrameLayout.LayoutParams(-1, -1));
 
-    nativeVideo = new TextureView(this);
-    // 等比例顯示可能留下黑邊，TextureView 不可宣告整個區域皆為不透明。
-    nativeVideo.setOpaque(false);
-    nativeVideo.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-      @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture texture, int width, int height) {
-        if (videoSurface != null) { Surface old = videoSurface; videoDecoder.resetAfter(old::release); }
-        videoSurface = new Surface(texture);
+    nativeVideo = new DesktopVideoView(this, new DesktopVideoView.Listener() {
+      @Override public void onSurfaceCreated(Surface surface) {
+        videoSurface = surface;
+        android.view.Display display = getWindowManager().getDefaultDisplay();
+        com.yourdesk.android.video.MediaCodecVideoDecoder.setDisplayTiming(display.getRefreshRate(), display.getPresentationDeadlineNanos());
         if (pendingVideoFrame != null) presentVideoFrame(pendingVideoFrame);
         if (videoMode && videoDecoder.needsKeyframe()) requestVideoKeyframe();
       }
 
-      @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture texture, int width, int height) {
-        updateVideoTransform();
-      }
+      @Override public void onSizeChanged() { updateVideoTransform(); }
 
-      @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture texture) {
-        Surface old = videoSurface;
+      @Override public void onSurfaceDestroyed() {
         videoSurface = null;
-        videoDecoder.resetAfter(() -> { try { if (old != null) old.release(); } finally { texture.release(); } });
+        // 通常數十毫秒內停止；驅動沒有回應時不再等，之後的失敗不會算在解碼器上。
+        java.util.concurrent.CountDownLatch stopped = new java.util.concurrent.CountDownLatch(1);
+        videoDecoder.resetAfter(stopped::countDown);
+        try { stopped.await(300, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
         if (videoMode) { displayFrameReady = false; updateDisplayInputGate(); }
         videoKeyframeRequested = false;
         lastKeyframeRequestMs = 0;
-        return false;
       }
-
-      @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture texture) { }
     });
     nativeVideo.setOnTouchListener(this::handleDesktopTouch);
     nativeVideo.setOnGenericMotionListener(this::handleDesktopMouse);
@@ -713,17 +712,25 @@ public final class MainActivity extends ComponentActivity {
     if (rendered > 0) {
       markDisplayFramePresented();
       videoKeyframeRequested = false;
-      if (web != null) {
-        String label = videoDecoder.wireCodec() == 1 ? "H.264" : "HEVC";
-        web.evaluateJavascript("window.desktopFrameStatus&&window.desktopFrameStatus(" + videoWidth + "," + videoHeight + ",false,'" + label + "'," + viewportDisplay + ")", null);
-      }
+      showFrameStatus(videoWidth, videoHeight, videoDecoder.wireCodec() == 1 ? "H.264" : "HEVC", viewportDisplay);
     }
     return rendered;
+  }
+
+  /** 頁面載入前送出的內容會遺失，由 onPageFinished 補送。 */
+  private void showFrameStatus(int width, int height, String codec, int display) {
+    String status = "window.desktopFrameStatus&&window.desktopFrameStatus(" + width + "," + height + ","
+        + "JPEG".equals(codec) + ",'" + codec + "'," + display + ")";
+    if (web == null || status.equals(frameStatus)) return;
+    frameStatus = status;
+    web.evaluateJavascript(status, null);
   }
 
   private void updateDisplayState(Viewer session) {
     try {
       String json = session.displayStateJSON();
+      if (json.equals(displayStateSource) && displayInputBlocked == displayStateBlocked) return;
+      displayStateSource = json;
       org.json.JSONObject state = new org.json.JSONObject(json);
       boolean known = state.optBoolean("known"), pending = state.optBoolean("pending");
       int current = state.optInt("current", -1);
@@ -734,6 +741,7 @@ public final class MainActivity extends ComponentActivity {
       displayKnown = known; displayPending = pending;
       hostDisplay = current; displayCount = state.optInt("count");
       updateDisplayInputGate();
+      displayStateBlocked = displayInputBlocked;
       state.put("waitingFrame", known && !pending && current >= 0 && displayInputBlocked);
       json = state.toString();
       String error = state.optString("error");
@@ -1028,7 +1036,7 @@ public final class MainActivity extends ComponentActivity {
     displayKnown = displayPending = displayInputBlocked = false;
     displayFrameReady = false;
     displayCount = 0; hostDisplay = -1;
-    lastDisplayState = displayError = "";
+    lastDisplayState = displayStateSource = displayError = frameStatus = "";
     refreshViewport();
     if (composedFrame != null && !composedFrame.isRecycled()) composedFrame.recycle();
     composedFrame = null;
@@ -1062,19 +1070,13 @@ public final class MainActivity extends ComponentActivity {
     if (nativeVideo != null) nativeVideo.setVisibility(View.GONE);
   }
 
-  /** TextureView 與 JPEG 使用相同可視區，影片與觸控共用縮放／平移轉換。 */
+  /** 影片與 JPEG 使用相同可視區，畫面與觸控共用縮放／平移轉換。 */
   private void updateVideoTransform() {
     if (nativeVideo == null || videoWidth <= 0 || videoHeight <= 0) return;
     int viewWidth = nativeVideo.getWidth();
     int viewHeight = nativeVideo.getHeight();
     if (viewWidth <= 0 || viewHeight <= 0) return;
-    DesktopViewport.Geometry area = desktopViewport.geometry(videoWidth, videoHeight, viewWidth, viewHeight);
-    Matrix matrix = new Matrix();
-    matrix.setScale(area.width / viewWidth, area.height / viewHeight);
-    matrix.postTranslate(area.left, area.top);
-    nativeVideo.setTransform(matrix);
-    // 靜止桌面可能沒有下一張解碼影格，仍須立即重繪新的可視區。
-    nativeVideo.invalidate();
+    nativeVideo.place(desktopViewport.geometry(videoWidth, videoHeight, viewWidth, viewHeight));
   }
 
   private float[] mapVideoTouch(float x, float y) {
@@ -1099,11 +1101,11 @@ public final class MainActivity extends ComponentActivity {
     }
     if (videoDecoder.needsKeyframe()) requestVideoKeyframe();
     pumpRenderedFrames += rendered;
-    if (rendered > 0 && web != null) {
-      String label = frame.codec == 1 ? "H.264" : "HEVC";
-      web.evaluateJavascript("window.desktopFrameStatus&&window.desktopFrameStatus(" + frame.width + "," + frame.height + ",false,'" + label + "'," + viewportDisplay + ")", null);
+    if (rendered > 0) {
+      showFrameStatus(frame.width, frame.height, frame.codec == 1 ? "H.264" : "HEVC", viewportDisplay);
+      videoKeyframeRequested = false;
+      markDisplayFramePresented();
     }
-    if (rendered > 0) { videoKeyframeRequested = false; markDisplayFramePresented(); }
     return rendered > 0;
   }
 
@@ -1210,23 +1212,34 @@ public final class MainActivity extends ComponentActivity {
 
   private void startNativeFramePump(Viewer session, int epoch) {
     final long started = android.os.SystemClock.uptimeMillis();
-    uiHandler.post(new Runnable() {
+    final java.util.concurrent.atomic.AtomicBoolean woken = new java.util.concurrent.atomic.AtomicBoolean();
+    final FrameInbox inbox = new FrameInbox(session::readFrame);
+    Runnable pump = new Runnable() {
+      private long lastFrameMs = started;
       @Override public void run() {
+        // 先移除其他排程再清除旗標：之後抵達的影格會重新排程，之前抵達的由這一輪讀取。
+        uiHandler.removeCallbacks(this);
+        woken.set(false);
         if (epoch != generation || !inDesktop || session != viewer || isDestroyed()) return;
         if (!foreground) { uiHandler.postDelayed(this, 250); return; }
-        if (!session.isConnected()) { endSession("遠端已斷線，請重新連線。"); return; }
+        // 呼叫核心的成本不低：只在收到狀態改變的通知時查詢，另外隨每秒的統計檢查一次，涵蓋逾時與漏接。
+        boolean sync = inbox.takeChanged() || statsDueNanos() <= 0;
+        if (sync && !session.isConnected()) {
+          String reason = session.disconnectReason();
+          endSession(reason.isEmpty() ? "遠端已斷線，請重新連線。" : "遠端已斷線：" + reason); return;
+        }
         if (!desktopPageReady && android.os.SystemClock.uptimeMillis() - started > 30000) {
           endSession("連線已建立，但未收到桌面影像。請確認 Host 的螢幕擷取權限後重試。"); return;
         }
         pumpRenderedFrames = 0;
-        updateDisplayState(session);
+        if (sync || displayInputBlocked != displayStateBlocked) updateDisplayState(session);
         sendPendingVideoCapabilities();
         if (displayGate.missed(displayKnown, displayPending, hostDisplay)) {
           jpegPolicy.invalidate();
           videoDecoder.recover();
           requestVideoKeyframe();
         }
-        if (session.consumeFrameRecoveryRequest()) {
+        if (sync && session.consumeFrameRecoveryRequest()) {
           jpegPolicy.invalidate();
           videoDecoder.noteDroppedFrame();
           videoDecoder.recover();
@@ -1241,21 +1254,34 @@ public final class MainActivity extends ComponentActivity {
         // 限制單輪工作量，讓觸控／生命週期事件有機會執行；Go 端另有 bytes 上限。
         boolean presented = false;
         long deadline = System.nanoTime() + 8_000_000L;
-        for (int i = 0; i < 4 && System.nanoTime() < deadline; i++) {
-          String json;
-          try {
-            json = session.readFrameJSON();
-          } catch (Exception ignored) {
-            json = "";
-          }
-          if (json == null || json.isEmpty()) break;
-          presented |= applyFrameJSON(json);
+        for (int i = 0; i < 4 && System.nanoTime() < deadline && videoDecoder.hasRoom(); i++) {
+          byte[] data = inbox.next();
+          if (data == null) break;
+          presented |= applyFrame(data);
+          lastFrameMs = android.os.SystemClock.uptimeMillis();
         }
         if ((presented || videoMode || composedFrame != null) && inDesktop && !desktopPageReady) showDesktopPage(session, epoch);
         updateDesktopStats(session, pumpRenderedFrames);
-        uiHandler.postDelayed(this, 16);
+        if (sync) {
+          receiveClipboard(session);
+          updateStreamResult(session);
+        }
+        // 影格抵達時由核心喚醒；其餘只需等解碼器空出位置、取得剛送出影格的顯示結果，或定期檢查連線與統計。
+        boolean active = android.os.SystemClock.uptimeMillis() - lastFrameMs < 500;
+        uiHandler.postDelayed(this, inbox.hasMore() ? 4 : active ? 33 : Math.max(4, statsDueNanos() / 1_000_000 + 1));
       }
+    };
+    session.setFrameListener(new FrameListener() {
+      private void wake() { if (foreground && woken.compareAndSet(false, true)) uiHandler.post(pump); }
+      @Override public boolean frameReady(byte[] data) {
+        // 不在前景時不解碼，影格留在核心的佇列，並由核心淘汰過時的內容。
+        if (!foreground || !inbox.offer(data)) return false;
+        wake();
+        return true;
+      }
+      @Override public void stateChanged() { inbox.stateChanged(); wake(); }
     });
+    uiHandler.post(pump);
   }
 
   private void showDesktopPage(Viewer session, int epoch) {
@@ -1270,13 +1296,18 @@ public final class MainActivity extends ComponentActivity {
     refreshRemoteAudio();
     setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
     web.loadUrl("https://appassets.androidplatform.net/assets/desktop.html");
-    // 影格已先在原生基底合成；頁面載入完成後補上尺寸提示與目前統計。
+    // 影格已先在原生基底合成；頁面載入完成後補上目前統計。
     web.postDelayed(() -> {
       if (epoch != generation || session != viewer || !desktopPageReady) return;
-      if (composedWidth > 0 && composedHeight > 0)
-        web.evaluateJavascript("window.desktopFrameStatus&&window.desktopFrameStatus(" + composedWidth + "," + composedHeight + ",true)", null);
       web.evaluateJavascript("window.desktopStats&&window.desktopStats(" + statsFps + "," + statsTx + "," + statsRx + ")", null);
     }, 250);
+  }
+
+  /** 與桌面版的標題列相同；每次更新都會讓網頁重畫，不宜更頻繁。 */
+  private static final long STATS_NANOS = 1_000_000_000L;
+  /** 距離下次統計還有多久；尚未開始統計時為 0。 */
+  private long statsDueNanos() {
+    return statsLastSampleNanos == 0 ? 0 : STATS_NANOS - (System.nanoTime() - statsLastSampleNanos);
   }
 
   private void updateDesktopStats(Viewer session, int renderedFrames) {
@@ -1292,7 +1323,7 @@ public final class MainActivity extends ComponentActivity {
     }
     statsFrameCount += renderedFrames;
     long elapsedNanos = now - statsLastSampleNanos;
-    if (elapsedNanos < 500_000_000L) return;
+    if (elapsedNanos < STATS_NANOS) return;
     double elapsed = elapsedNanos / 1_000_000_000.0;
     statsFps = statsFrameCount / elapsed;
     statsFrameCount = 0;
@@ -1308,17 +1339,18 @@ public final class MainActivity extends ComponentActivity {
       statsLastTrafficNanos = now;
     } catch (Exception ignored) { }
     statsLastSampleNanos = now;
-    if (desktopPageReady && hasWindowFocus()) {
-      String incoming=session.pollClipboardJSON();
-      if (!incoming.isEmpty()) try {
-        String text=new org.json.JSONObject(incoming).getString("text");
-        getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("YourDesk",text));
-      } catch (Exception ignored) { }
-    }
-    updateStreamResult(session);
     web.evaluateJavascript("window.desktopInputCapabilities&&window.desktopInputCapabilities("
-        + session.supportsCommand("input.text-capabilities") + ")", null);
-    web.evaluateJavascript("window.desktopStats&&window.desktopStats(" + statsFps + "," + statsTx + "," + statsRx + ")", null);
+        + session.supportsCommand("input.text-capabilities") + ");window.desktopStats&&window.desktopStats("
+        + statsFps + "," + statsTx + "," + statsRx + ")", null);
+  }
+
+  private void receiveClipboard(Viewer session) {
+    if (!desktopPageReady || !hasWindowFocus()) return;
+    String incoming = session.pollClipboardJSON();
+    if (!incoming.isEmpty()) try {
+      String text = new org.json.JSONObject(incoming).getString("text");
+      getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("YourDesk", text));
+    } catch (Exception ignored) { }
   }
 
   private void updateStreamResult(Viewer session) {
@@ -1367,28 +1399,17 @@ public final class MainActivity extends ComponentActivity {
   }
 
   /** 依 PC 版 compositeDecodedFrame 的規則，把 JPEG 區塊貼回完整 Bitmap。 */
-  private boolean applyFrameJSON(String json) {
+  private boolean applyFrame(byte[] data) {
     try {
-      org.json.JSONObject o = new org.json.JSONObject(json);
-      int codec = o.optInt("codec", -1);
-      long sequence = o.optLong("sequence", 0);
-      int display = o.optInt("display", -1);
+      FramePacket packet = FramePacket.parse(data);
+      if (packet == null) return false;
+      int codec = packet.codec, display = packet.display;
+      long sequence = packet.sequence;
       if (!displayGate.accept(display, displayKnown, displayPending, hostDisplay)) return false;
-      int fullWidth = o.optInt("width", 0);
-      int fullHeight = o.optInt("height", 0);
-      int x = o.optInt("x", 0);
-      int y = o.optInt("y", 0);
-      boolean keyframe = o.optBoolean("keyframe", false);
-      if (sequence <= 0 || fullWidth <= 0 || fullHeight <= 0 || x < 0 || y < 0) return false;
-      if (!FramePolicy.dimensions(fullWidth, fullHeight)) return false;
-      String encoded = o.getString("data");
-      if (encoded.length() > ((long) FramePolicy.MAX_ENCODED_BYTES + 2) / 3 * 4) {
-        jpegPolicy.invalidate();
-        requestVideoKeyframe();
-        return false;
-      }
+      int fullWidth = packet.width, fullHeight = packet.height, x = packet.x, y = packet.y;
+      boolean keyframe = packet.keyframe;
       if (codec == 1 || codec == 2) {
-        // H.264／HEVC 影格由 MediaCodec 直接輸出到 TextureView；這類影格不參與
+        // H.264／HEVC 影格由 MediaCodec 直接輸出到 Surface；這類影格不參與
         // JPEG 差分基底，避免兩種 renderer 互相覆蓋。
         if (x != 0 || y != 0) return false;
         if (viewportDisplay != display) {
@@ -1398,8 +1419,7 @@ public final class MainActivity extends ComponentActivity {
         }
         if (videoSequence > 0 && sequence <= videoSequence) return false;
         if ((disabledVideoCodecs & (1 << codec)) != 0) return false;
-        byte[] payload = Base64.decode(encoded, Base64.DEFAULT);
-        EncodedVideoFrame frame = EncodedVideoFrame.parse(codec, fullWidth, fullHeight, payload, keyframe);
+        EncodedVideoFrame frame = EncodedVideoFrame.parse(codec, fullWidth, fullHeight, data, FramePacket.HEADER_BYTES, keyframe);
         if (frame == null) {
           videoDecoder.recover();
           requestVideoKeyframe();
@@ -1439,7 +1459,6 @@ public final class MainActivity extends ComponentActivity {
         if (jpegPolicy.needsKeyframe()) requestVideoKeyframe();
         return false;
       }
-      byte[] data = Base64.decode(encoded, Base64.DEFAULT);
       Bitmap patch = decodeJpeg(data, fullWidth, fullHeight, x, y, keyframe);
       if (patch == null) {
         jpegPolicy.invalidate();
@@ -1473,7 +1492,7 @@ public final class MainActivity extends ComponentActivity {
       nativeScreen.setFrame(composedFrame, dirty, replace);
       markDisplayFramePresented();
       if (keyframe) {
-        web.evaluateJavascript("window.desktopFrameStatus&&window.desktopFrameStatus(" + fullWidth + "," + fullHeight + ",true,'JPEG'," + display + ")", null);
+        showFrameStatus(fullWidth, fullHeight, "JPEG", display);
       }
       return true;
     } catch (Exception ignored) {
@@ -1498,16 +1517,16 @@ public final class MainActivity extends ComponentActivity {
    * 這個軟體 Canvas 的來源。影片硬解另走 MediaCodec／Surface 路徑。
    */
   private static Bitmap decodeJpeg(byte[] data, int width, int height, int x, int y, boolean keyframe) {
-    if (data.length == 0 || data.length > FramePolicy.MAX_ENCODED_BYTES) return null;
+    int offset = FramePacket.HEADER_BYTES, length = data.length - offset;
     BitmapFactory.Options options = new BitmapFactory.Options();
     options.inJustDecodeBounds = true;
-    BitmapFactory.decodeByteArray(data, 0, data.length, options);
+    BitmapFactory.decodeByteArray(data, offset, length, options);
     if (!"image/jpeg".equals(options.outMimeType)
         || !FramePolicy.patch(width, height, x, y, options.outWidth, options.outHeight, keyframe)) return null;
     options.inJustDecodeBounds = false;
     options.inMutable = true;
     options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-    return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+    return BitmapFactory.decodeByteArray(data, offset, length, options);
   }
 
   /** 原生 View 只 invalidate 變動區域；合成資料仍保留完整桌面基底。 */
@@ -1806,10 +1825,6 @@ public final class MainActivity extends ComponentActivity {
 
     @JavascriptInterface public boolean supportsTextInput() {
       return viewer.supportsCommand("input.text-capabilities");
-    }
-
-    @JavascriptInterface public String readFrameJSON() {
-      try { return viewer.readFrameJSON(); } catch (Exception e) { return ""; }
     }
 
     @JavascriptInterface public void toggleKeyboard() {

@@ -66,3 +66,8 @@ func updateIncomingTray(window unsafe.Pointer, connected bool) {
 	}
 	C.yd_incoming_tray(window, C.int(n))
 }
+
+// 隱藏後釋放頁面目前只有 macOS 支援。
+func interfaceLoaded(unsafe.Pointer, string) {}
+
+func interfaceLoading(unsafe.Pointer) bool { return false }

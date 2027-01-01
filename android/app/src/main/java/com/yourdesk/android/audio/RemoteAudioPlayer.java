@@ -18,6 +18,8 @@ import java.util.List;
 public final class RemoteAudioPlayer implements AutoCloseable {
   public static final int RATE = 48000, CHANNELS = 2;
   private static final int MAX_PCM_BYTES = RATE * CHANNELS * 2 / 5;
+  /** 送入後最多等這麼久取得輸出；解碼器一完成就返回，不必反覆詢問。 */
+  private static final long OUTPUT_WAIT_US = 10_000;
   public static AudioAttributes attributes() {
     return new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build();
@@ -91,8 +93,8 @@ public final class RemoteAudioPlayer implements AutoCloseable {
 
   public void queue(byte[] data) throws Exception {
     if (wireCodec == 2) { enqueuePcm(ByteBuffer.wrap(data)); pump(); return; }
-    drain();
     int index = decoder.dequeueInputBuffer(1000);
+    if (index < 0) { drain(); index = decoder.dequeueInputBuffer(OUTPUT_WAIT_US); }
     if (index < 0) throw new IllegalStateException("聲音解碼器未釋放輸入緩衝區");
     ByteBuffer input = decoder.getInputBuffer(index);
     if (input == null || data.length > input.capacity()) throw new IllegalStateException("聲音解碼輸入超過上限");
@@ -100,14 +102,22 @@ public final class RemoteAudioPlayer implements AutoCloseable {
     decoder.queueInputBuffer(index, 0, data.length, inputSamples * 1000000L / RATE, 0);
     inputSamples += wireCodec == 3 ? 960 : 1024;
     if (++inputsWithoutOutput > 30) throw new IllegalStateException("聲音解碼器沒有產生輸出");
-    drain();
+    drain(OUTPUT_WAIT_US);
   }
 
-  public void drain() throws Exception {
+  /**
+   * 沒有新的封包時，多少毫秒後要再呼叫 drain()；0 表示不需要。
+   * 播放裝置的緩衝區至少有 83 毫秒，寫不下代表已經存滿，通常等下一包抵達時再寫入即可。
+   */
+  public long retryMs() { return inputsWithoutOutput > 0 ? 8 : pending.isEmpty() ? 0 : 30; }
+
+  public void drain() throws Exception { drain(0); }
+
+  private void drain(long waitUs) throws Exception {
     if (decoder != null) {
       MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
       for (int i = 0; i < 16; i++) {
-        int index = decoder.dequeueOutputBuffer(info, 0);
+        int index = decoder.dequeueOutputBuffer(info, inputsWithoutOutput > 0 ? waitUs : 0);
         if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break;
         if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
           MediaFormat output = decoder.getOutputFormat();
@@ -124,6 +134,7 @@ public final class RemoteAudioPlayer implements AutoCloseable {
               inputsWithoutOutput = 0;
             }
           } finally { decoder.releaseOutputBuffer(index, false); }
+          if (framesDecoded >= inputSamples) break; // 送入的聲音已全部輸出，不必再問一次。
         }
       }
     }

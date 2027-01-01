@@ -25,7 +25,7 @@ int yd_virtual_keyboard_hit(void);
 void yd_set_titlebar_mode(int mode);
 void yd_set_codec_status(const char *codec,const char *source,const char *receiver);
 void yd_set_audio_status(const char *json);
-void yd_set_traffic(double tx, double rx, double fps, int render);
+void yd_set_traffic(double tx, double rx, double fps);
 void yd_set_quality(int quality);
 void yd_set_enhancement_status(const char *json);
 void yd_set_language(const char *dictionary, const char *language);
@@ -64,12 +64,8 @@ func nativeSetDisplays(index, count int, pending bool) {
 }
 func nativeCloseTitlebar() { C.free(unsafe.Pointer(titlebarPage)) }
 
-func nativeSetTraffic(tx, rx, fps float64, render bool) {
-	flag := C.int(0)
-	if render {
-		flag = 1
-	}
-	C.yd_set_traffic(C.double(tx), C.double(rx), C.double(fps), flag)
+func nativeSetTraffic(tx, rx, fps float64) {
+	C.yd_set_traffic(C.double(tx), C.double(rx), C.double(fps))
 }
 
 func nativeSetQuality(quality int) { C.yd_set_quality(C.int(quality)) }

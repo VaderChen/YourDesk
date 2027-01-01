@@ -17,16 +17,16 @@ func TestStallProbeWaitsForStalledData(t *testing.T) {
 	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
 	check := func(ms int, outstanding uint64, want bool) {
 		t.Helper()
-		if got := s.due(func() uint64 { return outstanding }, at(ms), interval, func() {}); got != want {
+		if got, _ := s.due(func() uint64 { return outstanding }, at(ms), interval, func() {}); got != want {
 			t.Fatalf("%d 毫秒時判斷為 %v，應為 %v", ms, got, want)
 		}
 	}
-	s.add(3000, start, func() {})
+	s.add(3000, 3000, start, func() {})
 	check(100, 3000, false) // 尚在等待確認。
 	check(200, 3000, true)
 	check(300, 3000, false) // 與上次補送相隔太近。
 	check(400, 3000, true)
-	s.add(500, at(650), func() {})
+	s.add(500, 3500, at(650), func() {})
 	check(700, 3500, true) // 送出新資料不是進展。
 	check(900, 2600, true) // 停滯後有進展，催促傳輸層補齊其餘的資料。
 	check(905, 2600, true)
@@ -34,15 +34,48 @@ func TestStallProbeWaitsForStalledData(t *testing.T) {
 	check(915, 1300, false) // 次數足夠後停止。
 	check(1000, 1300, false)
 	check(1100, 1300, true)
+	check(1150, 1800, false) // 檢查落在送出與 add 之間，已確認的量暫時算少，不是進展。
 	check(1300, 0, false)
 	if s.armed {
 		t.Fatal("全部確認後仍在計時")
 	}
-	s.add(100, at(5000), func() {})
+	s.add(100, 100, at(5000), func() {})
 	if !s.armed {
 		t.Fatal("新資料未重新開始計時")
 	}
 	check(5100, 100, false) // 閒置期間不算停滯。
+}
+
+// 往返時間取自前面幾乎沒有未確認資料的一段；排在大量資料之後的不算，也不可高估。
+func TestStallProbeTimesQuietData(t *testing.T) {
+	const ms = time.Millisecond
+	start := time.Now()
+	at := func(n int) time.Time { return start.Add(time.Duration(n) * ms) }
+	var s stallProbe
+	add := func(n, size int, outstanding uint64) { s.add(size, outstanding, at(n), func() {}) }
+	due := func(n int, outstanding uint64, want time.Duration) {
+		t.Helper()
+		if _, got := s.due(func() uint64 { return outstanding }, at(n), time.Hour, func() {}); got != want {
+			t.Fatalf("%d 毫秒檢查時量測到 %v，應為 %v", n, got, want)
+		}
+	}
+	defer func() { s.timer.Stop() }()
+	add(0, 400, 400)
+	due(100, 400, 0)
+	add(300, 400, 800) // 仍在量測第一段，不重新開始。
+	due(500, 800, 0)
+	due(600, 400, 500*ms) // 500 毫秒時仍未確認，只能確定至少這麼久。
+	due(700, 400, 0)      // 每段只回報一次。
+	add(800, 400, 800)    // 前面只有 400 位元組，可以量測。
+	due(900, 800, 0)
+	due(1000, 400, 0) // 確認的是前一段。
+	due(1100, 0, 200*ms)
+	add(1400, 90000, 90000)
+	due(1500, 90000, 0)
+	due(1600, 60000, 100*ms)
+	add(1700, 400, 60400) // 前面有大量資料，等待的是排隊。
+	due(1800, 60400, 0)
+	due(1900, 0, 0)
 }
 
 // addAudio 在模擬的連線建立聲音通道。

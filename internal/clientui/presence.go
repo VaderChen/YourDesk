@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	// 介面每 5 秒查詢；超過這段時間沒有查詢，可能經歷休眠或換網路，舊連線不再可信。
+	// 介面顯示時每 5 秒查詢；超過這段時間沒有查詢，可能經歷休眠或換網路，舊連線不再可信。
 	presenceIdle = 30 * time.Second
 	// 定期重建，讓系統憑證與名稱解析的變更生效。
 	presenceMaxAge = 10 * time.Minute
@@ -100,16 +100,18 @@ type presence struct {
 	Capabilities *signaling.HostCapabilities `json:"capabilities,omitempty"`
 }
 
+type localPresence struct {
+	Room string `json:"room"`
+	presence
+}
+
 // 安裝模式不代表 Host 已註冊；本機與站台使用同一個配對伺服器在線查詢。
 func (s *server) serveLocalPresence(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	service := s.preloginState()
 	target := localPresenceTarget(s.info["room"], s.options.Signal, service)
 	s.mu.Unlock()
-	result := struct {
-		Room string `json:"room"`
-		presence
-	}{Room: target.Room}
+	result := localPresence{Room: target.Room}
 	if target.Room != "" {
 		result.presence = queryPresence(r.Context(), []Site{target})[target.ID]
 	}
@@ -122,6 +124,23 @@ func localPresenceTarget(room, signal string, service prelogin.State) Site {
 		room = service.Room // 缺少服務 ID 時不能拿普通使用者 ID 假裝服務可用。
 	}
 	return Site{ID: "host", Room: room, Signal: signal}
+}
+
+// presence 同時查詢各站台與本機的上線狀態，使用同一個伺服器時只需要一次要求。
+func (s *server) presence(ctx context.Context) map[string]any {
+	const local = "\x00local" // 不會與站台的 ID 相同。
+	s.mu.Lock()
+	target := localPresenceTarget(s.info["room"], s.options.Signal, s.preloginState())
+	sites := append([]Site(nil), s.library.Sites...)
+	s.mu.Unlock()
+	target.ID = local
+	if target.Room != "" {
+		sites = append(sites, target)
+	}
+	states := queryPresence(ctx, sites)
+	own := localPresence{Room: target.Room, presence: states[local]}
+	delete(states, local)
+	return map[string]any{"sites": states, "local": own}
 }
 
 func (s *server) servePresence(w http.ResponseWriter, r *http.Request) {

@@ -314,6 +314,11 @@ type MetalDisplayLinkUpdate struct {
 	objc.ID
 }
 
+// MetalDisplayLinkDrawable 包裝由系統端取得的 drawable（YourDesk）。
+func MetalDisplayLinkDrawable(drawable objc.ID) MetalDrawable {
+	return MetalDrawable{drawable}
+}
+
 // Drawable returns the Metal drawable your app uses to render the next frame.
 //
 // https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/update/drawable?language=objc

@@ -56,7 +56,7 @@ public final class VideoDecoderDeviceTest {
       SystemClock.sleep(10);
       // The production caller responds to needsKeyframe() with a new IDR. Emulate that
       // handshake for initial input starvation and bounded fallback to another candidate.
-      rendered = decoder.needsKeyframe() ? decoder.queue(frame, surface) : decoder.drainOutput();
+      rendered = decoder.needsKeyframe() ? decoder.queue(frame, surface) : decoder.drainOutput(0);
     }
     assertTrue("Real decoder must render the fixture; backend=" + decoder.backend()
         + ", failed codec=" + decoder.failedWireCodec(), rendered > 0);

@@ -11,7 +11,7 @@ import (
 )
 
 func TestPacketProbeIntegrityAndGate(t *testing.T) {
-	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
+	useLogDir(t)
 	data := bytes.Repeat([]byte{37}, 4096)
 	raw, _ := json.Marshal(probePayload{data, probeHash(data)})
 	if _, err := answerProbe(raw); err == nil {
@@ -42,7 +42,7 @@ func TestPacketProbeIntegrityAndGate(t *testing.T) {
 
 // 真正經過本機 ICE／DTLS／SCTP／DataChannel，驗證分片後的雙向資料。
 func TestPacketProbeWebRTCSmoke(t *testing.T) {
-	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
+	useLogDir(t)
 	if err := authlog.SetDebug(true); err != nil {
 		t.Fatal(err)
 	}

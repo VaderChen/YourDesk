@@ -11,6 +11,7 @@ import (
 
 	"github.com/pion/transport/v4"
 	"github.com/pion/transport/v4/stdnet"
+	"github.com/pion/transport/v4/vnet"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -121,7 +122,7 @@ func (c *interruptibleUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 // 使用真正的 ICE／DTLS／SCTP，縮短 ICE 時序以測試斷網後的自動恢復。
 func TestIdleConnectionRecoversTemporaryNetworkLoss(t *testing.T) {
-	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
+	useLogDir(t)
 	create := func() (*Peer, *interruptibleNet) {
 		n, err := stdnet.NewNet()
 		if err != nil {
@@ -225,5 +226,68 @@ func TestIdleConnectionRecoversTemporaryNetworkLoss(t *testing.T) {
 	case <-b.Done():
 	case <-time.After(6 * time.Second):
 		t.Fatal("持續失聯未結束")
+	}
+}
+
+// 被控端定期詢問時，檢視端不再另外往返；資料無法往返時仍會結束，只有一個方向中斷時也一樣。
+func TestViewerListensInsteadOfAsking(t *testing.T) {
+	for _, blocked := range []string{"兩個方向", "往檢視端", "往被控端"} {
+		synctest.Test(t, func(t *testing.T) {
+			var cut atomic.Bool
+			var host, viewer *Peer
+			hostPC, viewerPC, exchange := vnetPair(t, nil, func(_ time.Duration, c vnet.Chunk) bool {
+				b := c.UserData()
+				toViewer := c.DestinationAddr().(*net.UDPAddr).IP.String() == "10.0.0.2"
+				if !cut.Load() || len(b) == 0 || b[0] < 4 {
+					return true
+				}
+				select { // 函式庫收到結束通知後會持有鎖等候計時器，虛擬時間因此停住；不送達。
+				case <-host.Done():
+					return false
+				case <-viewer.Done():
+					return false
+				default:
+					return blocked == "往檢視端" && !toViewer || blocked == "往被控端" && toViewer
+				}
+			})
+			host = &Peer{pc: hostPC, done: make(chan struct{}), opened: make(chan struct{})}
+			viewer = &Peer{pc: viewerPC, done: make(chan struct{}), opened: make(chan struct{}), heard: &peerHeard{}}
+			defer host.markClosed()
+			defer viewer.markClosed()
+			host.bindConnectionStates(hostPC)
+			viewer.bindConnectionStates(viewerPC)
+			viewerPC.OnDataChannel(func(dc *webrtc.DataChannel) { viewer.bindControl(dc, nil) })
+			control, err := hostPC.CreateDataChannel(ControlChannel, &webrtc.DataChannelInit{Ordered: boolPtr(true)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			host.bindControl(control, nil)
+			exchange()
+			time.Sleep(time.Minute)
+			asked := func(p *Peer) uint64 {
+				p.commands.mu.Lock()
+				defer p.commands.mu.Unlock()
+				return p.commands.sequence
+			}
+			if h, v := asked(host), asked(viewer); h < 10 || v != 0 {
+				t.Fatalf("一分鐘內被控端詢問 %d 次、檢視端 %d 次", h, v)
+			}
+			cut.Store(true)
+			start := time.Now()
+			if blocked == "兩個方向" {
+				<-host.Done()
+				<-viewer.Done()
+			} else { // 先結束的一端在正式連線中會通知另一端。
+				select {
+				case <-host.Done():
+				case <-viewer.Done():
+				}
+			}
+			if elapsed := time.Since(start); elapsed < 30*time.Second || elapsed > 60*time.Second {
+				t.Fatalf("%s中斷，%v 後才結束：%s / %s", blocked, elapsed, host.DisconnectReason(), viewer.DisconnectReason())
+			} else {
+				t.Logf("%s中斷，%v 後結束", blocked, elapsed)
+			}
+		})
 	}
 }

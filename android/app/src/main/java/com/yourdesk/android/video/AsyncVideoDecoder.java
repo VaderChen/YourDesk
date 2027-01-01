@@ -13,9 +13,12 @@ import java.util.ArrayList;
 public final class AsyncVideoDecoder implements AutoCloseable {
   interface Engine extends AutoCloseable {
     int queue(EncodedVideoFrame frame, Surface surface);
-    int drainOutput();
+    /** 最多等 waitUs 微秒取得第一張輸出。 */
+    int drainOutput(long waitUs);
     boolean needsKeyframe();
     boolean isStarted();
+    /** 是否還有輸出可等。 */
+    default boolean hasPendingOutput() { return true; }
     int failedWireCodec();
     String backend();
     default void recover() { reset(); }
@@ -27,9 +30,10 @@ public final class AsyncVideoDecoder implements AutoCloseable {
   private static final class NativeEngine implements Engine {
     private final MediaCodecVideoDecoder decoder = new MediaCodecVideoDecoder();
     public int queue(EncodedVideoFrame frame, Surface surface) { return decoder.queue(frame, surface); }
-    public int drainOutput() { return decoder.drainOutput(); }
+    public int drainOutput(long waitUs) { return decoder.drainOutput(waitUs); }
     public boolean needsKeyframe() { return decoder.needsKeyframe(); }
     public boolean isStarted() { return decoder.isStarted(); }
+    public boolean hasPendingOutput() { return decoder.hasPendingOutput(); }
     public int failedWireCodec() { return decoder.failedWireCodec(); }
     public String backend() { return decoder.backend(); }
     public void recover() { decoder.recover(); }
@@ -54,8 +58,10 @@ public final class AsyncVideoDecoder implements AutoCloseable {
   private boolean finished;
   private boolean closed, retired, resetRequested, sessionResetRequested, active;
   private boolean recoveryOnly;
-  private boolean acceptingDelta, awaitingKeyframe = true, started, failurePending;
-  private long generation, session, callStarted, drops;
+  private boolean acceptingDelta, awaitingKeyframe = true, started, failurePending, pendingOutput;
+  private static final long CATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(24);
+  private static final long DRAIN_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+  private long generation, session, callStarted, lastWork, drops;
   private int rendered, failedMask, currentCodec;
   private String backend = "";
   private final boolean[] warmed = new boolean[3];
@@ -72,7 +78,8 @@ public final class AsyncVideoDecoder implements AutoCloseable {
   AsyncVideoDecoder(Factory factory, long timeoutNanos, AtomicBoolean stalled) {
     this.timeoutNanos = timeoutNanos; this.stalled = stalled;
     if (stalled.get()) { retired = finished = true; failedMask = VIDEO_MASK; watchdog = null; return; }
-    watchdog = WATCHDOG.scheduleWithFixedDelay(this::checkTimeout, 50, 50, TimeUnit.MILLISECONDS);
+    long interval = Math.max(TimeUnit.MILLISECONDS.toNanos(10), timeoutNanos / 10);
+    watchdog = WATCHDOG.scheduleWithFixedDelay(this::checkTimeout, interval, interval, TimeUnit.NANOSECONDS);
     Thread worker = new Thread(() -> run(factory), "YourDesk-video-decoder");
     worker.setDaemon(true); worker.start();
   }
@@ -82,7 +89,7 @@ public final class AsyncVideoDecoder implements AutoCloseable {
     synchronized (lock) {
       if (frame == null || frame.codec < 1 || frame.codec > 2 || surface == null) return -1;
       if (closed || retired || (failedMask & (1 << frame.codec)) != 0) return -1;
-      if (jobs.size() >= (active ? 1 : 2)) {
+      if (!hasRoomLocked()) {
         drops++;
         recoverLocked();
       }
@@ -93,6 +100,9 @@ public final class AsyncVideoDecoder implements AutoCloseable {
       return 0;
     }
   }
+  /** 沒有空位時影格應留在接收佇列：網路成批送達時只是稍後解碼，交進來反而會丟掉整條相依鏈。 */
+  public boolean hasRoom() { synchronized (lock) { return hasRoomLocked(); } }
+  private boolean hasRoomLocked() { return jobs.size() < (active ? 1 : 2); }
   public int drainOutput() {
     synchronized (lock) {
       if (failurePending) { failurePending = false; return -1; }
@@ -108,7 +118,7 @@ public final class AsyncVideoDecoder implements AutoCloseable {
   public void recover() { synchronized (lock) { recoverLocked(); } }
   public void reset() { synchronized (lock) { resetLocked(false); } }
   public void resetSession() { synchronized (lock) { resetLocked(true); } }
-  /** TextureView 回傳 false 後，延後至原生 renderer 停止才釋放 SurfaceTexture。 */
+  /** 重設解碼器，不再使用目前的 Surface 後呼叫 release；驅動卡住時要等它返回。 */
   public void resetAfter(Runnable release) {
     synchronized (lock) {
       if (finished) { RELEASES.execute(release); return; }
@@ -165,11 +175,15 @@ public final class AsyncVideoDecoder implements AutoCloseable {
       for (;;) {
         Job job;
         boolean reset, newSession, recover;
-        long epoch, sessionEpoch;
+        long epoch, sessionEpoch, waitUs = 0;
         synchronized (lock) {
           if (closed || retired) break;
           if (jobs.isEmpty() && !resetRequested) {
-            lock.wait(started ? 16 : 0);
+            // 解碼器不會主動通知輸出完成；停止送入影格後仍取不到輸出，就等下一張影格，不在靜止畫面上輪詢。
+            long idle = System.nanoTime() - lastWork;
+            // 剛送入的影格多半即將完成，直接等解碼器；超過這段時間才改為隔一陣子詢問。
+            if (started && pendingOutput && idle < CATCH_NANOS) waitUs = MediaCodecVideoDecoder.OUTPUT_WAIT_US;
+            else lock.wait(started && pendingOutput && idle < DRAIN_NANOS ? 16 : 0);
             if (closed || retired) break;
           }
           reset = resetRequested; newSession = sessionResetRequested;
@@ -179,9 +193,10 @@ public final class AsyncVideoDecoder implements AutoCloseable {
           job = reset ? null : jobs.pollFirst();
           epoch = generation; sessionEpoch = session;
           active = true; callStarted = System.nanoTime();
+          if (job != null) lastWork = callStarted;
         }
         int count = 0;
-        boolean needKeyframe = true, running = false;
+        boolean needKeyframe = true, running = false, more = false;
         int failed = 0;
         String name = "";
         long cost;
@@ -191,8 +206,8 @@ public final class AsyncVideoDecoder implements AutoCloseable {
             if (!recover) releaseSurfaces(false);
           }
           else if (job != null) count = engine.queue(job.frame, job.surface);
-          else count = engine.drainOutput();
-          needKeyframe = engine.needsKeyframe(); running = engine.isStarted();
+          else count = engine.drainOutput(waitUs);
+          needKeyframe = engine.needsKeyframe(); running = engine.isStarted(); more = engine.hasPendingOutput();
           failed = engine.failedWireCodec(); name = engine.backend();
         } catch (RuntimeException | LinkageError e) {
           count = -1;
@@ -206,7 +221,8 @@ public final class AsyncVideoDecoder implements AutoCloseable {
           if (job != null) currentCodec = job.frame.codec;
           if (failed > 0 && failed <= 2) failedMask |= 1 << failed;
           if (count < 0) failurePending = true; else rendered += count;
-          awaitingKeyframe = needKeyframe; started = running; backend = name;
+          if (count > 0) lastWork = System.nanoTime();
+          awaitingKeyframe = needKeyframe; started = running; pendingOutput = more; backend = name;
         }
       }
     } catch (InterruptedException e) {

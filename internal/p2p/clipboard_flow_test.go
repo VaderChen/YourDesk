@@ -14,7 +14,7 @@ import (
 
 func clipboardTestPeers(t testing.TB, handle func(Control)) (*Peer, *Peer) {
 	t.Helper()
-	t.Setenv("YOURDESK_AUTH_LOG_DIR", t.TempDir())
+	useLogDir(t)
 	makePeer := func() *Peer {
 		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 		if err != nil {

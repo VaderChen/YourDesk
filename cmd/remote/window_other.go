@@ -17,7 +17,7 @@ func nativeSetTitlebarMode(int) {}
 func nativeSetDisplays(int, int, bool) {}
 func nativeCloseTitlebar()             {}
 
-func nativeSetTraffic(float64, float64, float64, bool) {}
+func nativeSetTraffic(float64, float64, float64) {}
 
 func nativeSetQuality(int) {}
 

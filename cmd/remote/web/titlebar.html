@@ -88,6 +88,16 @@ function positionDisplayButtons(){
  updateInteractiveRects();
 }
 window.addEventListener('resize',positionDisplayButtons);
+// 任何項目的尺寸改變（載入字型、切換按鈕、更改標題）都可能移動其他項目。
+const layoutObserver=new ResizeObserver(positionDisplayButtons);
+document.querySelectorAll('header>*').forEach(element=>layoutObserver.observe(element));
+const write=(element,value)=>{if(element.textContent!==value)element.textContent=value;};
+window.setTitlebarTraffic=(tx,rx,fps)=>{
+ write(document.getElementById('viewer-fps'),String(Math.round(Number.isFinite(fps)?Math.max(0,fps):0)));
+ write(document.getElementById('traffic-tx'),formatRate(tx));
+ write(document.getElementById('traffic-rx'),formatRate(rx));
+};
+let shownDetails='';
 window.cropConfirmationDocument=()=>{
  const escape=text=>{const node=document.createElement('span');node.textContent=t(text);return node.innerHTML};
  return `<!doctype html><meta charset="utf-8"><style>:root{color-scheme:light dark}body{font:14px -apple-system,Segoe UI,sans-serif;padding:22px;margin:0;background:Canvas;color:CanvasText}h2{font-size:17px;margin:0 0 14px}p{line-height:1.6;margin:0}.buttons{display:flex;justify-content:flex-end;gap:10px;margin-top:22px}button{font:inherit;border:1px solid #8886;border-radius:7px;padding:8px 18px;background:ButtonFace;color:ButtonText}button:focus-visible{outline:2px solid #216b50}[data-confirm="16"]{background:#216b50;color:white}</style><body><h2>${escape('復原全畫面串流？')}</h2><p>${escape('復原後將取消目前的裁切區域，恢復串流整個螢幕。')}</p><div class="buttons"><button data-confirm="17" autofocus>${escape('取消')}</button><button data-confirm="16">${escape('復原')}</button></div><script>new ResizeObserver(()=>window.webkit.messageHandlers.titlebar.postMessage({cropHeight:Math.ceil(document.body.getBoundingClientRect().height)})).observe(document.body);document.querySelectorAll('[data-confirm]').forEach(b=>b.onclick=()=>window.webkit.messageHandlers.titlebar.postMessage(Number(b.dataset.confirm)));document.onkeydown=e=>{if(e.key==='Escape')window.webkit.messageHandlers.titlebar.postMessage(17)};<\/script></body>`;
@@ -115,6 +125,11 @@ window.systemShortcutDocument=request=>{
  doc.body.append(script);return '<!doctype html>'+doc.documentElement.outerHTML;
 };
 window.setTitlebarState=state=>{
+ // 連線期間每 0.5 秒更新一次，多半只有流量改變；其餘內容相同時不改寫，否則整個標題列每次都要重算與重繪。
+ const {tx,rx,fps,...details}=state,key=JSON.stringify(details);
+ window.setTitlebarTraffic(tx,rx,fps);
+ if(key===shownDetails)return;
+ shownDetails=key;
  const hidden=state.hideHints===true;if(hidden&&!hideHints)hideTip();hideHints=hidden;
  const crop=document.getElementById("crop");
  crop.classList.toggle("active",state.crop>0);crop.disabled=state.crop===2;crop.setAttribute("aria-pressed",String(state.crop>0));
@@ -171,9 +186,6 @@ window.setTitlebarState=state=>{
  status.dataset.tip=statusTip;status.setAttribute('aria-label',statusTip);
  const fpsBox=document.getElementById('viewer-fps').parentElement;
  fpsBox.classList.toggle('enhancement-active',info.active===true);
- document.getElementById('viewer-fps').textContent=String(Math.round(Number.isFinite(state.fps)?Math.max(0,state.fps):0));
- document.getElementById('traffic-tx').textContent=formatRate(state.tx);
- document.getElementById('traffic-rx').textContent=formatRate(state.rx);
  const title=document.getElementById('title'),titleText=String(state.title||'');
  const idMatch=/YD-(?:[A-Z0-9]+-)*[A-Z0-9]+/i.exec(titleText);
  if(idMatch){

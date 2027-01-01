@@ -21,7 +21,14 @@ type displayState struct {
 
 func (v *Viewer) resetDisplaysLocked() { v.displays = displayState{Current: -1, Requested: -1} }
 
-func (v *Viewer) receiveDisplaysLocked(c p2p.Control) {
+// receiveDisplaysLocked 回報狀態是否改變；Host 會定期重送相同內容，不需要通知讀取端。
+func (v *Viewer) receiveDisplaysLocked(c p2p.Control) bool {
+	before := v.displays
+	v.applyDisplaysLocked(c)
+	return v.displays != before
+}
+
+func (v *Viewer) applyDisplaysLocked(c p2p.Control) {
 	if c.Display == nil || c.DisplayCount < 0 || c.DisplayCount > 64 ||
 		(c.DisplayCount > 0 && (*c.Display < 0 || *c.Display >= c.DisplayCount)) {
 		return

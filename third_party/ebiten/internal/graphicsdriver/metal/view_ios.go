@@ -87,3 +87,6 @@ func (v *view) initializeOS() error {
 	// Do nothing.
 	return nil
 }
+
+// displayLinkDrawables 只用於 macOS（YourDesk）。
+type displayLinkDrawables struct{}

@@ -51,13 +51,19 @@ func (v *Viewer) ConfigureAudio(enabled bool, codec, profile string, generation 
 	}{enabled, codec, profile, generation})
 }
 
-// ReadAudioPacket 不阻塞。每包包含 YDA1 世代與序號，由原生播放端再次驗證。
-func (v *Viewer) ReadAudioPacket() []byte {
+// AudioListener 由接收聲音的執行緒呼叫，實作只能放入佇列，不能等待播放或回呼 Viewer。
+// 每包包含 YDA1 世代與序號，由原生播放端再次驗證；返回後核心會重用 packet。
+type AudioListener interface{ AudioReady(packet []byte) }
+
+// SetAudioListener 設定播放端；沒有播放端時封包直接略過，避免補播陳舊聲音。
+func (v *Viewer) SetAudioListener(l AudioListener) { v.mu.Lock(); v.audioListener = l; v.mu.Unlock() }
+
+func (v *Viewer) deliverAudio(packet []byte, generation uint64) {
 	v.mu.Lock()
-	p := v.peer
+	l := v.audioListener
+	current := v.generation == generation
 	v.mu.Unlock()
-	if p == nil || !p.Connected() {
-		return nil
+	if current && l != nil {
+		l.AudioReady(packet)
 	}
-	return p.ReadAudioPacket()
 }

@@ -58,7 +58,10 @@ function bindDeviceIDInput(input) {
 }
 document.querySelectorAll('#quick-room, #site-form input[name="room"]').forEach(bindDeviceIDInput);
 
-const token = location.hash.slice(1) || sessionStorage.getItem('yourdesk-token') || '';
+// 視窗隱藏期間頁面可能已被釋放，rest 是當時由 yourdeskRest 留下的內容。
+const [address, rest] = location.hash.slice(1).split('&rest=');
+const rested = rest ? JSON.parse(decodeURIComponent(rest)) : null;
+const token = address || sessionStorage.getItem('yourdesk-token') || '';
 if (location.hash) {
   sessionStorage.setItem('yourdesk-token', token);
   history.replaceState(null, '', location.pathname);
@@ -109,7 +112,9 @@ let checkingPresence = false;
 let connectionWait = null;
 let pendingDiagnosticSite = null;
 let lastStatePoll = 0;
-let statePolling = false;
+// 等候本機服務通知變更。version 是畫面目前呈現的版本，空白表示須重新取得。
+const stateWatch = { path: 'state', version: '' };
+const presenceWatch = { path: 'presence/watch', version: '' };
 let lastNotice = '';
 // 定期輪詢會重複呈現相同內容；內容不變時不改寫，避免清掉使用者選取的文字。
 const setText = (element, value) => {
@@ -152,9 +157,37 @@ async function api(path, method = 'GET', body) {
     signal: AbortSignal.timeout(10000)
   });
   const result = await response.json();
+  if (method !== 'GET') resetWatch(stateWatch);
   if (!response.ok) throw new Error(result.error || i18n.t('操作未完成，請稍後重試。'));
   return result;
 }
+// 內容與 version 相同時，要求會停在本機服務直到有變更；期限內沒有變更則不回傳 value。
+async function waitForChange(watch) {
+  const controller = watch.controller = new AbortController();
+  let expired = false; // 服務最久 50 秒會回覆一次。
+  const timer = setTimeout(() => { expired = true; controller.abort(); }, watch.version ? 55000 : 10000);
+  try {
+    const response = await fetch(`/api/${watch.path}?after=${watch.version}`, { headers: { 'X-YourDesk-Token': token }, signal: controller.signal });
+    if (response.status === 204) return {};
+    const value = await response.json();
+    if (controller.signal.aborted) throw new DOMException('', 'AbortError'); // 收完的同時要求重新取得。
+    if (!response.ok) throw new Error(value.error || i18n.t('操作未完成，請稍後重試。'));
+    watch.version = response.headers.get('X-YourDesk-Version') || '';
+    return { value };
+  } catch (error) {
+    throw expired ? new Error('timeout') : error;
+  } finally { clearTimeout(timer); }
+}
+// 直接取得內容或畫面可能需要重新呈現時呼叫，下一次一定會取得完整內容。
+function resetWatch(watch) {
+  watch.version = '';
+  watch.controller?.abort();
+  watch.wake?.();
+}
+const nap = (watch, duration) => new Promise(resolve => {
+  const timer = duration < Infinity ? setTimeout(resolve, duration) : 0;
+  watch.wake = () => { clearTimeout(timer); resolve(); };
+});
 async function action(callback) {
   if (busy) return;
   busy = true;
@@ -176,6 +209,7 @@ function openDialog(id) {
   const dialog = $(id);
   dialog.querySelectorAll('.form-error').forEach(el => { if(el.id){el.hidden=true;el.textContent='';}else el.remove(); });
   dialog.showModal();
+  resetWatch(stateWatch); // 開啟期間維持定期更新。
   // 標題可供鍵盤查看泡泡，但初始焦點應落在實際操作欄位。
   const visible = el => !el.disabled && el.getClientRects().length > 0;
   const initial = [...dialog.querySelectorAll('[autofocus]')].find(visible)
@@ -513,8 +547,11 @@ function connect(site,terminal=false,files=false) {
   });
 }
 
-async function updateRunning() {
-  const latest = await api('state');
+async function updateRunning(latest) {
+  if (!latest) {
+    latest = await api('state');
+    resetWatch(stateWatch);
+  }
   if(!busy && !$('#ui-remote-audio').disabled && typeof latest.preferences?.remoteAudio==='boolean'){
    state.preferences.remoteAudio=latest.preferences.remoteAudio;
    $('#ui-remote-audio').checked=latest.preferences.remoteAudio;
@@ -1047,39 +1084,97 @@ async function initialize() {
     state.library.groups ||= [];
     state.library.sites ||= [];
     selectedGroup=state.preferences?.selectedGroup ?? '*';
+    if (rested) {
+      // 沿用釋放前的連線狀態，期間結束的連線才會照常等待遠端恢復。
+      state.sessions = rested.sessions;
+      ({ lastNotice, lastHostConflict, releaseShown, passwordReminderDismissed } = rested);
+      $('#search').value = rested.search;
+    }
     applyPreferences(state.preferences);
     renderDevice(); renderLibrary(); renderQuick();
+    if (rested) { siteList.scrollTop = rested.siteScroll; $('#groups').scrollTop = rested.groupScroll; }
     // 設定檔損壞時須告知原檔位置，停留較久讓使用者記下。
-    if (state.startupNotices?.length) toast(state.startupNotices.map(i18n.t).join('\n'), true, { duration: 60000 });
+    if (!rested && state.startupNotices?.length) toast(state.startupNotices.map(i18n.t).join('\n'), true, { duration: 60000 });
     // 先讓主畫面完成一次繪製，再決定是否需要顯示背景最佳化提示。
     requestAnimationFrame(() => requestAnimationFrame(() => {
       startupMainReady = true;
       renderStartupOptimization();
     }));
     window.yourdeskInterfaceReady?.();
-    refreshPresence();
   } catch (error) {
     $('#connection-error').textContent = i18n.t(`無法載入介面：${error.message}。請重新執行 runUITest.command。`);
     $('#connection-error').hidden = false;
     return;
   }
-  setInterval(async () => {
-    if (busy || statePolling || (document.hidden && !connectionWait)) return;
-    if (!connectionWait && !startupOptimizationPending() && deepHardwareState?.status!=='running' && Date.now()-lastStatePoll<2500) return;
-    lastStatePoll=Date.now();
-    statePolling=true;
+  watchState();
+  watchPresence();
+}
+// 視窗隱藏一段時間後，原生端會結束這個頁面以釋放記憶體，開啟時重新載入。傳回屆時要還原的內容；
+// 有進行中的工作、提示或輸入時傳回空字串，暫不釋放。
+window.yourdeskRest = () => {
+  const active = !state || busy || connectionWait || siteRecovery.size || streamAutoRun || localUpdateUpload || releaseInProgress() ||
+    startupOptimizationPending() || state.passwordPrompt || deepHardwareState?.status === 'running' ||
+    !$('#notice').hidden || !/^(YD-)?$/.test($('#quick-room').value.trim()) || document.querySelector('dialog[open]');
+  return active ? '' : JSON.stringify({ sessions: state.sessions, lastNotice, lastHostConflict, releaseShown, passwordReminderDismissed,
+    search: $('#search').value, siteScroll: siteList.scrollTop, groupScroll: $('#groups').scrollTop });
+};
+// 閒置時等候變更通知。剛操作過、連線中、有對話框或站台正在恢復時，畫面也會因本機操作或時間而改變，
+// 維持定期更新，由後端狀態校正。
+let lastInput = 0;
+async function watchState() {
+  for (;;) {
+    const urgent = connectionWait || startupOptimizationPending() || deepHardwareState?.status === 'running';
+    const quiet = stateWatch.version && !urgent && Date.now() - lastInput > 30000 && !siteRecovery.size && !document.querySelector('dialog[open]');
+    const wait = document.hidden && !connectionWait ? Infinity : lastStatePoll + (urgent || quiet ? 500 : 2500) - Date.now();
+    if (busy || wait > 0) {
+      await nap(stateWatch, busy ? 500 : wait);
+      continue;
+    }
+    if (!quiet) stateWatch.version = '';
+    lastStatePoll = Date.now();
     try {
-      await updateRunning();
+      const { value } = await waitForChange(stateWatch);
+      if (value) await updateRunning(value);
+      if (busy) stateWatch.version = ''; // 操作進行中略過了部分內容，結束後須重新取得。
       $('#connection-error').hidden = true;
-    } catch {
+    } catch (error) {
+      if (error.name === 'AbortError') continue;
+      stateWatch.version = '';
       // 本機服務失聯時不要留下無限旋轉的 modal；偵測仍由後端自行管理。
       if ($('#startup-optimization-dialog').open) $('#startup-optimization-dialog').close();
       $('#connection-error').textContent = i18n.t('本機 Client UI 服務無法連線，請確認啟動終端仍在執行。');
       $('#connection-error').hidden = false;
       if(connectionWait)failConnection('本機 Client UI 服務無法連線，請確認啟動終端仍在執行。');
-    } finally { statePolling=false; }
-  }, 500);
+    }
+  }
 }
+async function watchPresence() {
+  for (;;) {
+    if (document.hidden) { await nap(presenceWatch, Infinity); continue; }
+    const requestedAt = Date.now();
+    try {
+      const { value } = await waitForChange(presenceWatch);
+      if (presenceWatch.version) {
+        if (value) applyPresence(value.sites, value.local, requestedAt);
+      } else await refreshPresence(); // 沒有版本時無法等候變更，直接查詢。
+    } catch (error) {
+      if (error.name === 'AbortError') continue;
+      presenceWatch.version = '';
+      applyPresence({}, null, requestedAt);
+    }
+    await nap(presenceWatch, requestedAt + (presenceWatch.version ? 500 : 5000) - Date.now());
+  }
+}
+for (const watch of [stateWatch, presenceWatch]) document.addEventListener('visibilitychange', () => {
+  if (document.hidden) watch.controller?.abort();
+  else resetWatch(watch);
+});
+for (const type of ['click', 'keydown', 'change', 'drop']) document.addEventListener(type, () => {
+  lastInput = Date.now();
+  if (stateWatch.version) resetWatch(stateWatch);
+}, true);
+// 對話框會擋住其他提示，關閉後須重新呈現。
+document.addEventListener('close', () => resetWatch(stateWatch), true);
 initialize();
 
 async function checkUpdate(prerelease=false) {
@@ -1167,14 +1262,18 @@ siteList.addEventListener('dragend', () => { clearSiteDrag(); if (state) renderS
 
 async function refreshPresence() {
   if (!state || checkingPresence || document.hidden) return;
+  if (presenceWatch.version) { resetWatch(presenceWatch); return; } // 由等候變更的迴圈立即重新查詢。
   checkingPresence = true;
   const requestedAt=Date.now();
   try {
    const [sites,local]=await Promise.allSettled([api('presence'),api('presence/local')]);
-   sitePresence=sites.status==='fulfilled'?sites.value:{};
-   localPresence=local.status==='fulfilled'?local.value:{room:localPresenceRoom(),online:null};
+   applyPresence(sites.status==='fulfilled'?sites.value:{},local.status==='fulfilled'?local.value:null,requestedAt);
   }
   finally { checkingPresence = false; }
+}
+function applyPresence(sites,local,requestedAt) {
+  sitePresence=sites;
+  localPresence=local||{room:localPresenceRoom(),online:null};
   renderHostStatus();
   for(const [id,recovery] of siteRecovery){
    const site=state.library.sites.find(site=>site.id===id);
@@ -1188,8 +1287,6 @@ async function refreshPresence() {
     applySiteDeviceStatus(icon,site);
   });
 }
-setInterval(refreshPresence, 5000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshPresence(); });
 
 $('#sidebar-add-group').addEventListener('click', () => editGroup());
 const groupMenu = text('div', '', 'group-context-menu');
@@ -1353,6 +1450,7 @@ $('#local-update-file').addEventListener('change',async event=>{
  if(!file.size || file.size>2*1024*1024*1024){toast(i18n.t('更新套件必須介於 1 byte 與 2 GB。'),true);return;}
  const run={id:null,cancelled:false,controller:new AbortController(),preview:{name:file.name,size:file.size,phase:'selected'}};
  localUpdateUpload=run;
+ trackRelease();
  $('#local-update-error').hidden=true;
  openDialog('#local-update-dialog');
  renderRelease(state.updates);
@@ -1417,6 +1515,7 @@ $('#local-update-install').addEventListener('click',async()=>{
 
 function renderRelease(value, manual=false) {
  if (!value) return;
+ trackRelease();
  const localBusy=renderLocalUpdate(value);
  // 更新重點是更新完成後的結果；與版本通知同時存在時，優先顯示更新重點。
  const showingNotes=!!(value.showNotes || value.notesTest);
@@ -1503,13 +1602,21 @@ window.addEventListener('yourdesk-update',async()=>{
  try { const value=await api('updates/state'); if(state){state.updates=value;renderRelease(value);} } catch {}
 });
 
-// 下載期間只輪詢輕量進度 API，不重做 GitHub 更新檢查。
-let releaseProgressPolling=false;
-setInterval(async()=>{
- if(releaseProgressPolling || !state?.updates || !(localUpdateUpload || state.updates.local?.phase==='selected' || state.updates.local?.phase==='uploading' || state.updates.local?.phase==='validating' || state.updates.local?.phase==='installing' || state.updates.downloading || state.updates.opening || state.updates.installAt))return;
- releaseProgressPolling=true;
- try {const value=await api('updates/state');state.updates=value;renderRelease(value);}catch{}finally{releaseProgressPolling=false;}
-},500);
+// 下載、驗證與安裝期間才輪詢輕量進度 API，不重做 GitHub 更新檢查。
+let releaseTimer=0,releaseProgressPolling=false;
+function releaseInProgress(){
+ const updates=state?.updates;
+ return !!updates && !!(localUpdateUpload || ['selected','uploading','validating','installing'].includes(updates.local?.phase) || updates.downloading || updates.opening || updates.installAt);
+}
+function trackRelease(){
+ if(releaseTimer || !releaseInProgress())return;
+ releaseTimer=setInterval(async()=>{
+  if(releaseProgressPolling)return;
+  if(!releaseInProgress()){clearInterval(releaseTimer);releaseTimer=0;return;}
+  releaseProgressPolling=true;
+  try {const value=await api('updates/state');state.updates=value;renderRelease(value);}catch{}finally{releaseProgressPolling=false;}
+ },500);
+}
 
 function refreshSuperResolution(selected) {
  const select=$('#ui-super-resolution');select.replaceChildren();

@@ -36,21 +36,17 @@ func newViewerReconnect(parent context.Context, g *game, url, room string, secre
 		go func() {
 			old := previous
 			var connected *viewerConnection
-			err := retry.Run(ctx, func(attempt context.Context) error {
+			err := retry.Run(ctx, func(ctx context.Context) (*signaling.Client, error) {
 				select {
-				case <-attempt.Done():
-					return attempt.Err()
+				case <-ctx.Done():
+					return nil, ctx.Err()
 				case <-old.done:
 				}
-				sig, err := retry.Dial(attempt, func(ctx context.Context) (*signaling.Client, error) {
-					if address, direct := signaling.DirectAddress(room); direct {
-						return signaling.DialDirect(ctx, address, secret)
-					}
-					return signaling.Dial(ctx, url, room, signaling.RoleViewer, secret)
-				})
-				if err != nil {
-					return err
+				if address, direct := signaling.DirectAddress(room); direct {
+					return signaling.DialDirect(ctx, address, secret)
 				}
+				return signaling.Dial(ctx, url, room, signaling.RoleViewer, secret)
+			}, func(attempt context.Context, sig *signaling.Client) error {
 				next, err := openViewerConnection(ctx, attempt, sig, g, codec, mode, true)
 				if next != nil {
 					old = next

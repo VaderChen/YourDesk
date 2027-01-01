@@ -85,7 +85,17 @@ func runWindow(ctx context.Context, address string, connected <-chan struct{}, u
  },true);`)
 	interfaceReady := make(chan struct{})
 	var readyOnce sync.Once
-	if err := window.Bind("yourdeskInterfaceReady", func() { readyOnce.Do(func() { close(interfaceReady) }) }); err != nil {
+	var selectSite func() // 頁面重新載入後才能送出的站台查詢，只在 UI 執行緒使用。
+	if err := window.Bind("yourdeskInterfaceReady", func() {
+		readyOnce.Do(func() { close(interfaceReady) })
+		window.Dispatch(func() {
+			interfaceLoaded(window.Window(), address)
+			if selectSite != nil {
+				selectSite()
+				selectSite = nil
+			}
+		})
+	}); err != nil {
 		return err
 	}
 	window.Navigate(address)
@@ -138,7 +148,13 @@ func runWindow(ctx context.Context, address string, connected <-chan struct{}, u
 					showUpdateWindow(window.Window())
 					if query != "" {
 						b, _ := json.Marshal(query)
-						window.Eval("window.dispatchEvent(new CustomEvent('yourdesk-siri-site',{detail:" + string(b) + "}))")
+						selectSite = func() {
+							window.Eval("window.dispatchEvent(new CustomEvent('yourdesk-siri-site',{detail:" + string(b) + "}))")
+						}
+						if !interfaceLoading(window.Window()) {
+							selectSite()
+							selectSite = nil
+						}
 					}
 				})
 			case <-updates:

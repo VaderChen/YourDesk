@@ -40,7 +40,6 @@ package metal
 // int ebitengine_DisplayLinkOutputCallback(CVDisplayLinkRef displayLinkRef, CVTimeStamp* inNow, CVTimeStamp* inOutputTime, uint64_t flagsIn, uint64_t* flagsOut, void* displayLinkContext);
 import "C"
 import (
-	"log/slog"
 	"runtime"
 	"runtime/cgo"
 	"time"
@@ -65,46 +64,15 @@ func (v *view) initDisplayLink() error {
 	return nil
 }
 
-var class_EbitengineCAMetalDisplayLinkDelegate objc.Class
-
+// YourDesk：更新通知不經過 Go，見 yourdesk_displaylink_macos.go。
 func (v *view) initCAMetalDisplayLink() error {
-	v.drawableCh = make(chan ca.MetalDrawable)
-	v.drawableDoneCh = make(chan struct{})
-	v.metalDisplayLinkRunLoop = createThreadWithRunLoop()
-
-	c, err := objc.RegisterClass(
-		"EbitengineCAMetalDisplayLinkDelegate",
-		objc.GetClass("NSObject"),
-		[]*objc.Protocol{objc.GetProtocol("CAMetalDisplayLinkDelegate")},
-		nil,
-		[]objc.MethodDef{
-			{
-				Cmd: objc.RegisterName("metalDisplayLink:needsUpdate:"),
-				Fn: func(id objc.ID, cmd objc.SEL, metalDisplayLink objc.ID, needsUpdate objc.ID) {
-					// There is a case where this callback is invoked from the main run loop (#3353).
-					// This is very mysterious, but this causes a deadlock.
-					// As a workaround, return this immediately when the current run loop is the main run loop.
-					if cocoa.NSRunLoop_currentRunLoop() == cocoa.NSRunLoop_mainRunLoop() {
-						slog.Debug("metal: metalDisplayLink:needsUpdate: is unexpectedly called from the main run loop")
-						return
-					}
-					drawable := ca.MetalDisplayLinkUpdate{ID: needsUpdate}.Drawable()
-					if drawable == (ca.MetalDrawable{}) {
-						return
-					}
-					v.drawableCh <- drawable
-					<-v.drawableDoneCh
-				},
-			},
-		},
-	)
+	d, err := newDisplayLinkDrawables()
 	if err != nil {
 		return err
 	}
-	class_EbitengineCAMetalDisplayLinkDelegate = c
-
+	v.drawables = d
+	v.metalDisplayLinkRunLoop = createThreadWithRunLoop()
 	v.createCAMetalDisplayLink()
-
 	return nil
 }
 
@@ -112,7 +80,7 @@ func (v *view) createCAMetalDisplayLink() {
 	ch := make(chan uintptr)
 	v.metalDisplayLinkRunLoop.PerformBlock(objc.NewBlock(func(block objc.Block) {
 		dl := ca.NewMetalDisplayLink(v.ml)
-		dl.SetDelegate(objc.ID(class_EbitengineCAMetalDisplayLinkDelegate).Send(objc.RegisterName("new")))
+		dl.SetDelegate(objc.ID(uintptr(v.drawables.delegate)))
 		dl.AddToRunLoop(v.metalDisplayLinkRunLoop, cocoa.NSDefaultRunLoopMode)
 		dl.SetPaused(false)
 		ch <- uintptr(dl.ID)
@@ -173,21 +141,9 @@ func ebitengine_DisplayLinkOutputCallback(displayLinkRef C.CVDisplayLinkRef, inN
 
 func (v *view) nextDrawable() ca.MetalDrawable {
 	if v.metalDisplayLink != 0 {
-		const wait = 100 * time.Millisecond
-		if v.drawableTimer == nil {
-			v.drawableTimer = time.NewTimer(wait)
-		} else {
-			v.drawableTimer.Reset(wait)
-		}
-		defer v.drawableTimer.Stop()
-		select {
-		case d := <-v.drawableCh:
-			return d
-		case <-v.drawableTimer.C:
-			// This happens when the main thread needs to execute the notification observer callback,
-			// or when the appliation goes to full screen (#3354).
-			return ca.MetalDrawable{}
-		}
+		// A timeout happens when the main thread needs to execute the notification observer callback,
+		// or when the appliation goes to full screen (#3354).
+		return v.drawables.next(100 * time.Millisecond)
 	}
 
 	v.waitForDisplayLinkOutputCallback()
@@ -202,7 +158,7 @@ func (v *view) nextDrawable() ca.MetalDrawable {
 
 func (v *view) finishDrawableUsage() {
 	if v.metalDisplayLink != 0 {
-		v.drawableDoneCh <- struct{}{}
+		v.drawables.done()
 		return
 	}
 }

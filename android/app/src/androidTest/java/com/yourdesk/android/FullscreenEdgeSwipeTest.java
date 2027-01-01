@@ -11,12 +11,10 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.SystemClock;
-import android.util.Base64;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.TextureView;
 import android.webkit.WebView;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -28,7 +26,6 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
-import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -56,7 +53,7 @@ public class FullscreenEdgeSwipeTest {
   private Object originalFrame;
   private Rect originalBounds;
   private int originalBars;
-  private String localFrame;
+  private byte[] localFrame;
 
   @Test public void nativePointerRejectsOutsideAndReentry() throws Exception {
     ui(() -> {
@@ -103,12 +100,10 @@ public class FullscreenEdgeSwipeTest {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     bitmap.compress(Bitmap.CompressFormat.JPEG, 90, bytes);
     bitmap.recycle();
-    localFrame = new JSONObject().put("sequence", 1).put("display", 0)
-        .put("codec", 0).put("width", 1920).put("height", 1080).put("keyframe", true)
-        .put("data", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)).toString();
+    localFrame = TestFrame.packet(1, 0, 0, 1920, 1080, true, bytes.toByteArray());
     ui(() -> {
       setField("inDesktop", true);
-      assertEquals(true, invoke("applyFrameJSON", new Class[]{String.class}, localFrame));
+      assertEquals(true, invoke("applyFrame", new Class[]{byte[].class}, localFrame));
       originalViewer = field("viewer");
       originalFrame = field("composedFrame");
       invoke("showDesktopPage", new Class[]{originalViewer.getClass(), int.class},
@@ -220,7 +215,7 @@ public class FullscreenEdgeSwipeTest {
         && ((WebView) field("web")).getUrl().endsWith("/index.html")));
     ui(() -> {
       setField("inDesktop", true);
-      assertEquals(true, invoke("applyFrameJSON", new Class[]{String.class}, localFrame));
+      assertEquals(true, invoke("applyFrame", new Class[]{byte[].class}, localFrame));
       invoke("showDesktopPage", new Class[]{originalViewer.getClass(), int.class}, field("viewer"), field("generation"));
       return null;
     });
@@ -528,7 +523,6 @@ public class FullscreenEdgeSwipeTest {
       for(int n;(n=stream.read(buffer))!=-1;)bytes.write(buffer,0,n);
       payload=bytes.toByteArray();
     }
-    String data=Base64.encodeToString(payload,Base64.NO_WRAP);
     ui(()->{
       View screen=(View)field("nativeScreen");float cx=screen.getWidth()*.5f,cy=screen.getHeight()*.5f;
       invoke("transformViewport",new Class[]{View.class,float.class,float.class,float.class,float.class,float.class},screen,2f,cx,cy,cx,cy);
@@ -541,13 +535,12 @@ public class FullscreenEdgeSwipeTest {
       return null;
     });
     await("切換影片 Surface 就緒",()->ui(()->field("videoSurface")!=null));
-    JSONObject frame=new JSONObject().put("sequence",2).put("display",0).put("codec",1).put("width",1920).put("height",1080).put("keyframe",true).put("data",data);
-    String old=frame.toString();
-    ui(()->{assertEquals(false,invoke("applyFrameJSON",new Class[]{String.class},old));assertEquals(0,field("viewportDisplay"));return null;});
-    String delta=frame.put("display",1).put("keyframe",false).toString();
-    ui(()->{assertEquals(false,invoke("applyFrameJSON",new Class[]{String.class},delta));assertTrue((boolean)field("displayInputBlocked"));return null;});
-    String keyframe=frame.put("keyframe",true).toString();
-    ui(()->{invoke("applyFrameJSON",new Class[]{String.class},keyframe);return null;});
+    byte[] old=TestFrame.packet(2,0,1,1920,1080,true,payload);
+    ui(()->{assertEquals(false,invoke("applyFrame",new Class[]{byte[].class},old));assertEquals(0,field("viewportDisplay"));return null;});
+    byte[] delta=TestFrame.packet(2,1,1,1920,1080,false,payload);
+    ui(()->{assertEquals(false,invoke("applyFrame",new Class[]{byte[].class},delta));assertTrue((boolean)field("displayInputBlocked"));return null;});
+    byte[] keyframe=TestFrame.packet(2,1,1,1920,1080,true,payload);
+    ui(()->{invoke("applyFrame",new Class[]{byte[].class},keyframe);return null;});
     awaitVideoFrame(EncodedVideoFrame.parse(1,1920,1080,payload,true));
     ui(()->{assertEquals(1,field("viewportDisplay"));assertFalse((boolean)field("displayInputBlocked"));assertEquals(1f,((DesktopViewport)field("desktopViewport")).zoom(),0);return null;});
   }
@@ -579,9 +572,8 @@ public class FullscreenEdgeSwipeTest {
       canvas.drawRect((i % 2) * 400, (i / 2) * 200, (i % 2 + 1) * 400, (i / 2 + 1) * 200, paint);
     }
     ByteArrayOutputStream output = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output); bitmap.recycle();
-    String json = new JSONObject().put("sequence", 2).put("display", 0).put("codec", 0).put("width", 800).put("height", 400)
-        .put("keyframe", true).put("data", Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)).toString();
-    ui(() -> { assertEquals(true, invoke("applyFrameJSON", new Class[]{String.class}, json)); return null; });
+    byte[] frame = TestFrame.packet(2, 0, 0, 800, 400, true, output.toByteArray());
+    ui(() -> { assertEquals(true, invoke("applyFrame", new Class[]{byte[].class}, frame)); return null; });
   }
 
   private float[] jpegPoint(View screen, float x, float y) {

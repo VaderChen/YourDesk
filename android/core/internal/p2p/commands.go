@@ -15,9 +15,11 @@ const CommandVersion = 1
 var ErrCommandUnsupported = errors.New("對端未提供此 P2P 指令")
 
 type CommandCapabilities struct {
-	RelativeTimeout bool     `json:"relativeTimeout,omitempty"`
-	Version         int      `json:"version"`
-	Methods         []string `json:"methods"`
+	RelativeTimeout bool `json:"relativeTimeout,omitempty"`
+	// PathFailover 表示此端會在使用中的路徑中斷時改走另一條。
+	PathFailover bool     `json:"pathFailover,omitempty"`
+	Version      int      `json:"version"`
+	Methods      []string `json:"methods"`
 }
 type CommandRequest struct {
 	TimeoutMS *int64          `json:"timeoutMs,omitempty"`
@@ -61,7 +63,7 @@ func (p *Peer) localCommands() CommandCapabilities {
 		methods = append(methods, name)
 	}
 	sort.Strings(methods)
-	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true}
+	return CommandCapabilities{Version: CommandVersion, Methods: methods, RelativeTimeout: true, PathFailover: p.paths != nil}
 }
 func (p *Peer) announceCommands() {
 	_ = p.SendControl(Control{Type: "command-capabilities", CommandCapabilities: ptrCapabilities(p.localCommands())})
@@ -190,7 +192,7 @@ func (p *Peer) handleCommand(c Control) bool {
 				}
 			}
 			p.commands.mu.Lock()
-			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout}
+			p.commands.remote = CommandCapabilities{Version: v.Version, Methods: append([]string(nil), v.Methods...), RelativeTimeout: v.RelativeTimeout, PathFailover: v.PathFailover}
 			p.commands.mu.Unlock()
 		}
 		return true

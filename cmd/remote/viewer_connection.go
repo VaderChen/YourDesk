@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"reflect"
 	"sync"
 	"time"
 	"yourdesk/internal/clipboard"
@@ -198,6 +199,8 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 		lastFrames := g.presentedFrames.Load()
 		lastRendered := g.renderedFrames.Load()
 		probed := video.DecodeCapabilitiesReady()
+		var announcement p2p.Repeat
+		var announced p2p.VideoCapabilities
 		select {
 		case <-probed:
 			probed = nil // 開頭就會公告完整清單，不必再補一次。
@@ -223,14 +226,16 @@ func openViewerConnection(parent, handshakeCtx context.Context, sig *signaling.C
 				if renderMode {
 					fps = float64(rendered-lastRendered) / elapsed
 				}
-				nativeSetTraffic(tx, rx, fps, renderMode)
+				nativeSetTraffic(tx, rx, fps)
 				lastRendered = rendered
 				nativeSetCodecStatus(decoder.codecStatus())
 				lastFrames = frames
 				lastSent, lastReceived, lastSample = sent, received, now
 			}
-			if capabilities, ok := decodable(); ok {
-				_ = peer.SendControl(capabilities.Control())
+			if capabilities, ok := decodable(); ok && announcement.Due(now, !reflect.DeepEqual(capabilities, announced)) {
+				if peer.SendControl(capabilities.Control()) == nil {
+					announced = capabilities
+				}
 			}
 			select {
 			case <-ctx.Done():

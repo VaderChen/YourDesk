@@ -11,9 +11,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AsyncVideoDecoderHostTest {
   private static final class Engine implements AsyncVideoDecoder.Engine {
     final CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), closed = new CountDownLatch(1);
-    volatile boolean block, started, awaitingKeyframe = true;
+    volatile boolean block, started, awaitingKeyframe = true, pending = true;
     volatile int delayMs;
-    final AtomicInteger calls = new AtomicInteger();
+    final AtomicInteger calls = new AtomicInteger(), drains = new AtomicInteger();
     final AtomicInteger recoveries = new AtomicInteger(), resets = new AtomicInteger();
     volatile Thread owner;
     private void owner() {
@@ -26,9 +26,14 @@ public final class AsyncVideoDecoderHostTest {
       catch (InterruptedException e) { Thread.currentThread().interrupt(); }
       started = true; awaitingKeyframe = false; return 1;
     }
-    public int drainOutput() { owner(); return 0; }
+    public int drainOutput(long waitUs) {
+      owner(); drains.incrementAndGet();
+      try { Thread.sleep(waitUs / 1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+      return 0;
+    }
     public boolean needsKeyframe() { owner(); return awaitingKeyframe; }
     public boolean isStarted() { owner(); return started; }
+    public boolean hasPendingOutput() { owner(); return pending; }
     public int failedWireCodec() { owner(); return 0; }
     public String backend() { owner(); return "替身硬解"; }
     public void recover() { owner(); recoveries.incrementAndGet(); awaitingKeyframe = true; }
@@ -42,7 +47,53 @@ public final class AsyncVideoDecoderHostTest {
     normalOutputAndSessionReset();
     startupOverflowPreservesNativeSession();
     surfaceResetTakesPriorityOverRecovery();
-    System.out.println("AsyncVideoDecoderHostTest PASS：阻塞、期限、雙槽、Surface 所有權、過載與重連（原生引擎替身）");
+    burstWaitsForRoomWithoutLoss();
+    staticScreenStopsPolling();
+    nothingPendingSkipsPolling();
+    System.out.println("AsyncVideoDecoderHostTest PASS：阻塞、期限、雙槽、Surface 所有權、過載、重連、成批影格與靜止畫面（原生引擎替身）");
+  }
+
+  /** 網路成批送達的影格依 hasRoom 交入時，即使解碼較慢也必須一張不漏。 */
+  private static void burstWaitsForRoomWithoutLoss() throws Exception {
+    Engine engine=new Engine();engine.delayMs=3;
+    AsyncVideoDecoder decoder=new AsyncVideoDecoder(()->engine,TimeUnit.SECONDS.toNanos(2),new AtomicBoolean());
+    Surface surface=new Surface();
+    for(int i=0;i<100;i++) {
+      await(decoder::hasRoom,"解碼器沒有釋出位置");
+      decoder.queue(frame(i==0),surface);
+    }
+    await(()->engine.calls.get()==100,"成批影格沒有全部解碼");
+    check(engine.recoveries.get()==0 && engine.resets.get()==0,"有空位才交入仍觸發丟幀恢復");
+    engine.block=true;decoder.queue(frame(false),surface);await(()->engine.calls.get()==101,"未開始原生解碼");
+    decoder.queue(frame(false),surface);
+    check(!decoder.hasRoom(),"處理中加等待中已滿，仍回報有空位");
+    engine.release.countDown();decoder.close();check(engine.closed.await(1,TimeUnit.SECONDS),"關閉未回收原生擁有者");
+  }
+
+  /** 畫面靜止時不再定期喚醒解碼執行緒；下一張影格仍須立即解碼。 */
+  private static void staticScreenStopsPolling() throws Exception {
+    Engine engine=new Engine();
+    AsyncVideoDecoder decoder=new AsyncVideoDecoder(()->engine,TimeUnit.SECONDS.toNanos(2),new AtomicBoolean());
+    decoder.queue(frame(true),new Surface());
+    await(()->engine.drains.get()>3,"送入影格後沒有繼續取得輸出");
+    Thread.sleep(800);
+    int drains=engine.drains.get();
+    Thread.sleep(300);
+    check(engine.drains.get()==drains,"靜止畫面仍持續輪詢解碼器");
+    decoder.queue(frame(false),new Surface());
+    await(()->engine.calls.get()==2 && engine.drains.get()>drains,"靜止後的新影格沒有立即解碼");
+    decoder.close();check(engine.closed.await(1,TimeUnit.SECONDS),"關閉未回收原生擁有者");
+  }
+
+  /** 送入的影格都已輸出時沒有東西可等，不可在影格之間反覆詢問解碼器。 */
+  private static void nothingPendingSkipsPolling() throws Exception {
+    Engine engine=new Engine();engine.pending=false;
+    AsyncVideoDecoder decoder=new AsyncVideoDecoder(()->engine,TimeUnit.SECONDS.toNanos(2),new AtomicBoolean());
+    decoder.queue(frame(true),new Surface());
+    await(decoder::isStarted,"影格沒有解碼");
+    Thread.sleep(200);
+    check(engine.drains.get()==0,"沒有待取的輸出仍詢問解碼器");
+    decoder.close();check(engine.closed.await(1,TimeUnit.SECONDS),"關閉未回收原生擁有者");
   }
 
   private static void surfaceResetTakesPriorityOverRecovery() throws Exception {

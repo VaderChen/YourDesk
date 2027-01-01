@@ -10,7 +10,7 @@ YourDesk 是以 Go 開發的 P2P 遠端桌面，提供內嵌 HTML／JavaScript�
 
 ## 接收恢復與 Android Viewer
 
-桌面版將接收、解碼與恢復要求分開；JPEG 差分基底失效後，必須等完整影格重建，桌面 Host 在一般串流中以 3 FPS 為更新下限。靜止 JPEG 畫面輪流更新一排區塊，每 5 秒仍會傳送完整影格供接收端重建。Control 的開啟、排隊與傳送維持順序，滿載回報錯誤，不丟棄已接受的按鍵事件。詳見[桌面修復與驗證](DEEP-REVIEW-FIXES-2026-09-20.md)；Android 目前交付範圍見[發行說明](ANDROID-RELEASE-2026-10-01.md)。
+桌面版將接收、解碼與恢復要求分開；JPEG 差分基底失效後，必須等完整影格重建，桌面 Host 在一般串流中以 3 FPS 為更新下限，靜止 10 秒後放慢為約 1 FPS。靜止 JPEG 畫面輪流更新一排區塊，每 5 秒仍會傳送完整影格供接收端重建。Control 的開啟、排隊與傳送維持順序，滿載回報錯誤，不丟棄已接受的按鍵事件。詳見[桌面修復與驗證](DEEP-REVIEW-FIXES-2026-09-20.md)；Android 目前交付範圍見[發行說明](ANDROID-RELEASE-2026-10-01.md)。
 
 Android Viewer 位於 `android/`，使用獨立 Go module 與預編譯 AAR，不直接引用桌面 core。接收佇列同時限制 512 張與 32 MiB，溢位清除相依鏈並通知 UI 請求完整影格；JSON／Base64 序列化移到接收鎖外。JPEG 在配置 Bitmap 前檢查真正尺寸；H.264／HEVC 使用 MediaCodec／Surface，重建或缺幀後要求 IDR，候選解碼器耗盡時撤回能力並重新協商。佇列預算不是整個 APP 的記憶體上限，單張 JPEG 仍在 UI thread 解碼。
 
@@ -160,7 +160,7 @@ Client 常駐期間每 **12 小時**檢查 GitHub 最新正式 Release，關閉�
 
 按「下載並自動更新」後，依系統與架構下載 DMG 或 Windows Installer，保留進度、下載路徑及既有大小／SHA-256 驗證。準備成功後，由獨立更新程序回報就緒，APP 才關閉其管理中的 Host、遠端顯示及主介面；更新程序等待退出後安裝並重新啟動。不是背景檢查到新版就立即安裝。
 
-macOS 的 APP 直接啟動 Client，由 `Info.plist` 的 `LSEnvironment` 標示從桌面開啟並套用主介面參數；不可改回先開啟動器再 `exec`，否則選單列圖示不會出現。主視窗持有 Dock 圖示，點擊可叫回主視窗。由主程式開啟的遠端畫面、檔案傳輸及命令列使用 AppKit 的輔助程式模式，各自處理視窗與輸入。
+macOS 的 APP 直接啟動 Client，由 `Info.plist` 的 `LSEnvironment` 標示從桌面開啟並套用主介面參數；不可改回先開啟動器再 `exec`，否則選單列圖示不會出現。主視窗持有 Dock 圖示，點擊可叫回主視窗。主視窗隱藏 5 分鐘後會釋放網頁，叫回時重新載入；頁面新增需要保留的狀態時，須加入 `yourdeskRest`（[說明](CLIENT-UI-IDLE-2026-12-25.md#隱藏後釋放網頁2027-01-01)）。由主程式開啟的遠端畫面、檔案傳輸及命令列使用 AppKit 的輔助程式模式，各自處理視窗與輸入。
 
 macOS 先將 DMG 唯讀掛載，核對 APP 識別及完整簽章，複製到安裝位置旁的暫存目錄；退出後保留舊 APP，再替換整個 bundle，避免覆寫正在執行的二進位。替換或啟動命令失敗時嘗試復原；啟動後還要確認新版持續執行 5 秒，才刪除舊 APP 的備份，否則還原並重新開啟舊版。從開發啟動器、DMG 或 App Translocation 執行時，安裝至 `/Applications/YourDesk.app`；沒有寫入權限時保留 APP 並提示手動安裝，不繞過系統權限。
 

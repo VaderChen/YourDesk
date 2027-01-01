@@ -62,8 +62,8 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 	now := time.Unix(1000, 0)
 	paths := &pathFailover{now: func() time.Time { return now }}
 	inner := &recordingUDP{}
-	conn := newProbeLimitUDP(inner, paths)
-	request, err := stun.Build(stun.TransactionID, stun.BindingRequest)
+	conn := newProbeLimitUDP(newPortSwitcher(inner, nil), paths)
+	request, err := stun.Build(stun.TransactionID, stun.BindingRequest, stun.NewUsername("a:b")) // 送往對端的都有使用者名稱。
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestBackupPathProbesAreSparse(t *testing.T) {
 		t.Fatal("誤擋一般資料")
 	}
 	// 另一個本機 socket 送往相同對端仍是備用路徑。
-	other := newProbeLimitUDP(inner, paths)
+	other := newProbeLimitUDP(newPortSwitcher(inner, nil), paths)
 	other.socket.port = 7
 	other.targets[probeKey(selected.AddrPort())] = probeTarget{answered: true, sent: now}
 	before := inner.sent
@@ -158,39 +158,91 @@ func twoPathPeers(t *testing.T, cut *atomic.Pointer[string]) (host, viewer *Peer
 // filteredPathPeers 的兩端各有兩個位址；drop 決定由 from 送往 to 的封包是否遺失。
 func filteredPathPeers(t *testing.T, drop func(from, to string, packet []byte) bool) (host, viewer *Peer, paths *pathFailover) {
 	t.Helper()
+	return portPathPeers(t, []string{"10.0.0.1", "10.0.0.11"}, []string{"10.0.0.2", "10.0.0.12"}, func(from, to string, packet []byte) bool {
+		from, _, _ = strings.Cut(from, ":")
+		to, _, _ = strings.Cut(to, ":")
+		return drop(from, to, packet)
+	})
+}
+
+// portPathPeers 可指定兩端的位址；drop 的 from 與 to 包括連接埠。
+func portPathPeers(t *testing.T, hostIPs, viewerIPs []string, drop func(from, to string, packet []byte) bool) (host, viewer *Peer, paths *pathFailover) {
+	t.Helper()
+	return delayedPathPeers(t, 10*time.Millisecond, hostIPs, viewerIPs, drop)
+}
+
+// delayedPathPeers 另可指定單程的時間。
+func delayedPathPeers(t *testing.T, delay time.Duration, hostIPs, viewerIPs []string, drop func(from, to string, packet []byte) bool) (host, viewer *Peer, paths *pathFailover) {
+	t.Helper()
+	return pathNetwork{delay: delay, cidr: "10.0.0.0/24", hostIPs: hostIPs, viewerIPs: viewerIPs, drop: drop}.connect(t)
+}
+
+// pathNetwork 描述兩端之間的網路；server 不為空白時另有位址查詢服務，nats 是兩端各自的路由器，可以為 nil。
+type pathNetwork struct {
+	delay              time.Duration
+	cidr               string
+	hostIPs, viewerIPs []string
+	drop               func(from, to string, packet []byte) bool
+	server             string
+	nats               [2]*natNet
+	plain              bool // 檢視端不會自行改道，只由函式庫處理被控端的要求。
+	unaware            bool // 被控端不知道資料是否停滯，只以檢查判斷路徑。
+}
+
+func (network pathNetwork) connect(t *testing.T) (host, viewer *Peer, paths *pathFailover) {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", MinDelay: 10 * time.Millisecond, LoggerFactory: logging.NewDefaultLoggerFactory()})
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: network.cidr, MinDelay: network.delay, LoggerFactory: logging.NewDefaultLoggerFactory()})
 	check(err)
 	peer := func(isHost bool, ips ...string) (*Peer, *pathFailover) {
 		n, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: ips})
 		check(err)
 		check(router.AddNet(n))
 		settings, paths := baseSettings(), newPathFailover()
-		check(paths.apply(&settings, isHost))
-		settings.SetNet(n)
-		if isHost {
-			settings.SetNet(&probeLimitNet{Net: n, paths: paths})
+		follows := isHost || !network.plain
+		if check(paths.apply(&settings, isHost)); !follows {
+			settings.SetICEBindingRequestHandler(nil)
 		}
-		pc, err := newAPI(settings).NewPeerConnection(webrtc.Configuration{})
+		side, configuration := transport.Net(n), webrtc.Configuration{}
+		if network.server != "" {
+			configuration.ICEServers = []webrtc.ICEServer{{URLs: []string{"stun:" + network.server}}}
+		}
+		if nat := network.nats[map[bool]int{true: 0, false: 1}[isHost]]; nat != nil {
+			nat.Net = n
+			side = nat
+		}
+		if isHost {
+			side = &probeLimitNet{Net: side, paths: paths}
+		} else {
+			side = &publicAddressNet{Net: side, state: paths.public}
+		}
+		settings.SetNet(side)
+		pc, err := newAPI(settings).NewPeerConnection(configuration)
 		check(err)
 		p := &Peer{pc: pc, done: make(chan struct{})}
 		p.paths = paths
-		p.watchPath(pc)
+		if follows {
+			p.watchPath(pc)
+		}
+		if isHost && network.unaware {
+			p.stall.notify = nil
+		}
 		p.bindConnectionStates(pc)
 		t.Cleanup(func() { _ = p.Close() })
 		return p, paths
 	}
-	host, paths = peer(true, "10.0.0.1", "10.0.0.11")
-	viewer, _ = peer(false, "10.0.0.2", "10.0.0.12")
+	host, paths = peer(true, network.hostIPs...)
+	viewer, _ = peer(false, network.viewerIPs...)
+	if network.server != "" {
+		serveAddresses(t, router, network.server)
+	}
 	router.AddChunkFilter(func(c vnet.Chunk) bool {
-		from, _, _ := strings.Cut(c.SourceAddr().String(), ":")
-		to, _, _ := strings.Cut(c.DestinationAddr().String(), ":")
-		return !drop(from, to, c.UserData())
+		return network.drop == nil || !network.drop(c.SourceAddr().String(), c.DestinationAddr().String(), c.UserData())
 	})
 	check(router.Start())
 	t.Cleanup(func() { _ = router.Stop() })

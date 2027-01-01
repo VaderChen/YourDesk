@@ -64,7 +64,6 @@ static BOOL titlebarLoaded = NO;
 static NSString *videoCodec=@"", *sourceEncoding=@"", *receiverDecoding=@"unknown";
 static NSDictionary *enhancementStatus;
 static NSDictionary *audioStatus;
-static BOOL renderFPS = NO;
 static double trafficTX = 0, trafficRX = 0, viewerFPS = 0;
 static NSPopover *titlebarTooltip;
 // 僅在 AppKit 主執行緒存取，包含尚未顯示的排程。
@@ -92,16 +91,18 @@ static void ydHideNativeTitlebar(NSWindow *window) {
 }
 
 // 所有 WebKit 與視窗操作都留在 AppKit 主執行緒。
+static NSString *shownTitle;
 static void ydUpdateTitlebar(void) {
     if (!titlebarLoaded || !titlebarWeb.window) return;
-    NSDictionary *state = @{@"title": titlebarWeb.window.title ?: @"YourDesk",
+    [shownTitle release]; shownTitle = [(titlebarWeb.window.title ?: @"YourDesk") copy];
+    NSDictionary *state = @{@"title": shownTitle,
         @"strings": titlebarStrings ?: @{}, @"language": titlebarLanguage,
         @"hideHints": @((BOOL)atomic_load(&titlebarHintsHidden)),
         @"crop":@(cropState), @"cropMessage":cropMessage,
         @"enhancement":enhancementStatus ?: @{},
         @"audio":audioStatus ?: @{},
         @"videoCodec":videoCodec,@"sourceEncoding":sourceEncoding,@"receiverDecoding":receiverDecoding,
-        @"tx": @(trafficTX), @"rx": @(trafficRX), @"fps": @(viewerFPS), @"renderFPS": @(renderFPS),
+        @"tx": @(trafficTX), @"rx": @(trafficRX), @"fps": @(viewerFPS),
         @"mode": @(atomic_load(&titlebarMode)), @"display": @(atomic_load(&displayIndex)),
         @"count": @(atomic_load(&displayCount)), @"pending": @(atomic_load(&displayPending))};
     NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
@@ -420,6 +421,9 @@ void yd_configure_titlebar(const char *html) {
             titlebarControls = controls;
             controls.identifier = @"YourDesk.TitlebarControls";
             controls.translatesAutoresizingMaskIntoConstraints = NO;
+            // WebKit 預設以 GPU 繪製網頁，它的 GPU 程序因此多占約 58 MB。標題列只有文字與按鈕，改由 CPU 繪製，
+            // 外觀相同。這是 WebKit 自行讀取的設定值，只在本程序有效；不認得時沒有作用。
+            [NSUserDefaults.standardUserDefaults registerDefaults:@{@"WebKitDebugAcceleratedDrawingEnabled": @NO}];
             WKWebViewConfiguration *config = [WKWebViewConfiguration new];
             config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
             YDTitlebarBridge *bridge = [YDTitlebarBridge new];
@@ -477,13 +481,17 @@ int yd_fullscreen_requested(void) {
     return atomic_exchange(&fullscreenRequested, false);
 }
 
-void yd_set_traffic(double tx, double rx, double fps, int render) {
+// 每 0.5 秒呼叫；只送出改變的數字，不重送整份狀態與翻譯。
+void yd_set_traffic(double tx, double rx, double fps) {
     dispatch_async(dispatch_get_main_queue(), ^{
         trafficTX = tx;
         trafficRX = rx;
         viewerFPS = fps;
-        renderFPS = render != 0;
-        ydUpdateTitlebar();
+        // 看不到標題列時不必更新，重新顯示時會補上。
+        if (!titlebarLoaded || !titlebarWeb.window || !atomic_load(&titlebarVisible) || !atomic_load(&windowVisible)) return;
+        // 標題由引擎更改，不會另外通知。
+        if (![shownTitle isEqualToString:titlebarWeb.window.title ?: @"YourDesk"]) { ydUpdateTitlebar(); return; }
+        [titlebarWeb evaluateJavaScript:[NSString stringWithFormat:@"window.setTitlebarTraffic(%f,%f,%f)", tx, rx, fps] completionHandler:nil];
     });
 }
 
@@ -593,7 +601,8 @@ static void ydUpdateTitlebarVisibility(void) {
     }
     if (atomic_exchange(&titlebarVisible, show) != show) {
         titlebarControls.hidden = !show;
-        if (!show) [titlebarTooltip close];
+        if (show) ydUpdateTitlebar();
+        else [titlebarTooltip close];
     }
 }
 int yd_titlebar_overlay(void) { return atomic_load(&fullscreenActive); }

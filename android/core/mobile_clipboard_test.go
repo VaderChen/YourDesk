@@ -20,7 +20,9 @@ func TestMobileClipboard(t *testing.T) {
 	if (<-sent).Type != "clipboard-capabilities" {
 		t.Fatal("未交握")
 	}
-	v.receiveStreamControl(p2p.Control{Type: "clipboard-text", Clipboard: []byte("注音")}, 2)
+	if !v.receiveStreamControl(p2p.Control{Type: "clipboard-text", Clipboard: []byte("注音")}, 2) {
+		t.Fatal("收到剪貼簿內容未通知讀取端")
+	}
 	if v.PollClipboardJSON() != `{"text":"注音"}` || v.PollClipboardJSON() != "" {
 		t.Fatal("遠端文字未交付一次")
 	}

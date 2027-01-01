@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -113,7 +114,8 @@ func TestLargeFrameArrivesPromptly(t *testing.T) {
 	const size, limit, frames = 600 * 1024, 12_000_000, 6
 	paced := time.Duration(size * 8 * int(time.Second) / limit)
 	once := func(w []time.Duration, dropped int) bool {
-		return dropped > 0 && w[0] < 3*time.Second && w[1] < paced*11/10 && w[frames-1] < paced*11/10
+		// 通常一張就知道線路負荷不了；剛好很快補齊時看不出來，要再一兩張才恢復平時的速度。
+		return dropped > 0 && slices.Max(w) < 4*time.Second && w[frames-1] < paced*11/10
 	}
 	for name, test := range map[string]struct {
 		delay   time.Duration

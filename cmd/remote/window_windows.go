@@ -59,7 +59,6 @@ type windowsTitlebarState struct {
 	Pending          bool                     `json:"pending"`
 	TX               float64                  `json:"tx"`
 	RX               float64                  `json:"rx"`
-	RenderFPS        bool                     `json:"renderFPS"`
 	FPS              float64                  `json:"fps"`
 	VideoCodec       string                   `json:"videoCodec"`
 	SourceEncoding   string                   `json:"sourceEncoding"`
@@ -312,12 +311,11 @@ func nativeSetDisplays(index, count int, pending bool) {
 	winChrome.state.Pending = pending
 	winChrome.mu.Unlock()
 }
-func nativeSetTraffic(tx, rx, fps float64, render bool) {
+func nativeSetTraffic(tx, rx, fps float64) {
 	winChrome.mu.Lock()
 	winChrome.state.TX = tx
 	winChrome.state.RX = rx
 	winChrome.state.FPS = fps
-	winChrome.state.RenderFPS = render
 	winChrome.mu.Unlock()
 }
 func nativeSetCodecStatus(codec, source, receiver string) {

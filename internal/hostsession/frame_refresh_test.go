@@ -114,3 +114,60 @@ func TestRefreshRecoveryAndErrors(t *testing.T) {
 		}
 	})
 }
+
+// 靜止 10 秒後每秒約補送一次，但不超過 1 秒沒有畫面；有新畫面或要求補送時，立即恢復原本的頻率。
+func TestStillScreenRefreshSlowsDown(t *testing.T) {
+	for _, fps := range []int{3, 5, 20, 60} {
+		t.Run(fmt.Sprintf("%dfps", fps), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := idleFrameRefresh{everyTick: fps == minimumStreamFPS}
+				source := image.NewRGBA(image.Rect(0, 0, 2, 2))
+				fresh := false
+				capture := func() (image.Image, error) {
+					if fresh {
+						fresh = false
+						return source, nil
+					}
+					return nil, desktop.ErrNoNewFrame
+				}
+				jitter := 4 * time.Millisecond // 計時器不會剛好準時。
+				last := false
+				sentAt, longest := time.Now(), time.Duration(0)
+				run := func(ticks int, requested bool) (sent int) {
+					for range ticks {
+						img, refresh, err := r.capture(requested, capture, func() (image.Image, error) { return source, nil })
+						requested, last = false, err == nil && img != nil && refresh
+						if last {
+							sent++
+							longest, sentAt = max(longest, time.Since(sentAt)), time.Now()
+						}
+						jitter = -jitter
+						time.Sleep(time.Second/time.Duration(fps) + jitter)
+					}
+					return sent
+				}
+				check := func(step string, got, low, high int) {
+					t.Helper()
+					if got < low || got > high {
+						t.Fatalf("%s：補送 %d 次，應為 %d～%d 次", step, got, low, high)
+					}
+				}
+				check("剛開始", run(10*fps, false), 28, 31)
+				check("靜止後", run(60*fps, false), 60, 69)
+				for !last { // 剛補送過，下一次原本要等約 1 秒。
+					run(1, false)
+				}
+				fresh = true
+				check("有新畫面", run(fps/2+1, false), 1, 3)
+				check("有新畫面之後", run(9*fps, false), 25, 28)
+				check("再次靜止", run(60*fps, false), 60, 72)
+				check("要求補送", run(fps, true), 3, 4)
+				check("要求補送之後", run(8*fps, false), 22, 25)
+				check("第三次靜止", run(60*fps, false), 60, 72)
+				if longest > 1010*time.Millisecond { // 每秒取樣一次的檢視端會顯示 0 FPS。
+					t.Fatalf("間隔 %v 沒有補送", longest)
+				}
+			})
+		})
+	}
+}

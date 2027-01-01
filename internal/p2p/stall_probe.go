@@ -19,6 +19,9 @@ const (
 	stallRefillInterval = 5 * time.Millisecond
 	// 每次至少重送一個封包。次數足夠後就停止，否則會使傳輸層的尾端探測一直重新計時。
 	stallRefillPiece = 1200
+	// 前面未確認的資料不超過此量時，不足以造成明顯的排隊，可用來量測往返時間。往返時間長時，
+	// 定期的小訊息會彼此重疊，等不到完全沒有未確認資料的時候。
+	stallQuietBytes = 2048
 )
 
 // stallProbe 縮短網路短暫中斷後的等待。中斷期間送出的資料全部遺失，傳送也隨之停止，
@@ -35,17 +38,43 @@ type stallProbe struct {
 	probed     time.Time
 	stalled    bool // 上次檢查時沒有進展。
 	refills    int  // 還要喚醒傳輸層幾次。
+
+	// 停滯時呼叫，stalled 是多久沒有進展；nil 表示不需要。連線建立前設定，之後不變。
+	notify func(stalled time.Duration, now time.Time)
+
+	// 量測中的資料，送出時前面幾乎沒有未確認的資料；timed 為零值表示沒有。
+	timed   time.Time
+	start   uint64
+	pending time.Time // 最後一次看到它仍未確認的時間。
 }
 
-// add 在每次送出需要送達的資料後呼叫。
-func (s *stallProbe) add(size int, now time.Time, check func()) {
+// add 在每次送出需要送達的資料後呼叫，outstanding 是包括這次在內的未確認量。
+func (s *stallProbe) add(size int, outstanding uint64, now time.Time, check func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.timed.IsZero() && outstanding <= uint64(size)+stallQuietBytes {
+		s.timed, s.pending, s.start = now, now, s.sent
+	}
 	s.sent += uint64(size)
 	if !s.armed {
 		s.progressed, s.stalled, s.refills = now, false, 0
 		s.arm(stallProbeInterval, check)
 	}
+}
+
+// confirmed 在量測中的資料開始獲得確認後，傳回往返時間的下限；尚未確認或沒有量測時為 0。
+// 兩次檢查可能相隔 0.1 秒，以前一次仍未確認的時間計算，才不會把線路高估得更遠。
+func (s *stallProbe) confirmed(acked uint64, now time.Time) time.Duration {
+	if s.timed.IsZero() {
+		return 0
+	}
+	if acked <= s.start {
+		s.pending = now
+		return 0
+	}
+	elapsed := s.pending.Sub(s.timed)
+	s.timed = time.Time{}
+	return elapsed
 }
 
 func (s *stallProbe) arm(after time.Duration, check func()) {
@@ -57,38 +86,50 @@ func (s *stallProbe) arm(after time.Duration, check func()) {
 	}
 }
 
-// due 由計時器呼叫，決定是否送出；全部確認後停止計時。
-func (s *stallProbe) due(buffered func() uint64, now time.Time, interval time.Duration, check func()) bool {
+// due 由計時器呼叫，決定是否送出；全部確認後停止計時。量測到往返時間時一併傳回，否則為 0。
+func (s *stallProbe) due(buffered func() uint64, now time.Time, interval time.Duration, check func()) (probe bool, roundTrip time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 送出端先增加未確認量再呼叫 add，並在那裡等待鎖，因此不會在停止計時之後漏掉新的資料。
 	outstanding := buffered()
-	if acked := s.sent - min(s.sent, outstanding); acked != s.acked {
+	acked := s.sent - min(s.sent, outstanding)
+	roundTrip = s.confirmed(acked, now)
+	if acked > s.acked { // 檢查落在送出與 add 之間時會暫時算少，不是進展。
 		s.acked, s.progressed = acked, now
 		if s.stalled {
 			s.stalled, s.refills = false, int(outstanding/stallRefillPiece)+1
 		}
 	}
 	if s.armed = outstanding > 0; !s.armed {
-		return false
+		return false, roundTrip
 	}
 	stalled := now.Sub(s.progressed)
 	if stalled < interval {
 		if s.refills == 0 {
 			s.arm(stallProbeInterval, check)
-			return false
+			return false, roundTrip
 		}
 		s.refills--
 		s.arm(stallRefillInterval, check)
-		return true
+		return true, roundTrip
 	}
 	s.stalled, s.refills = true, 0
 	s.arm(stallWatchInterval, check)
 	if now.Sub(s.probed) < interval {
-		return false
+		return false, roundTrip
 	}
 	s.probed = now
-	return true
+	return true, roundTrip
+}
+
+// idle 傳回多久沒有進展；沒有未確認的資料時為 0。
+func (s *stallProbe) idle(now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.armed {
+		return 0
+	}
+	return now.Sub(s.progressed)
 }
 
 func (p *Peer) checkStall() {
@@ -100,8 +141,15 @@ func (p *Peer) checkStall() {
 	now := time.Now()
 	// 不用傳輸層的平滑往返時間：它把中斷也算進去，而點擊與按鍵的樣本很少，之後很久仍有數秒，等於沒有補送。
 	interval := max(stallProbeInterval, 3*p.networkDelay(now)+stallProbeMargin)
-	if p.stall.due(p.reliableBuffered, now, interval, p.checkStall) {
+	probe, roundTrip := p.stall.due(p.reliableBuffered, now, interval, p.checkStall)
+	p.measured(roundTrip)
+	if probe {
 		p.exposeLoss()
+	}
+	if p.stall.notify != nil {
+		if stalled := p.stall.idle(now); stalled > stallProbeInterval {
+			p.stall.notify(stalled, now)
+		}
 	}
 }
 

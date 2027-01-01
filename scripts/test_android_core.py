@@ -98,6 +98,7 @@ class AndroidArtifactTests(unittest.TestCase):
                 core.verify_native(apk, apk=True)
                 output, errors = io.StringIO(), io.StringIO()
                 with mock.patch("sys.argv", ["android_core.py", "verify-apk", "--apk", str(apk)]), \
+                     mock.patch.object(core.android_apk_classes, "verify") as classes, \
                      mock.patch("sys.stdout", output), mock.patch("sys.stderr", errors):
                     if private:
                         with self.assertRaises(SystemExit) as raised:
@@ -110,8 +111,9 @@ class AndroidArtifactTests(unittest.TestCase):
                     self.assertNotIn("example-builder", errors.getvalue())
                     self.assertNotIn("驗證通過", output.getvalue())
                 else:
-                    self.assertIn("建置路徑驗證通過", output.getvalue())
+                    self.assertIn("以名稱建立的類別驗證通過", output.getvalue())
                     self.assertEqual(errors.getvalue(), "")
+                    classes.assert_called_once_with(apk)
 
     def test_build_checks_privacy_before_replacing_existing_artifact(self):
         for private in (False, True):
@@ -147,10 +149,35 @@ class AndroidArtifactTests(unittest.TestCase):
                         core.verify(aar, manifest, root / "core")
                 bind, options = next(entry for entry in invocations if entry[0][1] == "bind")
                 self.assertIn("-trimpath", bind)
+                self.assertTrue(any(value.startswith("-ldflags=-s -w ") for value in bind))
                 self.assertEqual(options["env"]["GOFLAGS"], "-mod=readonly -trimpath")
                 self.assertIn("-ffile-prefix-map=", options["env"]["CGO_CPPFLAGS"])
                 self.assertFalse(aar.with_name(aar.name + ".bak").exists())
                 self.assertFalse(aar.with_name("." + aar.name + ".lock").exists())
+
+    def test_go_library_with_symbols_is_rejected(self):
+        def with_section(kind):
+            data = bytearray(elf()) + bytes(64)
+            struct.pack_into("<Q", data, 40, len(data) - 64)
+            struct.pack_into("<HH", data, 58, 64, 1)
+            struct.pack_into("<I", data, len(data) - 60, kind)
+            return bytes(data)
+
+        for name, kind, rejected in (("libgojni.so", 2, True), ("libgojni.so", 11, False), ("libother.so", 2, False)):
+            with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "core.aar"
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("jni/arm64-v8a/libgojni.so", elf())
+                    if name != "libgojni.so":
+                        archive.writestr("jni/arm64-v8a/" + name, with_section(kind))
+                if name == "libgojni.so":
+                    with zipfile.ZipFile(path, "w") as archive:
+                        archive.writestr("jni/arm64-v8a/" + name, with_section(kind))
+                if rejected:
+                    with self.assertRaisesRegex(ValueError, "除錯資訊"):
+                        core.verify_native(path)
+                else:
+                    core.verify_native(path)
 
     def test_native_elf_alignment_and_relro(self):
         self.assertIsNone(core.elf_error(elf()))

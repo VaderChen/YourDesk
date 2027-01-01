@@ -1,8 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -31,13 +32,25 @@ func TestFrameQueueWorstCaseBoundedAndRecovers(t *testing.T) {
 		t.Fatal("new keyframe did not restore queue")
 	}
 	for _, seq := range []uint64{100001, 100002} {
-		var frame struct{ Sequence uint64 }
-		if err := json.Unmarshal([]byte(v.ReadFrameJSON()), &frame); err != nil || frame.Sequence != seq {
-			t.Fatalf("sequence=%d err=%v", frame.Sequence, err)
+		if frame := v.ReadFrame(); len(frame) != frameHeaderBytes+1 || binary.BigEndian.Uint64(frame) != seq {
+			t.Fatalf("frame=%x want sequence %d", frame, seq)
 		}
 	}
 	if v.frameBytes != 0 {
 		t.Fatal("dequeue retained byte budget")
+	}
+}
+
+// 與 Android 的 FramePacketTest 使用同一組位元組，兩端格式不同時其中一邊會失敗。
+func TestReadFrameLayout(t *testing.T) {
+	v := NewViewer()
+	if v.ReadFrame() != nil {
+		t.Fatal("empty queue returned a frame")
+	}
+	v.enqueueFrame(p2p.Frame{Sequence: 0x0102030405060708, Display: 2, Width: 1920, Height: 1080, X: 16, Y: 32, Codec: 1, Keyframe: true, JPEG: []byte{0xaa, 0xbb}})
+	want := []byte{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 2, 0, 0, 7, 128, 0, 0, 4, 56, 0, 0, 0, 16, 0, 0, 0, 32, 1, 1, 0xaa, 0xbb}
+	if got := v.ReadFrame(); !bytes.Equal(got, want) {
+		t.Fatalf("frame=%v want %v", got, want)
 	}
 }
 
@@ -107,7 +120,7 @@ func TestConcurrentProducerSlowReaderAndClose(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 200; i++ {
-			_ = v.ReadFrameJSON()
+			_ = v.ReadFrame()
 			_ = v.ConsumeFrameRecoveryRequest()
 		}
 	}()
@@ -247,7 +260,7 @@ func TestSlowConsumerPressureWithoutClosingSession(t *testing.T) {
 				return
 			default:
 			}
-			_ = v.ReadFrameJSON()
+			_ = v.ReadFrame()
 		}
 	}()
 	wg.Wait()
@@ -257,13 +270,13 @@ func TestSlowConsumerPressureWithoutClosingSession(t *testing.T) {
 	}
 }
 
-func BenchmarkReadFrameJSON1MiB(b *testing.B) {
+func BenchmarkReadFrame1MiB(b *testing.B) {
 	v := NewViewer()
 	f := p2p.Frame{Keyframe: true, JPEG: make([]byte, 1<<20)}
 	b.ReportAllocs()
 	b.SetBytes(int64(len(f.JPEG)))
 	for i := 0; i < b.N; i++ {
 		v.enqueueFrame(f)
-		_ = v.ReadFrameJSON()
+		_ = v.ReadFrame()
 	}
 }

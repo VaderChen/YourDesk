@@ -127,7 +127,7 @@ func (s *Sync) run(ctx context.Context, peer link) {
 func (s *Sync) watch(ctx context.Context) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	lastHello := time.Time{}
+	var hello p2p.Repeat
 	lastWarning := time.Time{}
 	for {
 		select {
@@ -136,7 +136,7 @@ func (s *Sync) watch(ctx context.Context) {
 		case <-ticker.C:
 		}
 		s.reapPull()
-		if time.Since(lastHello) > time.Second {
+		if hello.Due(time.Now(), false) {
 			if s.peer.ClipboardReady() && s.clipCtx.Err() == nil {
 				s.nativeMu.Lock()
 				clock := s.order.clock()
@@ -148,7 +148,6 @@ func (s *Sync) watch(ctx context.Context) {
 			if !s.newChannelReady() {
 				_ = s.peer.SendControl(p2p.Control{Type: "clipboard-capabilities"})
 			}
-			lastHello = time.Now()
 		}
 		var err error
 		if s.newChannelReady() {

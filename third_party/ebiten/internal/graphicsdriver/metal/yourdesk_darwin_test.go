@@ -18,6 +18,7 @@ import (
 	_ "github.com/hajimehoshi/ebiten/v2/internal/glfw" // 帶入 Cocoa 與 CoreVideo 的連結設定。
 	"github.com/hajimehoshi/ebiten/v2/internal/graphics"
 	"github.com/hajimehoshi/ebiten/v2/internal/graphicsdriver"
+	"github.com/hajimehoshi/ebiten/v2/internal/graphicsdriver/metal/ca"
 )
 
 // 一個程序只能建立一次。
@@ -459,5 +460,105 @@ func TestImagesAdoptSurfaces(t *testing.T) {
 	}
 	if graphics.OpenSurface(1, 8, 40, nil) != nil {
 		t.Error("貼圖尺寸與影像不同時仍直接採用")
+	}
+}
+
+// fakeDisplayLinkUpdate 是只有 drawable 的假更新；內容由 drawable 決定，可為 0。
+var fakeDisplayLinkUpdate = sync.OnceValues(func() (objc.ID, error) {
+	class, err := objc.RegisterClass("YourDeskFakeDisplayLinkUpdate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{{
+		Cmd: objc.RegisterName("drawable"),
+		Fn:  func(objc.ID, objc.SEL) objc.ID { return objc.ID(fakeDrawable.Load()) },
+	}})
+	return objc.ID(class).Send(objc.RegisterName("new")), err
+})
+
+var fakeDrawable atomic.Uintptr
+
+// offMainThread 在主執行緒以外執行 f：goroutine 也可能排到主執行緒，而主執行緒收到的更新會直接略過。
+func offMainThread(f func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if !objc.Send[bool](objc.ID(objc.GetClass("NSThread")), objc.RegisterName("isMainThread")) {
+		f()
+		return
+	}
+	finished := make(chan struct{})
+	go func() { // 這裡占住主執行緒，新的 goroutine 必定在其他執行緒。
+		defer close(finished)
+		offMainThread(f)
+	}()
+	<-finished
+}
+
+func newTestDrawables(t *testing.T) (d *displayLinkDrawables, update func(drawable objc.ID) <-chan struct{}) {
+	t.Helper()
+	d, err := newDisplayLinkDrawables()
+	if err != nil {
+		t.Skip("這個系統沒有 CAMetalDisplayLink：", err)
+	}
+	fake, err := fakeDisplayLinkUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, func(drawable objc.ID) <-chan struct{} {
+		returned := make(chan struct{})
+		fakeDrawable.Store(uintptr(drawable))
+		go offMainThread(func() {
+			objc.ID(uintptr(d.delegate)).Send(objc.RegisterName("metalDisplayLink:needsUpdate:"), objc.ID(0), fake)
+			close(returned)
+		})
+		return returned
+	}
+}
+
+func TestDisplayLinkWaitsUntilDrawableIsDone(t *testing.T) {
+	d, update := newTestDrawables(t)
+	object := objc.ID(objc.GetClass("NSObject")).Send(objc.RegisterName("new"))
+	for range 200 {
+		returned := update(object)
+		if got := d.next(10 * time.Second); got != ca.MetalDisplayLinkDrawable(object) {
+			t.Fatalf("取得 %v，應為 %v", got, object)
+		}
+		select {
+		case <-returned:
+			t.Fatal("還在使用 drawable，回呼就先結束")
+		default:
+		}
+		d.done()
+		select {
+		case <-returned:
+		case <-time.After(10 * time.Second):
+			t.Fatal("歸還之後回呼沒有結束")
+		}
+	}
+}
+
+func TestDisplayLinkKeepsDrawableAfterTimeout(t *testing.T) {
+	d, update := newTestDrawables(t)
+	if got := d.next(20 * time.Millisecond); got != (ca.MetalDrawable{}) {
+		t.Fatal("沒有更新時不應取得 drawable")
+	}
+	object := objc.ID(objc.GetClass("NSObject")).Send(objc.RegisterName("new"))
+	returned := update(object)
+	time.Sleep(50 * time.Millisecond) // 逾時之後才到達，此時沒有人在等。
+	if got := d.next(10 * time.Second); got != ca.MetalDisplayLinkDrawable(object) {
+		t.Fatal("逾時後到達的 drawable 應留給下一次")
+	}
+	d.done()
+	<-returned
+	if got := d.next(20 * time.Millisecond); got != (ca.MetalDrawable{}) {
+		t.Fatal("同一張 drawable 不應取得兩次")
+	}
+}
+
+func TestDisplayLinkSkipsMissingDrawable(t *testing.T) {
+	d, update := newTestDrawables(t)
+	select {
+	case <-update(0):
+	case <-time.After(10 * time.Second):
+		t.Fatal("系統沒有提供 drawable 時，回呼應直接結束")
+	}
+	if got := d.next(20 * time.Millisecond); got != (ca.MetalDrawable{}) {
+		t.Fatal("沒有 drawable 時不應通知")
 	}
 }

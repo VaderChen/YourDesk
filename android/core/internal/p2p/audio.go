@@ -4,7 +4,7 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// 聲音與畫面分流；只保留最近八包，接收回呼不等待解碼或播放。
+// 聲音與畫面分流；接收回呼不等待解碼或播放。
 func (p *Peer) bindAudio(dc *webrtc.DataChannel) {
 	p.mu.Lock()
 	if p.audio != nil || p.closed {
@@ -14,34 +14,17 @@ func (p *Peer) bindAudio(dc *webrtc.DataChannel) {
 	}
 	p.audio = dc
 	p.mu.Unlock()
-	p.onMessage(dc, func(m webrtc.DataChannelMessage) { p.enqueueAudio(m.Data) })
+	p.onMessage(dc, func(m webrtc.DataChannelMessage) { p.receiveAudio(m.Data) })
 }
 
-func (p *Peer) enqueueAudio(data []byte) {
+// OnAudio 設定收到聲音封包時的處理；由接收執行緒直接呼叫，返回後不可再使用 data。未設定時略過封包。
+func (p *Peer) OnAudio(handle func(data []byte)) { p.audioHandler.Store(&handle) }
+
+func (p *Peer) receiveAudio(data []byte) {
 	if len(data) <= 24 || len(data) > 8192+24 {
 		return
 	}
-	packet := append([]byte(nil), data...)
-	select {
-	case p.audioInbox <- packet:
-		return
-	default:
-	}
-	select {
-	case <-p.audioInbox:
-	default:
-	}
-	select {
-	case p.audioInbox <- packet:
-	default:
-	}
-}
-
-func (p *Peer) ReadAudioPacket() []byte {
-	select {
-	case packet := <-p.audioInbox:
-		return packet
-	default:
-		return nil
+	if handle := p.audioHandler.Load(); handle != nil {
+		(*handle)(data)
 	}
 }

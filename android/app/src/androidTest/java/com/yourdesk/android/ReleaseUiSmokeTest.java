@@ -91,6 +91,46 @@ public class ReleaseUiSmokeTest {
       catch(Exception error){throw new AssertionError(error);}
     });
   }
+  /** 條碼元件以反射載入模型與原生程式，精簡程式碼後要確認真的能辨識；輸入與相機相同，是 YUV 的 Image。 */
+  @Test public void scannerDecodesCameraImage() throws Exception {
+    java.util.List<String> rows = new java.util.ArrayList<>();
+    try (java.io.BufferedReader input = new java.io.BufferedReader(new java.io.InputStreamReader(
+        instrumentation.getContext().getAssets().open("qr.txt"), java.nio.charset.StandardCharsets.UTF_8))) {
+      for (String row; (row = input.readLine()) != null; ) rows.add(row);
+    }
+    final int width = 640, height = 480, cell = 10;
+    final int left = (width - rows.size() * cell) / 2, top = (height - rows.size() * cell) / 2;
+    try (android.media.ImageReader reader = android.media.ImageReader.newInstance(width, height, android.graphics.ImageFormat.YUV_420_888, 1);
+         android.media.ImageWriter writer = android.media.ImageWriter.newInstance(reader.getSurface(), 1)) {
+      android.media.Image picture = writer.dequeueInputImage();
+      android.media.Image.Plane[] planes = picture.getPlanes();
+      for (int plane = 0; plane < 3; plane++) {
+        java.nio.ByteBuffer pixels = planes[plane].getBuffer();
+        int rowStride = planes[plane].getRowStride(), pixelStride = planes[plane].getPixelStride(), step = plane == 0 ? 1 : 2;
+        for (int y = 0; y < height / step; y++) for (int x = 0; x < width / step; x++) {
+          int row = Math.floorDiv(y - top, cell), column = Math.floorDiv(x - left, cell);
+          boolean dark = plane == 0 && row >= 0 && row < rows.size() && column >= 0 && column < rows.size() && rows.get(row).charAt(column) == '#';
+          pixels.put(y * rowStride + x * pixelStride, (byte) (plane > 0 ? 128 : dark ? 20 : 235));
+        }
+      }
+      writer.queueInputImage(picture);
+      android.media.Image received = null;
+      for (long end = SystemClock.uptimeMillis() + 5000; received == null && SystemClock.uptimeMillis() < end; SystemClock.sleep(20)) {
+        received = reader.acquireLatestImage();
+      }
+      assertNotNull("沒有收到測試影像", received);
+      CountDownLatch complete = new CountDownLatch(1);
+      AtomicReference<String> value = new AtomicReference<>();
+      com.google.mlkit.vision.barcode.BarcodeScanner scanner = com.google.mlkit.vision.barcode.BarcodeScanning.getClient();
+      try {
+        scanner.process(com.google.mlkit.vision.common.InputImage.fromMediaImage(received, 0))
+            .addOnSuccessListener(codes -> { if (!codes.isEmpty()) value.set(codes.get(0).getRawValue()); })
+            .addOnCompleteListener(task -> { if (task.getException() != null) value.set(task.getException().toString()); complete.countDown(); });
+        assertTrue("辨識逾時", complete.await(20, TimeUnit.SECONDS));
+      } finally { scanner.close(); received.close(); }
+      assertEquals("yourdesk://fixture/qr-test", value.get());
+    }
+  }
   @Test public void backClosesModalWithoutClosingActivity() throws Exception {
     js("document.getElementById('add').click();");
     instrumentation.runOnMainSync(() -> activity.getOnBackPressedDispatcher().onBackPressed());

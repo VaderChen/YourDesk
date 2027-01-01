@@ -22,7 +22,7 @@ func TestReconnectFailureReason(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			attempts := 0
-			err := retry.Run(t.Context(), func(context.Context) error {
+			err := retry.Run(t.Context(), func(context.Context) (int, error) { return 0, nil }, func(context.Context, int) error {
 				if attempts++; attempts < retry.Attempts {
 					return errors.New("offline")
 				}

@@ -24,6 +24,11 @@ func TestCompareTrial(t *testing.T) {
 		return p
 	}
 	const near, far = 10 * time.Millisecond, 80 * time.Millisecond
+	port := func(rounds string, delay time.Duration) *trialPath {
+		p := path(rounds, delay)
+		p.port = &localPort{}
+		return p
+	}
 	for _, tc := range []struct {
 		name     string
 		selected string
@@ -42,6 +47,10 @@ func TestCompareTrial(t *testing.T) {
 		{"選延遲較短的", "000000", []*trialPath{path("111111", far), path("111111", near)}, 1, false},
 		{"選回覆較多的", "0000000", []*trialPath{path("0111111", near), path("1111111", far)}, 1, false},
 		{"沒有備用路徑", "000000", nil, -1, false},
+		{"更換連接埠", "000", []*trialPath{port("111", near)}, 0, false},
+		{"更換連接埠的差距不足", "00", []*trialPath{port("11", near)}, -1, false},
+		{"差距只夠更換連接埠", "0000", []*trialPath{path("1111", near), port("1110", far)}, 1, false},
+		{"所有連接埠都中斷", "000000", []*trialPath{port("000000", near)}, -1, false},
 	} {
 		better, settled := compareTrial(path(tc.selected, near), tc.backups, len(tc.selected))
 		got := -1
@@ -96,7 +105,7 @@ func TestAnswerAnnouncesPathFailover(t *testing.T) {
 			t.Fatal("沒有連上")
 		}
 	}
-	if selected, _ := host.paths.trial.candidates(); selected == nil {
+	if selected, _, _ := host.paths.trial.candidates(); selected == nil {
 		t.Fatal("無法辨識使用中的路徑")
 	}
 }

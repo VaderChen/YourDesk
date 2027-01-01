@@ -111,6 +111,7 @@ type Peer struct {
 	clipboardWake       [2]chan struct{} // 可能已有空間；等待中的傳送重新檢查。
 	clipboardWriteMu    sync.Mutex
 	livenessOnce        sync.Once
+	heard               *peerHeard // 只有檢視端使用；建立後不變。
 	sentBytes           atomic.Uint64
 	receivedBytes       atomic.Uint64
 	receivedMessages    atomic.Uint64
@@ -367,7 +368,7 @@ func newViewerWithTransport(ctx context.Context, signal *signaling.Client, mode 
 			return nil, err
 		}
 	}
-	p := &Peer{paths: newPathFailover(), done: make(chan struct{}), opened: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
+	p := &Peer{paths: newPathFailover(), heard: &peerHeard{}, done: make(chan struct{}), opened: make(chan struct{}), audioInbox: make(chan []byte, 8), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.filesOnly.Store(filesOnly)
 	// connect 依 offer 建立連線並回覆。第一次以外，準備好回覆後才取代原本的連線。
 	connect := func(offer transportDescription, first bool) error {
@@ -647,6 +648,7 @@ func (p *Peer) bindControl(dc *webrtc.DataChannel, handle func(Control)) {
 		p.openOnce.Do(func() { close(p.opened) })
 	})
 	p.onMessage(dc, func(m webrtc.DataChannelMessage) {
+		p.heard.note(time.Now())
 		if c, err := receiveControl(m.Data); err == nil && !p.handleCommand(c) && handle != nil {
 			p.dispatchControl(c, handle)
 		}
@@ -692,7 +694,7 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 	audio := dc.Label() == AudioChannel
 	p.tail.sent(audio, now, p.tailProbeDelay(now), p.sendTailProbe)
 	if !audio {
-		p.stall.add(len(data), now, p.checkStall)
+		p.stall.add(len(data), p.reliableBuffered(), now, p.checkStall)
 	}
 	return nil
 }

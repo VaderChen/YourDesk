@@ -556,8 +556,11 @@ func (g *game) drawFrame(screen viewerCanvas) {
 
 // exitWhenAsked 在介面要求結束時先通知被控端再退出，不經繪圖迴圈：視窗可能正縮到 Dock、
 // 尚未開啟或等待重連。介面在 2 秒後會強制終止。
-func (g *game) exitWhenAsked(quit <-chan struct{}) {
-	<-quit
+func (g *game) exitWhenAsked(ctx context.Context, quit <-chan struct{}) {
+	select {
+	case <-quit:
+	case <-ctx.Done(): // 系統的結束訊號只會關閉連線，視窗會留在斷線畫面；自動重新連線時則一直停在重連中。
+	}
 	// 與通知被控端同時進行；兩者依序執行，最壞會超過介面的時限而來不及卸載。
 	go clipboard.ReleaseOffers()
 	g.mu.RLock()
@@ -718,7 +721,7 @@ func main() {
 	g.clipboard = connection.clipboard
 	g.mu.Unlock()
 	close(connected)
-	go g.exitWhenAsked(passwords.Quit)
+	go g.exitWhenAsked(ctx, passwords.Quit)
 	parentlink.Emit("authenticated", "")
 	defer func() {
 		g.mu.RLock()

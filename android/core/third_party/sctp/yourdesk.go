@@ -24,6 +24,8 @@ const (
 	// 這麼久沒有再遺失重送的資料，視窗就回到下限。上游只在有資料等候視窗時才放大它；之後若只送出少量資料，
 	// 會一直停在低點，下次中斷時就沒有餘裕送出探測。
 	relievedTime = time.Second
+	// 久未收到確認時，每隔這段時間可以有一個封包超出視窗。
+	probeInterval = 50 * time.Millisecond
 )
 
 type lossRecovery struct {
@@ -36,6 +38,7 @@ type lossRecovery struct {
 	resumed         time.Time // 最近一次久未收到確認之後，再度收到的時間。
 	sacked          []sackedChunk
 	held            time.Time // 收到第一個尚未回報的封包的時間。
+	probed          time.Time // 上次超出視窗送出探測的時間。
 }
 
 // sackedChunk 是這次確認新回報、位於缺口之後的資料。
@@ -86,6 +89,19 @@ func (a *Association) ackedLocked(size int, now time.Time) {
 
 func (a *Association) silentLocked(now time.Time) bool {
 	return now.Sub(a.recovery.heard) > max(silenceTime, 4*a.rackMinRTT)
+}
+
+// probeLocked 判斷視窗已滿時，是否仍可送出下一個封包作為探測。上游在這時只於中斷後第 1、3、7 秒重送，其間什麼
+// 都不送，網路提早恢復也無從得知。多送的一個封包送達後，對端會立即回報缺口，接著就能重送其餘的資料；
+// RFC 8985 第 7.3 節的尾端探測同樣不受視窗限制。只在上層送出資料時才會走到這裡，由它決定頻率。
+func (a *Association) probeLocked() bool {
+	now := time.Now()
+	if !a.silentLocked(now) || now.Sub(a.recovery.probed) < probeInterval {
+		return false
+	}
+	a.recovery.probed = now
+
+	return true
 }
 
 // deliveredLocked 記錄 chunk 已送達，並判斷它是否為目前所知最晚送出而已送達的資料。重送後不到一次往返

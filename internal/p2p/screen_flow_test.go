@@ -72,6 +72,12 @@ func limitedPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 // channelPeers 把檢視端收到的每個通道交給 accept。
 func channelPeers(t *testing.T, delay time.Duration, rate int, drop func(size int, fromHost bool) bool, accept func(*webrtc.DataChannel)) (*Peer, *webrtc.DataChannel) {
 	t.Helper()
+	return wrappedPeers(t, delay, rate, func(n vnet.NIC) vnet.NIC { return n }, drop, accept)
+}
+
+// wrappedPeers 的 wrap 可替換兩端的網路介面，例如途中改變延遲。
+func wrappedPeers(t *testing.T, delay time.Duration, rate int, wrap func(vnet.NIC) vnet.NIC, drop func(size int, fromHost bool) bool, accept func(*webrtc.DataChannel)) (*Peer, *webrtc.DataChannel) {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -92,7 +98,7 @@ func channelPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 			t.Cleanup(func() { _ = queue.Close() })
 			nic = queue
 		}
-		check(router.AddNet(nic))
+		check(router.AddNet(wrap(nic)))
 		var settings webrtc.SettingEngine
 		tuneSCTP(&settings)
 		settings.SetNet(n)
@@ -112,6 +118,7 @@ func channelPeers(t *testing.T, delay time.Duration, rate int, drop func(size in
 	check(router.Start())
 	t.Cleanup(func() { _ = router.Stop() })
 	p := &Peer{pc: host, done: make(chan struct{}), paths: paths}
+	t.Cleanup(p.markClosed) // 結束時可能仍在比較路徑。
 	p.watchPath(host)
 	dc, err := host.CreateDataChannel(ScreenChannel, screenChannelOptions())
 	check(err)

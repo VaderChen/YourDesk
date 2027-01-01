@@ -60,6 +60,8 @@ android {
         }
         getByName("release") {
             isDebuggable = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     androidResources { ignoreAssetsPattern = "!.git:!.svn:!.DS_Store:!*.bak:!*.bak.*:!*~" }

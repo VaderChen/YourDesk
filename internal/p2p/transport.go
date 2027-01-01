@@ -122,6 +122,8 @@ func newTransportPC(ctx, waiting context.Context, signal *signaling.Client, mode
 			}
 			if host {
 				network = &probeLimitNet{Net: network, paths: paths}
+			} else {
+				network = &publicAddressNet{Net: network, state: paths.public}
 			}
 			settings.SetNet(network)
 			pc, err = newAPI(settings).NewPeerConnection(connectionConfig(signal))

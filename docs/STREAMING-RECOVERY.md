@@ -33,7 +33,7 @@ Smoke 先確認舊判定失敗，再驗證：六種命令拒絕回覆下各一�
 
 原生呼叫若稍後返回，仍由原擁有者回收；若始終不返回，資源會保留至程序退出。停滯後不在同一程序反覆建立相同後端：Windows 停用後續 Media Foundation／D3D 建立，macOS 按編碼／解碼格式退役，FFmpeg 按後端退役；Android 撤回硬體影片路徑，後續 Activity 亦不再建立該類工作者。正常的過載撤回則只影響當次連線，不改寫永久偏好或硬體分析結果。
 
-Android TextureView 銷毀時回傳 `false`，由程式保留 SurfaceTexture，排入重設與延後釋放工作；原生 renderer 停止後才釋放 Surface／SurfaceTexture。UI 不會等待驅動，也不讓系統提前銷毀仍在使用的輸出目標。此作法依 [Android 的 SurfaceTexture 生命週期約定](https://developer.android.com/reference/android/view/TextureView.SurfaceTextureListener#onSurfaceTextureDestroyed(android.graphics.SurfaceTexture))；MediaCodec 輸出仍沿用 [Surface 模式](https://developer.android.com/reference/android/media/MediaCodec)。
+Android 的影片由 SurfaceView 顯示，系統回呼 `surfaceDestroyed` 返回後就會收回 Surface。程式在回呼中排入解碼器的重設，最多等待 300 毫秒讓它停止輸出；正常情況只需數十毫秒。原生驅動卡住時不再等待，UI 照常繼續：MediaCodec 本身持有輸出佇列的參照，之後的輸出會得到錯誤，不會寫入已釋放的記憶體。Surface 在呼叫途中被收回所造成的設定或解碼錯誤不算解碼器失敗，換上新的 Surface 後仍使用同一個解碼器。作法依 [SurfaceHolder.Callback 的約定](https://developer.android.com/reference/android/view/SurfaceHolder.Callback#surfaceDestroyed(android.view.SurfaceHolder))與 [MediaCodec 的 Surface 模式](https://developer.android.com/reference/android/media/MediaCodec)。
 
 ## 佇列與過載
 
@@ -41,6 +41,8 @@ Android TextureView 銷毀時回傳 `false`，由程式保留 SurfaceTexture，�
 - Android Go 接收端的影片最多 64 張；最舊一張等待超過 250 ms 後限制為兩張。MediaCodec 背景交接另有最多兩個槽位，包含處理中工作。這是各階段上限，不宣稱整條管線只有兩張，也不包含驅動內部緩衝。
 - Android JPEG 仍保留原有最多 512 個區塊、32 MiB 上限，因為一張桌面可拆成多個相依 patch；不把區塊數當成影片幀數。影片交接滿載時丟棄失效相依鏈，要求新的 IDR 復原，不任意用新 P frame 覆寫舊參考影格。
 - 各影片格式首張初始化不納入過載判定。連續三次處理至少 120 ms 且每次都有新增滿載丟幀時，撤回該格式，沿用能力協商切換其他候選，最後保留 JPEG。健康影格或沒有新的排隊壓力會中斷連續計數。
+- Android 送出的每張影格都指定顯示時間。影格成批送達時，系統會略過較舊的、只顯示最新一張；不指定時每次螢幕更新只取一張，積壓的影格占住解碼器的緩衝區，輸入隨即被擋住。相鄰兩張至少隔一個更新週期，積壓超過一張時直接顯示最新的。輸入槽暫時用完時先取走輸出，再等最多約 0.1 秒，仍沒有空位才丟棄並等待新的 IDR。
+- 送入影格後的 24 毫秒內直接等解碼器完成；超過後每 16 毫秒詢問一次，最多 0.5 秒。沒有待取的輸出時不詢問。高通的 H.264 解碼器另指定依解碼順序輸出，避免保留影格等待重新排序。
 - Android 從背景輸出的快照更新畫面／輸入準備狀態；重連、換螢幕、暫停或 Surface 變更後，舊世代的輸出不更新新畫面。
 
 Android 缺幀恢復與 Surface／連線重建分開：同一缺口只淘汰一次舊工作，保留已配置的 MediaCodec 並等待 IDR，避免硬體初始化慢於兩幀時反覆建立、銷毀而沒有輸出。Surface 模式且支援 `FEATURE_AdaptivePlayback` 的候選直接從新 IDR 接續；不支援者使用同步 `flush()`，若尚未收到第一筆輸出或格式變更，補送可能被 flush 清除的 CSD。硬體能力不明時採後者。這遵循 [MediaCodec 的串流邊界與自適應播放規則](https://developer.android.com/reference/android/media/MediaCodec#seeking--adaptive-playback-support)，並非依廠牌或型號繞過恢復。Surface 改變、換螢幕、重連與退出仍使用原生重建／延後釋放流程。

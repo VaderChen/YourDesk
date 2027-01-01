@@ -17,7 +17,12 @@ func TestDisplayReportsValidateSessionAndSelection(t *testing.T) {
 	if v.displays.Known {
 		t.Fatal("舊連線不應更新螢幕")
 	}
-	v.receiveStreamControl(report, epoch)
+	if !v.receiveStreamControl(report, epoch) {
+		t.Fatal("新的螢幕狀態未通知讀取端")
+	}
+	if v.receiveStreamControl(report, epoch) {
+		t.Fatal("定期重送的相同狀態不需要通知讀取端")
+	}
 	if !v.displays.Known || v.displays.Current != 1 || v.displays.Count != 3 {
 		t.Fatal(v.displays)
 	}

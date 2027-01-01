@@ -34,16 +34,22 @@ public final class EncodedVideoFrame {
   /** 不信任外層 keyframeHint；恢復必須真的含有 IDR／IRAP picture。 */
   public static EncodedVideoFrame parse(int codec, int width, int height, byte[] payload,
       boolean keyframeHint) {
+    return parse(codec, width, height, payload, 0, keyframeHint);
+  }
+
+  /** payload 自 start 起為影格內容，前面是呼叫者的標頭；不必為了去掉標頭再複製一次。 */
+  public static EncodedVideoFrame parse(int codec, int width, int height, byte[] payload, int start,
+      boolean keyframeHint) {
     if ((codec != 1 && codec != 2) || width <= 0 || height <= 0
         || width > 8192 || height > 8192 || (long) width * height > 32L * 1024L * 1024L
-        || payload == null || payload.length < 1 || payload.length > MAX_INPUT_BYTES) return null;
+        || payload == null || start < 0 || payload.length - start < 1 || payload.length - start > MAX_INPUT_BYTES) return null;
     int parameterCount = codec == 1 ? 2 : 3;
-    if ((payload[0] & 0xff) != parameterCount) return null;
+    if ((payload[start] & 0xff) != parameterCount) return null;
     int[] parameterOffsets = new int[parameterCount];
     int[] parameterLengths = new int[parameterCount];
     boolean picture = false;
     boolean keyframe = false;
-    int offset = 1;
+    int offset = start + 1;
     int index = 0;
     // Validate the complete wire frame before allocating the large access unit.
     while (offset < payload.length) {
@@ -72,7 +78,7 @@ public final class EncodedVideoFrame {
     if (index <= parameterCount || !picture) return null;
     // Lengths and Annex B start codes have the same width. Copy the payload once,
     // then visit only its NAL headers; the caller still owns the original bytes.
-    byte[] accessUnit = Arrays.copyOfRange(payload, 1, payload.length);
+    byte[] accessUnit = Arrays.copyOfRange(payload, start + 1, payload.length);
     for (offset = 0; offset < accessUnit.length;) {
       int length = ((accessUnit[offset] & 0xff) << 24) | ((accessUnit[offset + 1] & 0xff) << 16)
           | ((accessUnit[offset + 2] & 0xff) << 8) | (accessUnit[offset + 3] & 0xff);

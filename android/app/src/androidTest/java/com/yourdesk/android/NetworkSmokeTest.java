@@ -6,13 +6,11 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.SurfaceTexture;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.MotionEvent;
 import android.view.InputDevice;
-import android.view.TextureView;
 import android.webkit.WebView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -250,23 +248,10 @@ public class NetworkSmokeTest {
     }
   }
 
-  /** 真正的 TextureView 呈現回呼；不可只以收到封包或解碼器名稱判定成功。 */
-  private AtomicInteger observeVideoFrames() throws Exception {
-    AtomicInteger frames = new AtomicInteger();
-    instrumentation.runOnMainSync(() -> {
-      try {
-        TextureView view = (TextureView) field("nativeVideo");
-        TextureView.SurfaceTextureListener original = view.getSurfaceTextureListener();
-        view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-          public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { original.onSurfaceTextureAvailable(s,w,h); }
-          public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { original.onSurfaceTextureSizeChanged(s,w,h); }
-          public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return original.onSurfaceTextureDestroyed(s); }
-          public void onSurfaceTextureUpdated(SurfaceTexture s) { frames.incrementAndGet(); original.onSurfaceTextureUpdated(s); }
-        });
-      } catch (Exception e) { throw new AssertionError(e); }
-    });
-    return frames;
+  private PresentedFrames presentedFrames() {
+    return new PresentedFrames(instrumentation.getUiAutomation(),instrumentation.getTargetContext().getPackageName());
   }
+  private AtomicInteger observeVideoFrames() { return presentedFrames().watch().count; }
 
   private String waitVideo(int codec, AtomicInteger frames, int after) throws Exception {
     AsyncVideoDecoder decoder = (AsyncVideoDecoder) field("videoDecoder");
@@ -379,6 +364,68 @@ public class NetworkSmokeTest {
       file.write(report.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
     android.util.Log.i("YourDeskDeviceSmoke",report.toString());
+  }
+
+  /** 播放影片不可讓整個視窗跟著重畫；影格停頓後一次送達時，也不可丟掉整條相依鏈。 */
+  @Test public void videoBypassesWindowDrawingAndAbsorbsBursts() throws Exception {
+    connect("desktop"); waitJS("location.pathname.endsWith('/desktop.html')&&typeof desktopFrameStatus==='function'");
+    AtomicInteger drawn=new AtomicInteger();
+    android.os.HandlerThread worker=new android.os.HandlerThread("YourDesk-test-metrics"); worker.start();
+    android.view.Window.OnFrameMetricsAvailableListener listener=(window,metrics,dropped)->drawn.addAndGet(1+dropped);
+    instrumentation.runOnMainSync(()->activity.getWindow().addOnFrameMetricsAvailableListener(listener,new android.os.Handler(worker.getLooper())));
+    try {
+      for(int codec:new int[]{1,2}) {
+        PresentedFrames presented=presentedFrames();
+        command("smoke.video."+(codec==1?"h264":"hevc")); SystemClock.sleep(3000); presented.sample();
+        assertTrue("影片沒有顯示；"+videoDiagnostic(),presented.count.getAndSet(0)>4);
+        drawn.set(0);
+        for(int i=0;i<4;i++) { SystemClock.sleep(1000); presented.sample(); }
+        int windows=drawn.get(),shown=presented.count.get();
+        command("smoke.video.burst"); SystemClock.sleep(500);
+        // 停頓的長短也受 Wi-Fi 影響，改為計算丟掉相依鏈、重新等待 IDR 的次數。
+        AsyncVideoDecoder decoder=(AsyncVideoDecoder)field("videoDecoder");
+        int broken=0; boolean waiting=decoder.needsKeyframe();
+        for(long end=SystemClock.uptimeMillis()+10000;SystemClock.uptimeMillis()<end;SystemClock.sleep(5)) {
+          boolean now=decoder.needsKeyframe(); if(now && !waiting)broken++; waiting=now;
+        }
+        String result="codec="+codec+" shown="+shown+" windows="+windows+" broken="+broken;
+        android.util.Log.i("YourDeskDeviceSmoke",result);
+        assertTrue("播放影片時視窗不可逐張重畫："+result,shown>60 && windows<shown/3);
+        assertTrue("成批送達的影格反覆中斷解碼："+result,broken<=3);
+        assertEquals(0,decoder.failedCodecMask());
+        // 畫面靜止後，已收到的更新都必須顯示，不可留在解碼器裡等下一張。
+        command("smoke.video.pause"); SystemClock.sleep(1000);
+        Field pending=AsyncVideoDecoder.class.getDeclaredField("pendingOutput"); pending.setAccessible(true);
+        assertFalse("靜止後仍有影格沒有顯示："+result,pending.getBoolean(decoder));
+      }
+    } finally {
+      instrumentation.runOnMainSync(()->activity.getWindow().removeOnFrameMetricsAvailableListener(listener));
+      worker.quitSafely();
+    }
+  }
+
+  /** 指定 benchmarkSeconds 才執行：量測播放時的顯示張數、停頓、丟棄次數與 App 的 CPU 時間，以及畫面靜止時的 CPU 時間，供修改前後比較。 */
+  @Test public void streamBenchmark() throws Exception {
+    int seconds=Integer.parseInt(InstrumentationRegistry.getArguments().getString("benchmarkSeconds","0"));
+    assumeTrue("需指定 benchmarkSeconds",seconds>0);
+    connect("desktop");waitJS("location.pathname.endsWith('/desktop.html')");
+    PresentedFrames presented=presentedFrames();
+    for(int codec:new int[]{1,2}) {
+      command("smoke.video."+(codec==1?"h264":"hevc"));SystemClock.sleep(4000);presented.sample();
+      assertTrue("影片沒有顯示；"+videoDiagnostic(),presented.count.getAndSet(0)>4);
+      Field field=AsyncVideoDecoder.class.getDeclaredField("drops");field.setAccessible(true);
+      AsyncVideoDecoder decoder=(AsyncVideoDecoder)field("videoDecoder");
+      long drops=field.getLong(decoder),cpu=android.os.Process.getElapsedCpuTime(),begin=System.nanoTime();
+      for(int i=0;i<seconds;i++) { SystemClock.sleep(1000);presented.sample(); }
+      double elapsed=(System.nanoTime()-begin)/1e9;
+      long[] shown=presented.since(begin);
+      android.util.Log.i("YourDeskBenchmark",String.format(java.util.Locale.ROOT,"codec=%d fps=%.1f longestMs=%d stalls=%d drops=%d cpuMsPerSec=%.0f",
+          codec,shown[0]/elapsed,shown[1],shown[2],field.getLong(decoder)-drops,(android.os.Process.getElapsedCpuTime()-cpu)/elapsed));
+      command("smoke.video.pause");SystemClock.sleep(2000);
+      cpu=android.os.Process.getElapsedCpuTime();begin=System.nanoTime();SystemClock.sleep(seconds*1000L);
+      android.util.Log.i("YourDeskBenchmark",String.format(java.util.Locale.ROOT,"codec=%d idle cpuMsPerSec=%.0f",
+          codec,(android.os.Process.getElapsedCpuTime()-cpu)*1e9/(System.nanoTime()-begin)));
+    }
   }
 
   private void audioEnabled(boolean enabled) {

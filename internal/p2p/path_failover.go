@@ -25,6 +25,8 @@ const (
 	pathSuspect       = 5 * time.Second
 	// 函式庫每輪會對使用中的路徑檢查兩次，只需送出一次。
 	pathRepeat = time.Second
+	// 接通後這段時間內，由其他位址收到的檢查不代表檢視端的位址已改變。真的改變時，2 秒內會再收到。
+	pathSettle = time.Second
 	// 連上後仍未回應的位址不再檢查。
 	pathProbeGrace = 5 * time.Second
 )
@@ -44,8 +46,9 @@ type pathFailover struct {
 	established time.Time
 	switchable  bool // 檢視端已表明會改道。
 	network     localNetwork
-	expected    expectedPath // 已要求檢視端改走的路徑。
-	trial       *pathTrial   // 只有被控端使用；建立 socket 前設定，之後不變。
+	expected    expectedPath   // 已要求檢視端改走的路徑。
+	trial       *pathTrial     // 只有被控端使用；建立 socket 前設定，之後不變。
+	public      *publicAddress // 只有檢視端使用；同上。
 }
 
 type expectedPath struct {
@@ -109,6 +112,7 @@ func (f *pathFailover) apply(settings *webrtc.SettingEngine, host bool) error {
 		return f.request(newPathKey(local.Address(), local.Port(), base.Address, base.Port, remote.Address(), remote.Port()))
 	})
 	if !host {
+		f.public = &publicAddress{}
 		return nil
 	}
 	f.trial = &pathTrial{paths: f}
@@ -161,11 +165,18 @@ func (f *pathFailover) isSelected(socket localSocket, remote netip.AddrPort) boo
 	return f.selected.uses(socket, remote)
 }
 
-// canSwitch 回報是否已接通，而且檢視端支援改道。
-func (f *pathFailover) canSwitch() bool {
+// state 回報是否已接通，以及檢視端是否支援改走其他位址。更換被控端的連接埠不需要檢視端另外支援。
+func (f *pathFailover) state() (established, switchable bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.switchable && !f.established.IsZero()
+	return !f.established.IsZero(), f.switchable
+}
+
+// settled 回報是否已接通一段時間；檢視端剛接通時，先前送往其他路徑的檢查可能才抵達。
+func (f *pathFailover) settled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.established.IsZero() && f.now().Sub(f.established) >= pathSettle
 }
 
 // silence 返回使用中的路徑已中斷多久；達到門檻時改記 path 為使用中的路徑。
@@ -221,7 +232,7 @@ func (f *pathFailover) localNetwork() localNetwork {
 	return f.network
 }
 
-// allowSwitch 在對端表明支援改道後呼叫。不支援的檢視端（舊版與 Android）收到備用路徑的檢查，
+// allowSwitch 在對端表明支援改道後呼叫。不支援的檢視端（舊版）收到備用路徑的檢查，
 // 會誤以為被控端仍有回應，使用中的路徑中斷時要晚數秒至約 30 秒才發現。
 func (f *pathFailover) allowSwitch() {
 	f.mu.Lock()
@@ -258,11 +269,18 @@ func (n *probeLimitNet) ListenUDP(network string, address *net.UDPAddr) (transpo
 	if err != nil {
 		return nil, err
 	}
-	return newProbeLimitUDP(conn, n.paths), nil
+	return newProbeLimitUDP(newPortSwitcher(conn, func() (transport.UDPConn, error) {
+		another := net.UDPAddr{}
+		if address != nil {
+			another = *address
+		}
+		another.Port = 0
+		return n.Net.ListenUDP(network, &another)
+	}), n.paths), nil
 }
 
-func newProbeLimitUDP(conn transport.UDPConn, paths *pathFailover) *probeLimitUDP {
-	c := &probeLimitUDP{UDPConn: conn, paths: paths, targets: make(map[netip.AddrPort]probeTarget)}
+func newProbeLimitUDP(conn *portSwitcher, paths *pathFailover) *probeLimitUDP {
+	c := &probeLimitUDP{portSwitcher: conn, paths: paths, targets: make(map[netip.AddrPort]probeTarget)}
 	if local, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 		c.socket = newLocalSocket(local.AddrPort().Addr(), local.Port)
 	}
@@ -273,22 +291,19 @@ func newProbeLimitUDP(conn transport.UDPConn, paths *pathFailover) *probeLimitUD
 }
 
 type probeLimitUDP struct {
-	transport.UDPConn
+	*portSwitcher
 	paths   *pathFailover
 	socket  localSocket
 	mu      sync.Mutex
-	targets map[netip.AddrPort]probeTarget // 只記錄曾送出檢查的位址，數量不受外來封包影響。
+	targets map[netip.AddrPort]probeTarget // 只記錄對端的位址，數量不受外來封包影響。
 }
 
 type probeTarget struct {
 	answered bool // 對端曾由此位址回應。
 	sent     time.Time
 	address  net.Addr
-}
-
-// 同一位址在收送兩邊可能分別以 4 或 16 位元組表示。
-func probeKey(address netip.AddrPort) netip.AddrPort {
-	return netip.AddrPortFrom(address.Addr().Unmap().WithZone(""), address.Port())
+	check    []byte // 檢視端由這個新位址送來的檢查，以及收到它的連接埠；等候比較，平時為 nil。
+	port     *localPort
 }
 
 func (c *probeLimitUDP) WriteTo(b []byte, address net.Addr) (int, error) {
@@ -297,7 +312,12 @@ func (c *probeLimitUDP) WriteTo(b []byte, address net.Addr) (int, error) {
 		if target, ok := address.(*net.UDPAddr); ok {
 			key := probeKey(target.AddrPort())
 			c.mu.Lock()
-			state, now := c.targets[key], c.paths.now()
+			state, known := c.targets[key]
+			if !known && !forPeer(b) { // 查詢服務同樣會回覆，若也列為可用的路徑，中斷時可能選中它而白等數秒。
+				c.mu.Unlock()
+				return c.portSwitcher.WriteTo(b, address)
+			}
+			now := c.paths.now()
 			due := c.paths.probeDue(c.socket, key, state, now)
 			if due {
 				state.sent, state.address = now, address
@@ -311,29 +331,36 @@ func (c *probeLimitUDP) WriteTo(b []byte, address net.Addr) (int, error) {
 				trial.watch(probeID(b[8:20]), now)
 			}
 		}
-	} else if trial != nil && len(b) > 0 && b[0] > 3 { // STUN 以外的封包只會送往使用中的路徑。
+	}
+	n, err := c.portSwitcher.WriteTo(b, address)
+	if trial != nil && len(b) > 0 && b[0] > 3 { // STUN 以外的封包只會送往使用中的路徑。
+		// 每秒只有一個封包能通過時，先送資料，檢查才會反映其他封包都沒有送達。
 		trial.confirm(c, address, c.paths.now())
 	}
-	return c.UDPConn.WriteTo(b, address)
+	return n, err
 }
 
 func (c *probeLimitUDP) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, address, err := c.UDPConn.ReadFrom(b)
-	if trial := c.paths.trial; trial != nil && n > 0 {
-		trial.unanswered.Store(0)
-	}
+	n, address, port, err := c.receive(b)
 	// STUN 以外的封包首位元組不小於 4，影音與檔案資料不必進一步檢查。
 	if err == nil && n > 0 && b[0] < 4 && stun.IsMessage(b[:n]) {
 		if source, ok := address.(*net.UDPAddr); ok {
 			key := probeKey(source.AddrPort())
+			trial := c.paths.trial
+			request := b[0] == 0 && b[1] == 1
 			c.mu.Lock()
-			if state, known := c.targets[key]; known && !state.answered {
+			state, known := c.targets[key]
+			unfamiliar := !state.answered
+			if known && unfamiliar && !request {
 				state.answered = true
 				c.targets[key] = state
 			}
 			c.mu.Unlock()
-			if trial := c.paths.trial; trial != nil && b[0] == 1 && b[1] == 1 { // Binding Success。
-				trial.receive(c, key, probeID(b[8:20]), c.paths.now())
+			if trial != nil && request && unfamiliar {
+				trial.appeared(c, port, address, key, b[:n])
+			}
+			if trial != nil && b[0] == 1 && b[1] == 1 { // Binding Success。
+				trial.receive(c, port, key, probeID(b[8:20]), c.paths.now())
 			}
 		}
 	}
@@ -345,6 +372,11 @@ func (p *Peer) watchPath(pc *webrtc.PeerConnection) {
 	paths := p.paths
 	if paths == nil {
 		return
+	}
+	if paths.trial != nil {
+		paths.trial.resume, p.stall.notify = p.exposeLoss, paths.trial.suspect
+	} else if paths.public != nil {
+		p.stall.notify = paths.public.silent.stalled
 	}
 	transport := pc.SCTP().Transport().ICETransport()
 	transport.OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
@@ -361,6 +393,10 @@ func (p *Peer) watchPath(pc *webrtc.PeerConnection) {
 		}
 		moved := paths.use(path)
 		paths.through(localAddressOf(pair))
+		if paths.public != nil {
+			paths.public.silent.use(path.socket.port, path.remote, path.remotePort, func() bool { return p.SupportsCommand("ping") }, time.Now())
+			paths.public.follow()
+		}
 		p.pathDelay.reset()
 		p.screenLink.reset()
 		if moved {

@@ -1,5 +1,14 @@
 #include <assert.h>
+#include <fcntl.h>
 #include "../capture_stream_darwin.m"
+
+static CVPixelBufferRef buffer(int w,int h){
+ CVPixelBufferRef out=NULL;assert(CVPixelBufferCreate(NULL,w,h,kCVPixelFormatType_32BGRA,NULL,&out)==kCVReturnSuccess);return out;
+}
+static void arrive(YDLiveCapture *capture,CVPixelBufferRef frame){
+ [capture->condition lock];if(capture->latest)CVPixelBufferRelease(capture->latest);capture->latest=frame;capture->revision++;[capture changed];[capture->condition unlock];
+}
+static int notified(int fd){char data[16];ssize_t n=read(fd,data,sizeof(data));return n<0?0:(int)n;}
 
 // Synthetic pixel buffers: no screen-recording permission or desktop capture.
 int main(void) { @autoreleasepool {
@@ -45,10 +54,49 @@ int main(void) { @autoreleasepool {
  assert(pixel==NULL&&capture->latest==NULL);
  yd_capture_close(capture);
 
- // Snapshot refuses a capture that never started, without waiting.
+ // Sampling refuses a capture that never started, without waiting.
  capture=[YDLiveCapture new];pixel=NULL;
- assert(yd_capture_snapshot(capture,&pixel,2,2)==0&&pixel==NULL);
+ assert(yd_capture_sample(capture)==0);
+ assert(yd_capture_sampled(capture,&pixel,2,2)==-1&&pixel==NULL);
+
+ // 沒有人等待時不通知；取不到影格之後，下一張只通知一次。
+ int fds[2];assert(pipe(fds)==0&&fcntl(fds[0],F_SETFL,O_NONBLOCK)==0);
+ yd_capture_notify(capture,fds[1]);
+ arrive(capture,buffer(2,2));assert(notified(fds[0])==0);
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==1);CVPixelBufferRelease(pixel);
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==0);
+ arrive(capture,buffer(2,2));arrive(capture,buffer(2,2));assert(notified(fds[0])==1);
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==1);CVPixelBufferRelease(pixel);
+
+ // 取樣未完成時等待，完成後通知並移交影像，不留下參考。
+ YDSnapshot *result=[YDSnapshot new];capture->sampling=[result retain];
+ assert(yd_capture_sampled(capture,&pixel,2,2)==0);
+ CVPixelBufferRef sampled=buffer(2,2);
+ [capture->condition lock];result->buffer=CVPixelBufferRetain(sampled);result->done=YES;[capture changed];[capture->condition unlock];
+ assert(notified(fds[0])==1);
+ assert(yd_capture_sampled(capture,&pixel,2,2)==1&&pixel==sampled&&capture->sampling==nil);
+ CVPixelBufferRelease(pixel);[result release];assert(CFGetRetainCount(sampled)==1);CVPixelBufferRelease(sampled);
+ // 取樣期間有新影格時直接交付；較晚完成的取樣自行釋放。
+ result=[YDSnapshot new];capture->sampling=[result retain];
+ assert(yd_capture_sampled(capture,&pixel,2,2)==0);
+ arrive(capture,buffer(2,2));assert(notified(fds[0])==1);
+ assert(yd_capture_sampled(capture,&pixel,2,2)==1&&capture->sampling==nil&&[result retainCount]==1);
+ CVPixelBufferRelease(pixel);[result release];
+ // 取樣失敗時立即返回，改用一般截圖。
+ result=[YDSnapshot new];result->done=YES;capture->sampling=result;
+ assert(yd_capture_sampled(capture,&pixel,2,2)==-1&&pixel==NULL);
+
+ // 等待期間擷取中斷也要通知；關閉後不可再寫入管線。
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==0);
+ [capture stream:nil didStopWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+ assert(notified(fds[0])==1);
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==-1&&error[0]);
  yd_capture_close(capture);
+ capture=[YDLiveCapture new];yd_capture_notify(capture,fds[1]);[capture retain];
+ assert(yd_capture_take(capture,&pixel,2,2,error,sizeof(error))==0);
+ yd_capture_close(capture);
+ [capture->condition lock];[capture changed];[capture->condition unlock];assert(notified(fds[0])==0);
+ [capture release];
 
  capture=[YDLiveCapture new];
  [capture shutdown];

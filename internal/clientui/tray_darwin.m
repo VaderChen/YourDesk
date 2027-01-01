@@ -1,6 +1,7 @@
 //go:build darwin && cgo
 
 #import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
 #include <stdint.h>
 extern void ydTrayQuit(uintptr_t handle);
 extern void ydTrayShowMCP(uintptr_t handle);
@@ -23,12 +24,56 @@ extern void ydTrayDisconnectIncoming(uintptr_t handle);
 @property(nonatomic, retain) NSImage *normalIcon;
 @property(nonatomic, retain) NSPopover *mcpPopover;
 @property(nonatomic, assign) uintptr_t callback;
+@property(nonatomic, copy) NSString *interfaceURL;
+@property(nonatomic, copy) NSString *restState; // 頁面已釋放時，重新載入後要還原的內容。
+@property(nonatomic, assign) BOOL loading;      // 正在重新載入，完成後顯示視窗。
 @end
+
+// 視窗隱藏多久後釋放頁面。重新載入約需 0.15 秒 CPU，短時間內反覆開關時不值得。
+static const NSTimeInterval restDelay = 300;
 
 @implementation YDTrayController
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    [sender orderOut:nil];
+    [self hideInterface];
     return NO;
+}
+- (void)hideInterface {
+    [self.window orderOut:nil];
+    self.loading = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(present) object:nil];
+    [self restLater];
+}
+- (void)restLater {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rest) object:nil];
+    if (self.interfaceURL) [self performSelector:@selector(rest) withObject:nil afterDelay:restDelay];
+}
+- (BOOL)shown { return self.window.visible || self.window.miniaturized; }
+// 視窗隱藏後，系統的網頁內容程序仍保留整個頁面與圖形緩衝。結束它並在開啟視窗時重新載入；換成空白頁或
+// 移除元件時系統都會留著舊程序。這是 WebKit 沒有公開的方法，不存在時維持原狀。
+- (void)rest {
+    SEL release = NSSelectorFromString(@"_killWebContentProcessAndResetState");
+    WKWebView *web = (WKWebView *)self.window.contentView;
+    if (self.restState || self.loading || [self shown] || ![web isKindOfClass:WKWebView.class] || ![web respondsToSelector:release]) return;
+    // 還有進行中的工作時，頁面傳回空字串。
+    [web evaluateJavaScript:@"window.yourdeskRest?window.yourdeskRest():''" completionHandler:^(id state, NSError *error) {
+        if (self.restState || self.loading || [self shown]) return;
+        if (![state isKindOfClass:NSString.class] || ![state length]) { [self restLater]; return; }
+        self.restState = state;
+        [web performSelector:release];
+    }];
+}
+- (void)reload {
+    NSString *state = [self.restState stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+    self.restState = nil;
+    self.loading = YES;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@&rest=%@", self.interfaceURL, state]];
+    [(WKWebView *)self.window.contentView loadRequest:[NSURLRequest requestWithURL:url]];
+}
+- (void)present {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(present) object:nil];
+    self.loading = NO;
+    [self.window deminiaturize:nil];
+    [self.window makeKeyAndOrderFront:nil];
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -52,8 +97,11 @@ extern void ydTrayDisconnectIncoming(uintptr_t handle);
 }
 - (void)showInterface:(id)sender {
     [NSApp activateIgnoringOtherApps:YES];
-    [self.window deminiaturize:nil];
-    [self.window makeKeyAndOrderFront:nil];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rest) object:nil];
+    if (self.loading) return;
+    if (!self.restState) { [self present]; return; }
+    [self reload];
+    [self performSelector:@selector(present) withObject:nil afterDelay:1.5]; // 載入不順利時仍要顯示視窗。
 }
 - (void)disconnectIncoming:(id)sender {ydTrayDisconnectIncoming(self.callback);}
 - (void)showMCP:(id)sender {ydTrayShowMCP(self.callback);}
@@ -85,11 +133,19 @@ extern void ydTrayDisconnectIncoming(uintptr_t handle);
     [_durationTimer invalidate];[_durationTimer release];[_durationItem release];
     [_window release];
     [_statusItem release];
+    [_interfaceURL release];
+    [_restState release];
     [_previousWindowDelegate release];
     [_previousAppDelegate release];
     [super dealloc];
 }
 @end
+
+// 結束程式時委派會先還原，之後才執行的排隊工作不得再當成 YDTrayController 使用。
+static YDTrayController *trayOf(void *window) {
+    id delegate = [(NSWindow *)window delegate];
+    return [delegate isKindOfClass:YDTrayController.class] ? delegate : nil;
+}
 
 void *yd_tray_install(void *nativeWindow, uintptr_t handle) {
     @autoreleasepool {
@@ -176,6 +232,8 @@ void yd_tray_remove(void *tray) {
     @autoreleasepool {
         YDTrayController *controller = (YDTrayController *)tray;
         [controller.durationTimer invalidate];controller.durationTimer=nil;
+        controller.interfaceURL = nil;
+        [NSObject cancelPreviousPerformRequestsWithTarget:controller];
         controller.window.delegate = controller.previousWindowDelegate;
         NSApp.delegate = controller.previousAppDelegate;
         NSApp.mainMenu = controller.previousMainMenu;
@@ -228,8 +286,9 @@ void yd_set_app_icon(void *tray, const void *bytes, size_t length) {
 void yd_connection_notice(void *nativeWindow) {
     @autoreleasepool {
         NSWindow *window = (NSWindow *)nativeWindow;
-        YDTrayController *controller = (YDTrayController *)window.delegate;
-        [window orderOut:nil];
+        YDTrayController *controller = trayOf(window);
+        if (!controller) return;
+        [controller hideInterface];
         [NSObject cancelPreviousPerformRequestsWithTarget:controller selector:@selector(closeConnectionNotice) object:nil];
         if (!controller.connectionPopover) {
             NSPopover *popover = [[NSPopover alloc] init];
@@ -254,17 +313,30 @@ void yd_connection_notice(void *nativeWindow) {
 
 void yd_update_window(void *nativeWindow) {
     NSWindow *window = (NSWindow *)nativeWindow;
+    if (trayOf(window)) { [trayOf(window) showInterface:nil]; return; }
     [NSApp activateIgnoringOtherApps:YES];
     if (window.miniaturized) [window deminiaturize:nil];
     [window makeKeyAndOrderFront:nil];
 }
+
+// 頁面載入完成後才可以釋放；url 是重新載入的網址。
+void yd_interface_ready(void *nativeWindow, const char *url) {
+    YDTrayController *controller = trayOf(nativeWindow);
+    if (!controller) return;
+    controller.interfaceURL = [NSString stringWithUTF8String:url];
+    if (controller.loading) [controller present];
+    else if (!controller.shown) [controller restLater]; // 載入期間視窗已關閉。
+}
+
+int yd_interface_loading(void *nativeWindow) { return trayOf(nativeWindow).loading; }
 
 // 傳輸提示不切換 key window，避免 遠端顯示 失焦取消等待中的貼上。
 void yd_close_interface(void *window) { [(NSWindow *)window performClose:nil]; }
 
 void yd_mcp_tray(void *nativeWindow, int count, int notify, int visible) {
  @autoreleasepool {
-  YDTrayController *c=(YDTrayController *)[(NSWindow *)nativeWindow delegate];
+  YDTrayController *c=trayOf(nativeWindow);
+  if(!c)return;
   c.mcpItem.hidden=count==0;
  c.mcpItem.title=visible?@"隱藏 MCP 遠端畫面":@"開啟 MCP 遠端畫面";
   c.statusItem.button.toolTip=count>0 ? [NSString stringWithFormat:@"YourDesk · MCP 正在操作（%d 個連線）",count] : @"YourDesk · Client 常駐執行";
@@ -298,7 +370,8 @@ void yd_mcp_tray(void *nativeWindow, int count, int notify, int visible) {
 }
 
 void yd_incoming_tray(void *window,int connected){@autoreleasepool {
- YDTrayController *c=(YDTrayController *)[(NSWindow *)window delegate];
+ YDTrayController *c=trayOf(window);
+ if(!c)return;
  c.incomingItem.hidden=!connected;c.durationItem.hidden=!connected;
  if(connected && !c.durationTimer){
   c.incomingStarted=NSProcessInfo.processInfo.systemUptime;

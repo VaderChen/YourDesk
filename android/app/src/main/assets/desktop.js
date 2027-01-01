@@ -4,18 +4,24 @@ const screenImage=document.getElementById('screen'),desktopStatus=document.getEl
 document.getElementById('back').onclick=()=>{releaseKeys();stopped=true;window.YourDesk.closeTerminal();};
 window.addEventListener('pagehide',()=>{releaseKeys();stopped=true;clearTimeout(compositionTimer);});
 // 影像由 Android 原生圖層呈現；WebView 同步配置、狀態與控制事件。
+let frameText='',messageShown=false;
+const showMessage=text=>{messageShown=true;desktopStatus.textContent=text;};
 window.desktopFrameStatus=(width,height,partial,codec,display=0)=>{
-  if(desktopStatus) desktopStatus.textContent=`${codec||'JPEG'}${partial?' · 差分':''} · ${width} × ${height}`;
+  frameText=`${codec||'JPEG'}${partial?' · 差分':''} · ${width} × ${height}`;
+  messageShown=false;
+  if(desktopStatus) desktopStatus.textContent=frameText;
   if(displayBar) displayBar.style.display='flex';
 };
 const formatRate=bytes=>{const value=Number.isFinite(bytes)?Math.max(0,bytes):0;return value>=1024*1024?(value/(1024*1024)).toFixed(1)+' MB/s':(value/1024).toFixed(1)+' KB/s';};
 window.desktopStats=(fps,tx,rx)=>{
-  if(desktopStatsElement) desktopStatsElement.textContent=`FPS ${Math.round(Math.max(0,Number(fps)||0))} · TX ${formatRate(Number(tx)||0)} · RX ${formatRate(Number(rx)||0)}`;
+  const text=`FPS ${Math.round(Math.max(0,Number(fps)||0))} · TX ${formatRate(Number(tx)||0)} · RX ${formatRate(Number(rx)||0)}`;
+  if(desktopStatsElement&&desktopStatsElement.textContent!==text) desktopStatsElement.textContent=text;
 };
 const send=c=>{
   if(stopped)return false;
   const result=window.YourDesk.sendControlJSON(JSON.stringify(c));
-  if(result!=='ok')desktopStatus.textContent='控制傳送失敗';
+  if(result!=='ok')showMessage('控制傳送失敗');
+  else if(messageShown){messageShown=false;desktopStatus.textContent=frameText;} // 影格資訊只在改變時送來，恢復後由這裡換回。
   return result==='ok';
 };
 const displaySelect=document.getElementById('display-select'),displayState=document.getElementById('display-state');
@@ -87,7 +93,7 @@ const keyName=key=>key===' '?'space':key.toLowerCase();
 function sendLegacyText(value){
   // 舊 Host 只支援固定按鍵表；不把中文或標點冒充成可用的 key。
   if(!/^[a-zA-Z0-9 \r\n\t]*$/.test(value)){
-    desktopStatus.textContent='遠端 Host 不支援此文字輸入，請更新 Host';return;
+    showMessage('遠端 Host 不支援此文字輸入，請更新 Host');return;
   }
   for(const character of value.replace(/\r\n?/g,'\n')){
     const key=character==='\n'?'enter':character==='\t'?'tab':keyName(character);

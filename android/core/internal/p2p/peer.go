@@ -87,6 +87,11 @@ type Control struct {
 }
 
 type Peer struct {
+	public           *publicAddress // 以下三項只有檢視端使用；建立後不變。
+	paths            *pathFollower
+	heard            *peerHeard
+	pathMoves        atomic.Uint32 // 改道的次數。
+	livenessOnce     sync.Once
 	negotiation      negotiation
 	sentBytes        atomic.Uint64
 	receivedBytes    atomic.Uint64
@@ -101,7 +106,7 @@ type Peer struct {
 	clipboardDone    chan struct{}
 	clipboardOnce    sync.Once
 	audio            *webrtc.DataChannel
-	audioInbox       chan []byte
+	audioHandler     atomic.Pointer[func([]byte)]
 	mu               sync.RWMutex
 	closed           bool
 	disconnectReason string
@@ -130,11 +135,11 @@ func NewHost(ctx context.Context, signal *signaling.Client, onControl func(Contr
 	return NewHostWithTransport(ctx, signal, peertransport.Native, onControl)
 }
 func NewHostWithTransport(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, onControl func(Control)) (*Peer, error) {
-	pc, link, err := newTransportPC(ctx, signal, mode, true, "")
+	pc, link, err := newTransportPC(ctx, signal, mode, true, "", nil)
 	if err != nil {
 		return nil, err
 	}
-	p := &Peer{pc: pc, done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), audioInbox: make(chan []byte, 8)}
+	p := &Peer{pc: pc, done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{})}
 	p.bindTransport(link, mode)
 	p.bindConnectionStates(pc)
 
@@ -276,10 +281,13 @@ func NewDesktopViewer(ctx context.Context, signal *signaling.Client, mode peertr
 			return nil, err
 		}
 	}
-	p := &Peer{done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), audioInbox: make(chan []byte, 8)}
+	p := &Peer{done: make(chan struct{}), clipboardInbox: make(chan []byte, 128), clipboardDone: make(chan struct{}), public: &publicAddress{}, heard: &peerHeard{}}
+	if mode == peertransport.Native {
+		p.followPaths()
+	}
 	// connect 依 offer 建立連線並回覆。第一次以外，準備好回覆後才取代原本的連線。
 	connect := func(offer transportDescription, first bool) error {
-		pc, link, err := newTransportPC(ctx, signal, mode, false, transportAddress)
+		pc, link, err := newTransportPC(ctx, signal, mode, false, transportAddress, p)
 		if err != nil {
 			return err
 		}
@@ -287,6 +295,7 @@ func NewDesktopViewer(ctx context.Context, signal *signaling.Client, mode peertr
 			p.pc = pc
 			p.bindTransport(link, mode)
 		}
+		p.watchPath(pc)
 		p.bindConnectionStates(pc)
 		p.bindViewerChannels(pc, video, onFrame, onControl)
 		if err := prepareAnswer(ctx, pc, offer.SessionDescription); err != nil {
@@ -296,7 +305,7 @@ func NewDesktopViewer(ctx context.Context, signal *signaling.Client, mode peertr
 		if !first && !p.replace(pc) {
 			return pc.Close()
 		}
-		answer := transportDescription{SessionDescription: *pc.LocalDescription(), Video: video, OfferHash: offerHash(offer.SDP)}
+		answer := transportDescription{SessionDescription: *pc.LocalDescription(), Video: video, OfferHash: offerHash(offer.SDP), PathFailover: p.paths != nil}
 		if mode != peertransport.Native {
 			answer.Transport = &transportOffer{Version: 1, Mode: mode}
 		}
@@ -345,8 +354,10 @@ func (p *Peer) bindViewerChannels(pc *webrtc.PeerConnection, video *VideoCapabil
 				}
 				p.flushControl()
 				p.announceCommands()
+				p.startLiveness()
 			})
 			p.onMessage(dc, func(m webrtc.DataChannelMessage) {
+				p.heard.note(time.Now())
 				var c Control
 				if decodeControl(m.Data, &c) == nil && !p.handleCommand(c) {
 					for _, handler := range onControl {
@@ -525,9 +536,12 @@ func (p *Peer) sendData(dc *webrtc.DataChannel, data []byte) error {
 	p.sentBytes.Add(uint64(len(data)))
 	now := time.Now()
 	p.tail.sent(dc.Label() == AudioChannel, now, p.tailProbeDelay(now), p.sendTailProbe)
-	p.stall.add(len(data), now, p.checkStall) // 手機只接收聲音，送出的都是需要送達的資料。
+	p.stall.add(len(data), p.reliableBuffered(), now, p.checkStall) // 手機只接收聲音，送出的都是需要送達的資料。
 	return nil
 }
+
+// measured 以量測到的往返時間更新基準，0 表示沒有。
+func (p *Peer) measured(roundTrip time.Duration) { p.pathDelay.raise(roundTrip) }
 
 func (p *Peer) onMessage(dc *webrtc.DataChannel, handler func(webrtc.DataChannelMessage)) {
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {

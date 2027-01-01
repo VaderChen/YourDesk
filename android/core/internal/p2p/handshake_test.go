@@ -10,7 +10,7 @@ import (
 
 // 連線描述須附上 SCTP 初始參數，被控端才能省略兩次來回。
 func TestDescriptionCarriesSCTPParameters(t *testing.T) {
-	pc, _, err := newTransportPC(t.Context(), &signaling.Client{}, peertransport.Native, true, "")
+	pc, _, err := newTransportPC(t.Context(), &signaling.Client{}, peertransport.Native, true, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

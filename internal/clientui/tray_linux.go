@@ -20,3 +20,8 @@ func closeInterfaceWindow(unsafe.Pointer) {}
 func updateMCPTray(unsafe.Pointer, int, bool, bool) {}
 
 func updateIncomingTray(unsafe.Pointer, bool) {}
+
+// 隱藏後釋放頁面目前只有 macOS 支援。
+func interfaceLoaded(unsafe.Pointer, string) {}
+
+func interfaceLoading(unsafe.Pointer) bool { return false }

@@ -12,6 +12,8 @@ void yd_tray_remove(void *tray);
 void yd_connection_notice(void *window);
 void yd_update_window(void *window);
 void yd_close_interface(void *window);
+void yd_interface_ready(void *window, const char *url);
+int yd_interface_loading(void *window);
 void yd_incoming_tray(void *window, int connected);
 void yd_mcp_tray(void *window, int count, int notify, int visible);
 */
@@ -53,6 +55,16 @@ func showConnectionNotice(window unsafe.Pointer) { C.yd_connection_notice(window
 func showUpdateWindow(window unsafe.Pointer) { C.yd_update_window(window) }
 
 func closeInterfaceWindow(window unsafe.Pointer) { C.yd_close_interface(window) }
+
+// interfaceLoaded 在每次頁面載入完成後呼叫；視窗隱藏一段時間後會釋放頁面，開啟時再從 address 載入。
+func interfaceLoaded(window unsafe.Pointer, address string) {
+	url := C.CString(address)
+	defer C.free(unsafe.Pointer(url))
+	C.yd_interface_ready(window, url)
+}
+
+// interfaceLoading 表示頁面正在重新載入，此時送出的事件不會被收到。
+func interfaceLoading(window unsafe.Pointer) bool { return C.yd_interface_loading(window) != 0 }
 
 func updateMCPTray(window unsafe.Pointer, count int, notify bool, visible bool) {
 	n := 0

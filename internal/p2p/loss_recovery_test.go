@@ -296,3 +296,51 @@ func TestBurstReturnsAfterShortOverload(t *testing.T) {
 		})
 	}
 }
+
+// 傳輸層的視窗在訊息送到一半時用滿，之後的探測都排在它後面。這時仍須持續探測，網路恢復後立即繼續；
+// 只靠傳輸層的逾時，要等到中斷後第 3 秒。
+func TestFullWindowKeepsProbing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var broken bool
+		var arrived time.Time
+		host, _ := delayedPeers(t, 5*time.Millisecond, func(int, bool) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return broken
+		}, func(label string, _ []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if label == ScreenChannel && arrived.IsZero() {
+				arrived = time.Now()
+			}
+		})
+		addAudio(t, host)
+		var sequence uint64
+		run := func(length time.Duration) {
+			for end := time.Now().Add(length); time.Now().Before(end); time.Sleep(16 * time.Millisecond) {
+				sequence++
+				_ = host.SendFrame(Frame{Sequence: sequence, Width: 1, Height: 1, Codec: 1, JPEG: make([]byte, 1250)})
+			}
+		}
+		set := func(v bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			broken, arrived = v, time.Time{}
+		}
+		run(2 * time.Second)
+		set(true)
+		run(1700 * time.Millisecond)
+		if window := host.rtc().SCTP().Stats().CongestionWindow; uint64(window) > host.screen.BufferedAmount() {
+			t.Fatal("視窗沒有用滿", window, host.screen.BufferedAmount())
+		}
+		set(false)
+		restored := time.Now()
+		run(3 * time.Second)
+		mu.Lock()
+		defer mu.Unlock()
+		if arrived.IsZero() || arrived.Sub(restored) > 300*time.Millisecond {
+			t.Fatal("恢復後太晚收到畫面", arrived.Sub(restored))
+		}
+	})
+}

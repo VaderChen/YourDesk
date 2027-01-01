@@ -17,7 +17,6 @@ package metal
 import (
 	"runtime/cgo"
 	"sync"
-	"time"
 
 	"github.com/hajimehoshi/ebiten/v2/internal/cocoa"
 	"github.com/hajimehoshi/ebiten/v2/internal/graphicsdriver"
@@ -47,9 +46,7 @@ type view struct {
 	metalDisplayLink uintptr
 
 	// The following members are used only with CAMetalDisplayLink.
-	drawableCh              chan ca.MetalDrawable
-	drawableDoneCh          chan struct{}
-	drawableTimer           *time.Timer
+	drawables               *displayLinkDrawables
 	metalDisplayLinkRunLoop cocoa.NSRunLoop
 
 	// The following members are used only with CADisplayLink.

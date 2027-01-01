@@ -58,9 +58,11 @@ type frameEncoder struct {
 	report  p2p.EnhancementReport
 	backend string // 最近記錄的影片編碼後端。
 	status  struct {
-		at    time.Time
-		codec video.WireCodec
-		mode  string
+		at     time.Time
+		codec  video.WireCodec
+		mode   string
+		report p2p.EnhancementReport
+		repeat p2p.Repeat
 	}
 }
 
@@ -290,11 +292,13 @@ func (e *frameEncoder) reportStatus(hardware bool) {
 	if !hardware {
 		e.report.Bitrate = 0
 	}
-	if e.wire == e.status.codec && mode == e.status.mode && time.Since(e.status.at) < time.Second {
+	now, report := time.Now(), e.report
+	switched := e.wire != e.status.codec || mode != e.status.mode
+	changed := report != e.status.report && now.Sub(e.status.at) >= time.Second
+	if !e.status.repeat.Due(now, switched || changed) {
 		return
 	}
-	report := e.report
 	if e.control(p2p.Control{Type: "video-status", VideoCodec: byte(e.wire), EncodingMode: mode, EnhancementReport: &report}) == nil {
-		e.status.at, e.status.codec, e.status.mode = time.Now(), e.wire, mode
+		e.status.at, e.status.codec, e.status.mode, e.status.report = now, e.wire, mode, report
 	}
 }

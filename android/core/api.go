@@ -3,8 +3,10 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,23 +19,29 @@ import (
 	"yourdeskandroid/core/internal/textpack"
 )
 
-type FrameInfo struct {
-	Sequence      uint64
-	Display       int
-	Width, Height int
-	Codec         int
-	Keyframe      bool
-	Bytes         int
+// FrameListener 由接收影格的執行緒呼叫，實作只能安排工作，不能等待或回呼 Viewer。
+//
+// Java 每次呼叫 Go，排程位置會保留給該執行緒約 10 毫秒，期間 Go 的監控執行緒每 20 微秒檢查一次；
+// 每張影格都反向讀取時，光是監控就佔用播放 CPU 的一成以上，因此平時由核心主動交付。
+type FrameListener interface {
+	// FrameReady 交付一筆影格，格式與 ReadFrame 相同；返回後核心會重用 data。
+	// 回傳 false 代表目前收不下：影格依序留在佇列，由 ReadFrame 讀完後才恢復直接交付。
+	FrameReady(data []byte) bool
+	// StateChanged 表示佇列有影格、需要復原、連線已結束，或螢幕、剪貼簿、串流設定有新的結果，讀取端應重新查詢。
+	StateChanged()
 }
 type Viewer struct {
-	mu         sync.Mutex
-	generation uint64
-	peer       *p2p.Peer
-	input      *inputSender
-	cancel     context.CancelFunc
-	onFrame    func(FrameInfo)
-	onState    func(string)
-	frameMu    sync.Mutex
+	mu            sync.Mutex
+	generation    uint64
+	peer          *p2p.Peer
+	input         *inputSender
+	cancel        context.CancelFunc
+	listener      FrameListener
+	audioListener AudioListener
+	onState       func(string)
+	deliverMu     sync.Mutex // 一次只處理一筆收到的影格，直接交付與排入佇列才不會互相超前。
+	delivery      []byte     // 直接交付使用的暫存區。
+	frameMu       sync.Mutex
 	// JPEG 模式會把一張桌面拆成多個區塊影格；不能只保留最後一筆，
 	// 否則 Android 尚未讀取前面的區塊時，合成基底就會缺塊。
 	frames                  []*queuedFrame
@@ -63,8 +71,21 @@ type Viewer struct {
 func NewViewer() *Viewer {
 	return &Viewer{awaitingKeyframe: true, displays: displayState{Current: -1, Requested: -1}}
 }
-func (v *Viewer) SetFrameHandler(h func(FrameInfo)) { v.mu.Lock(); v.onFrame = h; v.mu.Unlock() }
-func (v *Viewer) SetStateHandler(h func(string))    { v.mu.Lock(); v.onState = h; v.mu.Unlock() }
+func (v *Viewer) SetFrameListener(l FrameListener) { v.mu.Lock(); v.listener = l; v.mu.Unlock() }
+func (v *Viewer) SetStateHandler(h func(string))   { v.mu.Lock(); v.onState = h; v.mu.Unlock() }
+func (v *Viewer) currentListener(generation uint64) FrameListener {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.generation != generation {
+		return nil
+	}
+	return v.listener
+}
+func (v *Viewer) notifyState(generation uint64) {
+	if l := v.currentListener(generation); l != nil {
+		l.StateChanged()
+	}
+}
 func (v *Viewer) state(s string) {
 	v.mu.Lock()
 	h := v.onState
@@ -102,12 +123,17 @@ func (v *Viewer) Connect(url, room, secret string) error {
 	v.mu.Lock()
 	capabilities := v.videoCapabilities
 	v.mu.Unlock()
-	p, err := p2p.NewDesktopViewer(ctx, sig, peertransport.Native, capabilities, func(f p2p.Frame) { v.enqueueSessionFrame(f, generation) }, func(c p2p.Control) { v.receiveStreamControl(c, generation) })
+	p, err := p2p.NewDesktopViewer(ctx, sig, peertransport.Native, capabilities, func(f p2p.Frame) { v.enqueueSessionFrame(f, generation) }, func(c p2p.Control) {
+		if v.receiveStreamControl(c, generation) {
+			v.notifyState(generation)
+		}
+	})
 	if err != nil {
 		sig.Close()
 		cancel()
 		return err
 	}
+	p.OnAudio(func(packet []byte) { v.deliverAudio(packet, generation) })
 	ticker := time.NewTicker(10 * time.Millisecond) // 使用者正在等待，且只在連線建立期間執行。
 	defer ticker.Stop()
 	// 連線完成的判斷只能依賴新版雙端共用的內建能力；桌面模式的 Host
@@ -146,6 +172,7 @@ func (v *Viewer) Connect(url, room, secret string) error {
 			p.Close()
 		case <-p.Done():
 			cancel()
+			v.notifyState(generation)
 		}
 		sig.Close()
 	}()
@@ -194,6 +221,7 @@ func (v *Viewer) Close() {
 	v.peer = nil
 	v.input = nil
 	v.cancel = nil
+	v.listener, v.audioListener = nil, nil // 通知對象持有 Activity；兩種語言之間的互相參照不會被自動回收。
 	v.closed = true
 	v.resetStreamLocked()
 	v.clipOffered, v.clipActive, v.pendingClip, v.keyboardPlatform = false, false, nil, ""
@@ -245,6 +273,8 @@ func (v *Viewer) enqueueFrame(f p2p.Frame) {
 }
 
 func (v *Viewer) enqueueSessionFrame(f p2p.Frame, generation uint64) {
+	v.deliverMu.Lock()
+	defer v.deliverMu.Unlock()
 	v.frameMu.Lock()
 	if generation != v.frameGeneration {
 		v.frameMu.Unlock()
@@ -269,11 +299,23 @@ func (v *Viewer) enqueueSessionFrame(f p2p.Frame, generation uint64) {
 	if len(f.JPEG) == 0 || len(f.JPEG) > maxQueuedFrameBytes || (v.awaitingKeyframe && !f.Keyframe) {
 		v.recoveryPending = true
 		v.frameMu.Unlock()
+		v.notifyState(generation)
 		return
 	}
 	if f.Keyframe {
 		v.awaitingKeyframe = false
 		v.recoveryPending = false
+	}
+	if v.frameCount == 0 {
+		v.frameMu.Unlock()
+		if v.deliverFrame(&f, generation) {
+			return
+		}
+		v.frameMu.Lock()
+		if generation != v.frameGeneration {
+			v.frameMu.Unlock()
+			return
+		}
 	}
 	// Grow only when full. A ring keeps dequeue O(1) without retaining consumed
 	// payloads; reconnect and overflow still release the complete queue.
@@ -288,17 +330,26 @@ func (v *Viewer) enqueueSessionFrame(f p2p.Frame, generation uint64) {
 	v.frameCount++
 	v.frameBytes += len(f.JPEG)
 	v.frameMu.Unlock()
-
-	v.mu.Lock()
-	h := v.onFrame
-	current := v.generation == generation
-	v.mu.Unlock()
-	if current && h != nil {
-		h(FrameInfo{Sequence: f.Sequence, Display: f.Display, Width: int(f.Width), Height: int(f.Height), Codec: int(f.Codec), Keyframe: f.Keyframe, Bytes: len(f.JPEG)})
-	}
+	v.notifyState(generation)
 }
 
-// ConsumeFrameRecoveryRequest 由 Android frame pump 輪詢，並在自己的
+// 一般影格重用同一塊暫存區；完整畫面可能大得多，用完就釋放。
+const maxDeliveryBuffer = 512 * 1024
+
+// deliverFrame 直接交付影格，讀取端收下時回傳 true。只在佇列沒有影格時使用，呼叫端須持有 deliverMu。
+func (v *Viewer) deliverFrame(f *p2p.Frame, generation uint64) bool {
+	l := v.currentListener(generation)
+	if l == nil {
+		return false
+	}
+	data := appendFrame(v.delivery[:0], f)
+	if v.delivery = data; cap(data) > maxDeliveryBuffer {
+		v.delivery = nil
+	}
+	return l.FrameReady(data)
+}
+
+// ConsumeFrameRecoveryRequest 由 Android frame pump 在收到 StateChanged 後查詢，並在自己的
 // command worker 節流要求 video.keyframe；接收回呼只設旗標，不等待網路。
 func (v *Viewer) ConsumeFrameRecoveryRequest() bool {
 	v.frameMu.Lock()
@@ -308,25 +359,32 @@ func (v *Viewer) ConsumeFrameRecoveryRequest() bool {
 	return pending
 }
 
-// ReadFrameJSON 依接收順序取得一筆影格。JPEG 差分影格必須逐筆合成，
-// 所以不能覆寫成「最近一筆」；尚未有影格時回傳空字串。
-func (v *Viewer) ReadFrameJSON() string {
+// frameHeaderBytes 與 Android 的 FramePacket.HEADER_BYTES 相同。
+const frameHeaderBytes = 30
+
+// ReadFrame 依接收順序取得一筆影格。JPEG 差分影格必須逐筆合成，所以不能覆寫成「最近一筆」；
+// 尚未有影格時回傳 nil。直接交付的影格不會再出現在這裡。內容為 big-endian 標頭（序號 8、螢幕 4、寬高各 4、座標各 4、編碼 1、
+// 關鍵影格 1 位元組）與編碼資料；每張影格都會經過這裡，不使用 JSON 與 Base64。
+func (v *Viewer) ReadFrame() []byte {
 	f := v.popFrame()
 	if f == nil {
-		return ""
+		return nil
 	}
-	b, _ := json.Marshal(struct {
-		Sequence uint64 `json:"sequence"`
-		Display  int    `json:"display"`
-		Width    uint32 `json:"width"`
-		Height   uint32 `json:"height"`
-		X        uint32 `json:"x"`
-		Y        uint32 `json:"y"`
-		Codec    byte   `json:"codec"`
-		Keyframe bool   `json:"keyframe"`
-		Data     []byte `json:"data"`
-	}{f.Sequence, f.Display, f.Width, f.Height, f.X, f.Y, f.Codec, f.Keyframe, f.JPEG})
-	return string(b)
+	return appendFrame(make([]byte, 0, frameHeaderBytes+len(f.JPEG)), f)
+}
+
+func appendFrame(b []byte, f *p2p.Frame) []byte {
+	b = slices.Grow(b, frameHeaderBytes+len(f.JPEG))
+	b = binary.BigEndian.AppendUint64(b, f.Sequence)
+	for _, value := range [...]uint32{uint32(f.Display), f.Width, f.Height, f.X, f.Y} {
+		b = binary.BigEndian.AppendUint32(b, value)
+	}
+	keyframe := byte(0)
+	if f.Keyframe {
+		keyframe = 1
+	}
+	b = append(b, f.Codec, keyframe)
+	return append(b, f.JPEG...)
 }
 
 func (v *Viewer) popFrame() *p2p.Frame {
@@ -340,8 +398,8 @@ func (v *Viewer) popFrame() *p2p.Frame {
 	v.frameHead = (v.frameHead + 1) % len(v.frames)
 	v.frameCount--
 	v.frameBytes -= len(f.JPEG)
-	// JSON/Base64 costs scale with payload size. Never hold the receive lock
-	// while serializing or copying the return string across the JNI boundary.
+	// Copy costs scale with payload size. Never hold the receive lock while
+	// copying the frame across the JNI boundary.
 	v.frameMu.Unlock()
 	return &f.Frame
 }
@@ -377,6 +435,17 @@ func (v *Viewer) IsConnected() bool {
 	default:
 		return true
 	}
+}
+
+// DisconnectReason 在 IsConnected 變為 false 之後返回可直接顯示的結束原因；沒有時為空字串。
+func (v *Viewer) DisconnectReason() string {
+	v.mu.Lock()
+	p := v.peer
+	v.mu.Unlock()
+	if p == nil {
+		return ""
+	}
+	return p.DisconnectReason()
 }
 
 // SupportsCommand 與 CallCommand 供 Android 在硬體解碼器重建後要求 Host

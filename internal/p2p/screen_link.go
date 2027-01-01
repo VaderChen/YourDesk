@@ -242,6 +242,14 @@ func (l *screenLink) delay(lowest time.Duration) time.Duration {
 	return max(lowest, shortest)
 }
 
+// measured 以量測到的往返時間更新基準，0 表示沒有。基準過低時誤以為線路已滿，量到的只是自己放出的速度，
+// 因此一併捨棄；否則要再過十幾秒才會放寬。
+func (p *Peer) measured(roundTrip time.Duration) {
+	if p.pathDelay.raise(roundTrip) {
+		p.screenLink.reset()
+	}
+}
+
 // screenLinkWritable 回報線路能否再容納一片；不能時，screenWake 會在需要再次檢查時收到通知。
 func (p *Peer) screenLinkWritable(dc *webrtc.DataChannel) bool {
 	for {

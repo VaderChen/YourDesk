@@ -158,6 +158,7 @@ type server struct {
 	connected                             chan struct{}
 	trayChanged                           chan struct{}
 	closeApplication                      context.CancelFunc
+	closing                               <-chan struct{} // 視窗關閉後結束頁面的等待。
 	viewerClosed                          chan struct{}
 	preferences                           Preferences
 	mu                                    sync.Mutex
@@ -259,6 +260,7 @@ func Run(ctx context.Context, options Options) error {
 	windowContext, closeWindow := context.WithCancel(ctx)
 	defer closeWindow()
 	s.closeApplication = closeWindow
+	s.closing = windowContext.Done()
 	s.updater = newUpdateManager(windowContext, filepath.Dir(s.configPath))
 	finished := make(chan error, 1)
 	go func() {
@@ -350,6 +352,27 @@ func decodeStrict(r io.Reader, value any) error {
 	}
 	return nil
 }
+
+// state 是主畫面顯示的本機狀態；內容相同時必須產生相同的 JSON，頁面才不會誤以為有變更。
+// 內含的 map 隨時會被修改，須在持有鎖時序列化。
+func (s *server) state() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	running := make(map[string]string)
+	sessions := make(map[string]map[string]string)
+	for key, p := range s.children {
+		running[key] = p.siteID
+		if p.kind == "viewer" || p.kind == "quick" {
+			sessions[key] = map[string]string{"stage": p.stage, "error": p.failureMessage}
+		}
+	}
+	var quick any
+	if p := s.children["quick"]; p != nil {
+		quick = map[string]any{"room": p.room, "stage": p.stage, "authRequired": p.authRequired, "message": p.authMessage}
+	}
+	return json.Marshal(map[string]any{"incomingConnected": s.incomingActive, "prelogin": s.preloginState(), "info": s.info, "library": publicLibrary(s.library), "running": running, "sessions": sessions, "notice": s.notice, "startupNotices": s.startupNotices, "hostConflict": s.hostConflict, "quick": quick, "passwordPrompt": s.passwordPrompt(), "preferences": s.preferences, "updates": s.updater.snapshot(), "hardwareJPEG": video.CachedHardwareJPEG().Encode, "superResolutionCapabilities": superres.Capabilities(), "coreMLModels": superres.Models(), "appleInterpolationSupported": frameinterp.AppleSupported(), "audioCapabilities": hardwareprobe.CachedAudioCapabilities(), "videoCapabilities": hardwareprobe.CachedVideoCapabilities(), "hardwareDetection": hardwareprobe.Snapshot()})
+}
+
 func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-YourDesk-Token")), []byte(s.token)) != 1 {
 		respond(w, 403, map[string]string{"error": "請使用 Client 啟動時提供的完整網址開啟介面"})
@@ -357,6 +380,14 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != s.origin {
 		http.Error(w, "無效來源", 403)
+		return
+	}
+	if r.URL.Path == "/api/state" && r.Method == "GET" {
+		s.serveWatch(w, r, stateWatchInterval, s.state)
+		return
+	}
+	if r.URL.Path == "/api/presence/watch" && r.Method == "GET" {
+		s.serveWatch(w, r, presenceWatchInterval, func() ([]byte, error) { return json.Marshal(s.presence(r.Context())) })
 		return
 	}
 	if r.URL.Path == "/api/presence" && r.Method == "GET" {
@@ -459,20 +490,6 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, hardwareprobe.DeepSnapshot())
 	case r.URL.Path == "/api/diagnostics" && (r.Method == "GET" || r.Method == "POST" || r.Method == "DELETE"):
 		s.connectionDiagnostics(w, r)
-	case r.URL.Path == "/api/state" && r.Method == "GET":
-		running := make(map[string]string)
-		sessions := make(map[string]map[string]string)
-		for key, p := range s.children {
-			running[key] = p.siteID
-			if p.kind == "viewer" || p.kind == "quick" {
-				sessions[key] = map[string]string{"stage": p.stage, "error": p.failureMessage}
-			}
-		}
-		var quick any
-		if p := s.children["quick"]; p != nil {
-			quick = map[string]any{"room": p.room, "stage": p.stage, "authRequired": p.authRequired, "message": p.authMessage}
-		}
-		respond(w, 200, map[string]any{"incomingConnected": s.incomingActive, "prelogin": s.preloginState(), "info": s.info, "library": publicLibrary(s.library), "running": running, "sessions": sessions, "notice": s.notice, "startupNotices": s.startupNotices, "hostConflict": s.hostConflict, "quick": quick, "passwordPrompt": s.passwordPrompt(), "preferences": s.preferences, "updates": s.updater.snapshot(), "hardwareJPEG": video.CachedHardwareJPEG().Encode, "superResolutionCapabilities": superres.Capabilities(), "coreMLModels": superres.Models(), "appleInterpolationSupported": frameinterp.AppleSupported(), "audioCapabilities": hardwareprobe.CachedAudioCapabilities(), "videoCapabilities": hardwareprobe.CachedVideoCapabilities(), "hardwareDetection": hardwareprobe.Snapshot()})
 	case r.URL.Path == "/api/local-password" && r.Method == "PUT":
 		if s.preloginBusy || prelogin.Status().Managed() {
 			fail(w, errors.New("請先停用系統服務，再修改配對密碼。"))

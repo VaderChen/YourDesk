@@ -22,6 +22,8 @@ type transportDescription struct {
 	Transport          *transportOffer      `json:"transport,omitempty"`
 	Video              *VideoCapabilities   `json:"video,omitempty"`
 	OfferHash          string               `json:"offerHash,omitempty"` // answer 所依據的 offer；舊版不附。
+	// PathFailover 在 answer 中表示檢視端支援改道；能力公告要等加密交握完成，趕不上交握期間的改道。
+	PathFailover bool `json:"pathFailover,omitempty"`
 }
 type transportOffer struct {
 	Version int                `json:"version"`
@@ -35,7 +37,8 @@ func newAPI(settings webrtc.SettingEngine) *webrtc.API {
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithInterceptorRegistry(&interceptor.Registry{}))
 }
 
-func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string) (*webrtc.PeerConnection, peertransport.Link, error) {
+// viewer 是建立連線的檢視端，被控端為 nil。
+func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertransport.Mode, host bool, offer string, viewer *Peer) (*webrtc.PeerConnection, peertransport.Link, error) {
 	link, err := peertransport.Open(ctx, mode, host, offer)
 	if err != nil {
 		return nil, nil, err
@@ -53,6 +56,10 @@ func newTransportPC(ctx context.Context, signal *signaling.Client, mode peertran
 		network, err := newBoundedNet()
 		if err != nil {
 			return nil, nil, err
+		}
+		if viewer != nil {
+			network = &publicAddressNet{Net: network, state: viewer.public}
+			viewer.paths.apply(&settings)
 		}
 		if avoidLinkLocal(network) {
 			settings.SetIPFilter(func(ip net.IP) bool { return !isLinkLocal(ip) })

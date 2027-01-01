@@ -19,33 +19,35 @@ func (v *Viewer) resetStreamLocked() {
 
 // Installed before the Peer opens its DataChannel, so the initial capability
 // message cannot race registration of the Android bridge.
-func (v *Viewer) receiveStreamControl(c p2p.Control, generation uint64) {
+// receiveStreamControl 在螢幕、剪貼簿或串流設定的結果改變，讀取端需要重新查詢時回傳 true。
+func (v *Viewer) receiveStreamControl(c p2p.Control, generation uint64) (changed bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.generation != generation {
-		return
+		return false
 	}
 	if c.Type == "clipboard-capabilities" {
+		changed = !v.clipOffered
 		v.clipOffered = true
-		return
+		return changed
 	}
 	if c.Type == "clipboard-text" {
 		if v.clipActive && validMobileClip(c.Clipboard) {
 			value := string(c.Clipboard)
 			v.pendingClip = &value
+			return true
 		}
-		return
+		return false
 	}
 	if c.Type == "displays" {
-		v.receiveDisplaysLocked(c)
-		return
+		return v.receiveDisplaysLocked(c)
 	}
 	// Current desktop Hosts piggyback this on keyboard-capabilities; accept
 	// the dedicated envelope too for forward/backward compatibility.
 	if (c.Type == "stream-capabilities" || c.Type == "keyboard-capabilities") && c.StreamCapabilities != nil {
 		caps := *c.StreamCapabilities
 		if caps.SchemaVersion != streamconfig.Version || caps.SessionID == "" || len(caps.SessionID) > 128 {
-			return
+			return false
 		}
 		if v.streamCapabilities == nil || v.streamCapabilities.SessionID != caps.SessionID {
 			v.resetStreamLocked()
@@ -62,11 +64,13 @@ func (v *Viewer) receiveStreamControl(c p2p.Control, generation uint64) {
 	if c.Type == "stream-config-result" && c.StreamResult != nil {
 		result := *c.StreamResult
 		if v.streamRequest == nil || result.SessionID != v.streamRequest.SessionID || result.Revision != v.streamRequest.Revision {
-			return
+			return false
 		}
 		v.streamResult = &result
 		v.streamError = result.Error
+		return true
 	}
+	return false
 }
 
 func (v *Viewer) prepareStreamPreferencesLocked(profile string, scalePercent int) (streamconfig.Request, error) {
