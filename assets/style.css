@@ -4,6 +4,7 @@
 html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--paper);color:var(--ink);font:1.0625rem/1.7 system-ui,-apple-system,"Segoe UI","PingFang TC","Microsoft JhengHei",sans-serif;overflow-wrap:break-word}
 :lang(ja) body,body:lang(ja){font-family:system-ui,-apple-system,"Hiragino Sans","Yu Gothic UI",sans-serif;line-break:strict;word-break:auto-phrase}
+body:lang(zh) :is(h1,h2,h3){word-break:keep-all}
 body:lang(ko){font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;word-break:keep-all}
 h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0;padding:0}
 ul,ol{list-style:none}
